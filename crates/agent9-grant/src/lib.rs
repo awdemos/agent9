@@ -340,10 +340,15 @@ impl Grant {
             }),
             children: Arc::new(Mutex::new(Vec::new())),
         });
-        self.children
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(Arc::downgrade(&child));
+        let mut children = self.children.lock().unwrap_or_else(|e| e.into_inner());
+        if self.is_revoked() {
+            return Err(AttenuationError::ParentRevoked);
+        }
+        if self.is_expired() {
+            return Err(AttenuationError::ParentExpired);
+        }
+        children.push(Arc::downgrade(&child));
+        drop(children);
         Ok(child)
     }
 
@@ -697,6 +702,28 @@ mod tests {
             ),
             "AttenuationError::DepthExhausted"
         );
+    }
+
+    #[test]
+    fn delegation_racing_revocation_never_returns_live_child() {
+        for iteration in 0..1000 {
+            let parent = root(Rights::INVOKE | Rights::DELEGATE);
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let delegate_parent = parent.clone();
+            let delegate_barrier = barrier.clone();
+            let delegate = std::thread::spawn(move || {
+                delegate_barrier.wait();
+                delegate_parent.delegate(GrantId::new(2), req(Rights::INVOKE))
+            });
+
+            barrier.wait();
+            parent.revoke();
+            let child = delegate.join().unwrap();
+            if let Ok(child) = child {
+                assert!(child.is_revoked(), "live child at iteration {iteration}");
+                assert!(child.cancellation().is_cancelled());
+            }
+        }
     }
 
     #[test]
