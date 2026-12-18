@@ -468,6 +468,20 @@ fn subschema_narrows(parent: &serde_json::Value, child: &serde_json::Value) -> b
     if parent == child {
         return true;
     }
+    match (parent, child) {
+        (serde_json::Value::Bool(true), _) => return true,
+        (serde_json::Value::Bool(false), serde_json::Value::Bool(false)) => return true,
+        (serde_json::Value::Bool(false), _) => return false,
+        (_, serde_json::Value::Bool(false)) => return true,
+        (_, serde_json::Value::Bool(true)) => return false,
+        (serde_json::Value::Object(_), serde_json::Value::Object(_)) => {}
+        _ => return false,
+    }
+    for key in ["$schema", "$id"] {
+        if parent.get(key) != child.get(key) {
+            return false;
+        }
+    }
     if let Some(parent_const) = parent.get("const") {
         let narrowed = child.get("const") == Some(parent_const)
             || child
@@ -563,14 +577,7 @@ fn subschema_narrows(parent: &serde_json::Value, child: &serde_json::Value) -> b
         "required",
         "additionalProperties",
     ];
-    const ANNOTATIONS: &[&str] = &[
-        "$schema",
-        "$id",
-        "title",
-        "description",
-        "examples",
-        "default",
-    ];
+    const ANNOTATIONS: &[&str] = &["title", "description", "examples", "default"];
     parent.as_object().is_none_or(|object| {
         object.iter().all(|(key, value)| {
             STRUCTURAL.contains(&key.as_str())
@@ -1137,5 +1144,73 @@ mod tests {
             .unwrap(),
         );
         assert!(parent.delegate(GrantId::new(21), no_additional).is_ok());
+    }
+
+    #[test]
+    fn false_parent_schema_cannot_become_true() {
+        let parent = schema_parent(serde_json::from_value(serde_json::Value::Bool(false)).unwrap());
+        let mut request = req(Rights::INVOKE);
+        request.argument_schema =
+            Some(serde_json::from_value(serde_json::Value::Bool(true)).unwrap());
+        assert!(matches!(
+            parent.delegate(GrantId::new(2), request),
+            Err(AttenuationError::ArgumentSchemaEscalation)
+        ));
+
+        let parent = schema_parent(
+            serde_json::from_value(serde_json::json!({
+                "type": "object",
+                "properties": {"payload": false}
+            }))
+            .unwrap(),
+        );
+        let mut request = req(Rights::INVOKE);
+        request.argument_schema = Some(
+            serde_json::from_value(serde_json::json!({
+                "type": "object",
+                "properties": {"payload": true}
+            }))
+            .unwrap(),
+        );
+        assert!(matches!(
+            parent.delegate(GrantId::new(2), request),
+            Err(AttenuationError::ArgumentSchemaEscalation)
+        ));
+    }
+
+    #[test]
+    fn schema_dialect_and_identity_cannot_change() {
+        let parent_schema: Schema = serde_json::from_value(serde_json::json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$id": "https://example.com/request",
+            "type": "array",
+            "prefixItems": [{"type": "string"}]
+        }))
+        .unwrap();
+        let parent = schema_parent(parent_schema.clone());
+        let changed_dialect = serde_json::json!({
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "$id": "https://example.com/request",
+            "type": "array",
+            "prefixItems": [{"type": "string"}]
+        });
+        let changed_identity = serde_json::json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$id": "https://example.com/other",
+            "type": "array",
+            "prefixItems": [{"type": "string"}]
+        });
+        for (index, child) in [changed_dialect, changed_identity].into_iter().enumerate() {
+            let mut request = req(Rights::INVOKE);
+            request.argument_schema = Some(serde_json::from_value(child).unwrap());
+            assert!(matches!(
+                parent.delegate(GrantId::new(index as u64 + 2), request),
+                Err(AttenuationError::ArgumentSchemaEscalation)
+            ));
+        }
+
+        let mut exact = req(Rights::INVOKE);
+        exact.argument_schema = Some(parent_schema);
+        assert!(parent.delegate(GrantId::new(10), exact).is_ok());
     }
 }
