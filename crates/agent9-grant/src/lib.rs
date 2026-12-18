@@ -493,41 +493,62 @@ fn subschema_narrows(parent: &serde_json::Value, child: &serde_json::Value) -> b
         return false;
     }
     if let Some(parent_properties) = parent.get("properties").and_then(|value| value.as_object()) {
-        let Some(child_properties) = child.get("properties").and_then(|value| value.as_object())
-        else {
-            return parent_properties.is_empty();
-        };
-        for (name, parent_schema) in parent_properties {
-            let Some(child_schema) = child_properties.get(name) else {
-                return false;
-            };
-            if !subschema_narrows(parent_schema, child_schema) {
-                return false;
-            }
-        }
-        if parent.get("additionalProperties") == Some(&serde_json::Value::Bool(false)) {
-            for name in child_properties.keys() {
-                if !parent_properties.contains_key(name) {
+        if let Some(child_properties) = child.get("properties").and_then(|value| value.as_object())
+        {
+            for (name, parent_schema) in parent_properties {
+                let Some(child_schema) = child_properties.get(name) else {
+                    return false;
+                };
+                if !subschema_narrows(parent_schema, child_schema) {
                     return false;
                 }
+            }
+        } else if !parent_properties.is_empty() {
+            return false;
+        }
+    }
+    if let Some(child_properties) = child.get("properties").and_then(|value| value.as_object()) {
+        let parent_properties = parent.get("properties").and_then(|value| value.as_object());
+        for (name, child_schema) in child_properties {
+            if parent_properties.is_some_and(|properties| properties.contains_key(name)) {
+                continue;
+            }
+            match parent.get("additionalProperties") {
+                None | Some(serde_json::Value::Bool(true)) => {}
+                Some(serde_json::Value::Bool(false)) => return false,
+                Some(parent_additional) if parent_additional.is_object() => {
+                    if !subschema_narrows(parent_additional, child_schema) {
+                        return false;
+                    }
+                }
+                Some(_) => return false,
             }
         }
     }
     if let Some(parent_required) = parent.get("required").and_then(|value| value.as_array()) {
-        let Some(child_required) = child.get("required").and_then(|value| value.as_array()) else {
-            return parent_required.is_empty();
-        };
-        if parent_required
-            .iter()
-            .any(|name| !child_required.contains(name))
-        {
+        if let Some(child_required) = child.get("required").and_then(|value| value.as_array()) {
+            if parent_required
+                .iter()
+                .any(|name| !child_required.contains(name))
+            {
+                return false;
+            }
+        } else if !parent_required.is_empty() {
             return false;
         }
     }
-    if parent.get("additionalProperties") == Some(&serde_json::Value::Bool(false))
-        && child.get("additionalProperties") != Some(&serde_json::Value::Bool(false))
-    {
-        return false;
+    match parent.get("additionalProperties") {
+        None | Some(serde_json::Value::Bool(true)) => {}
+        Some(serde_json::Value::Bool(false)) => {
+            if child.get("additionalProperties") != Some(&serde_json::Value::Bool(false)) {
+                return false;
+            }
+        }
+        Some(parent_additional) => match child.get("additionalProperties") {
+            Some(serde_json::Value::Bool(false)) => {}
+            Some(child_additional) if child_additional == parent_additional => {}
+            _ => return false,
+        },
     }
     const STRUCTURAL: &[&str] = &[
         "const",
@@ -995,5 +1016,99 @@ mod tests {
             parent.delegate(GrantId::new(2), request),
             Err(AttenuationError::ArgumentSchemaEscalation)
         ));
+    }
+
+    fn schema_parent(schema: Schema) -> Arc<Grant> {
+        Grant::issue(
+            GrantId::new(1),
+            PrincipalId::new(1),
+            Rights::INVOKE | Rights::DELEGATE,
+            GrantLimits {
+                argument_schema: Some(schema),
+                ..limits(Some(10), None, 3)
+            },
+        )
+    }
+
+    #[test]
+    fn empty_required_does_not_hide_other_constraints() {
+        let parent = schema_parent(
+            serde_json::from_value(serde_json::json!({
+                "type": "object",
+                "required": [],
+                "minProperties": 1
+            }))
+            .unwrap(),
+        );
+        let mut request = req(Rights::INVOKE);
+        request.argument_schema =
+            Some(serde_json::from_value(serde_json::json!({"type": "object"})).unwrap());
+        assert!(matches!(
+            parent.delegate(GrantId::new(2), request),
+            Err(AttenuationError::ArgumentSchemaEscalation)
+        ));
+    }
+
+    #[test]
+    fn empty_properties_does_not_hide_additional_property_constraints() {
+        let parent = schema_parent(
+            serde_json::from_value(serde_json::json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }))
+            .unwrap(),
+        );
+        let mut request = req(Rights::INVOKE);
+        request.argument_schema =
+            Some(serde_json::from_value(serde_json::json!({"type": "object"})).unwrap());
+        assert!(matches!(
+            parent.delegate(GrantId::new(2), request),
+            Err(AttenuationError::ArgumentSchemaEscalation)
+        ));
+    }
+
+    #[test]
+    fn schema_valued_additional_properties_cannot_be_dropped_or_widened() {
+        let parent_schema: Schema = serde_json::from_value(serde_json::json!({
+            "type": "object",
+            "additionalProperties": {"type": "string"}
+        }))
+        .unwrap();
+        let parent = schema_parent(parent_schema.clone());
+        let invalid_children = [
+            serde_json::json!({"type": "object"}),
+            serde_json::json!({"type": "object", "additionalProperties": true}),
+            serde_json::json!({
+                "type": "object",
+                "additionalProperties": {"type": ["string", "number"]}
+            }),
+            serde_json::json!({
+                "type": "object",
+                "properties": {"count": {"type": "number"}},
+                "additionalProperties": {"type": "string"}
+            }),
+        ];
+        for (index, child) in invalid_children.into_iter().enumerate() {
+            let mut request = req(Rights::INVOKE);
+            request.argument_schema = Some(serde_json::from_value(child).unwrap());
+            assert!(matches!(
+                parent.delegate(GrantId::new(index as u64 + 2), request),
+                Err(AttenuationError::ArgumentSchemaEscalation)
+            ));
+        }
+
+        let mut exact = req(Rights::INVOKE);
+        exact.argument_schema = Some(parent_schema);
+        assert!(parent.delegate(GrantId::new(20), exact).is_ok());
+        let mut no_additional = req(Rights::INVOKE);
+        no_additional.argument_schema = Some(
+            serde_json::from_value(serde_json::json!({
+                "type": "object",
+                "additionalProperties": false
+            }))
+            .unwrap(),
+        );
+        assert!(parent.delegate(GrantId::new(21), no_additional).is_ok());
     }
 }
