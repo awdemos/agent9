@@ -108,10 +108,6 @@ impl Broker {
         &self.artifacts
     }
 
-    pub fn registry(&self) -> &CapRegistry {
-        &self.registry
-    }
-
     /// Register a provider implementation. Returns the private target id;
     /// the caller binds it into a `Cap` and mounts that. Agents never see
     /// the provider object.
@@ -124,7 +120,7 @@ impl Broker {
         target
     }
 
-    pub fn provider(&self, target: agent9_types::TargetId) -> Option<Arc<dyn Capability>> {
+    fn provider(&self, target: agent9_types::TargetId) -> Option<Arc<dyn Capability>> {
         self.providers
             .lock()
             .expect("providers poisoned")
@@ -218,16 +214,20 @@ impl Broker {
         hasher.finalize().to_hex().to_string()
     }
 
-    /// The one authorized invocation path.
+    /// Resolve an opaque token and invoke through the live registered grant.
     pub async fn invoke(
         &self,
-        cap: &Cap,
+        token: &[u8; 32],
         task_id: TaskId,
         args: Value,
     ) -> Result<Output, BrokerError> {
+        let (cap, _) = self
+            .registry
+            .resolve(token)
+            .ok_or(BrokerError::UnknownHandle)?;
         let invocation = self.ids.invocation();
         let grant = cap.grant().clone();
-        let provider = self.lookup(cap)?;
+        let provider = self.lookup(&cap)?;
         let descriptor = provider.descriptor();
 
         // 1. Revocation / deadline / rights / call budget (pre-check).
@@ -499,6 +499,17 @@ pub struct ControlPlane<'a> {
 impl<'a> ControlPlane<'a> {
     pub fn new(broker: &'a Broker) -> ControlPlane<'a> {
         ControlPlane { broker }
+    }
+
+    /// Mint and register a capability for a provider target and grant.
+    pub fn issue_cap(
+        &self,
+        target: agent9_types::TargetId,
+        grant: Arc<agent9_grant::Grant>,
+    ) -> Cap {
+        let cap = Cap::new(target, grant);
+        self.broker.registry.register(cap.clone());
+        cap
     }
 
     pub fn issue_grant(

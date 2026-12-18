@@ -7,7 +7,7 @@
 use agent9_broker::{Broker, ControlPlane};
 use agent9_event::{ArtifactStore, EventLog};
 use agent9_grant::in_seconds;
-use agent9_namespace::{Cap, NamespaceBuilder};
+use agent9_namespace::NamespaceBuilder;
 use agent9_provider::echo;
 use agent9_types::{GrantLimits, PrincipalId, ResourceId, Rights, TaskId};
 use std::sync::Arc;
@@ -46,24 +46,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let task = TaskId::new(1);
     let ns = NamespaceBuilder::new(task, None)
         .mount_resource("/task/goal", ResourceId::new(1), root.clone())?
-        .mount_capability("/task/tools/editor", Cap::new(editor_target, root.clone()))?
+        .mount_capability(
+            "/task/tools/editor",
+            cp.issue_cap(editor_target, root.clone()),
+        )?
         .build();
 
     // Authorized invocation through the namespace-resolved handle.
     let path = agent9_types::AgentPath::parse("/task/tools/editor")?;
-    let cap = match ns.resolve(&path) {
-        Some(agent9_namespace::Mount::Capability(c)) => c.clone(),
+    let token = match ns.resolve(&path) {
+        Some(agent9_namespace::Mount::Capability(c)) => *c.token_bytes(),
         _ => panic!("editor not mounted"),
     };
     let out = broker
-        .invoke(&cap, task, serde_json::json!({"message": "hello agent9"}))
+        .invoke(&token, task, serde_json::json!({"message": "hello agent9"}))
         .await?;
     println!("invoke ok: {}", out.value);
 
     // Denied: revoked grant.
     cp.revoke(&root);
     let err = broker
-        .invoke(&cap, task, serde_json::json!({"message": "x"}))
+        .invoke(&token, task, serde_json::json!({"message": "x"}))
         .await;
     println!("after revoke: {err:?}");
 
