@@ -64,7 +64,9 @@ struct GrantState {
 #[derive(Clone)]
 pub struct Grant {
     id: GrantId,
-    parent: Option<GrantId>,
+    /// Strong reference to the parent grant (spec: grants retain strong
+    /// parent links; parents hold weak child links for cascading revoke).
+    parent: Option<Arc<Grant>>,
     principal: PrincipalId,
     rights: Rights,
     limits: GrantLimits,
@@ -144,7 +146,22 @@ impl Grant {
         self.id
     }
     pub fn parent(&self) -> Option<GrantId> {
-        self.parent
+        self.parent.as_ref().map(|p| p.id)
+    }
+
+    pub fn parent_ref(&self) -> Option<&Grant> {
+        self.parent.as_deref()
+    }
+
+    /// The full grant chain, leaf first, root last.
+    pub fn chain(&self) -> Vec<GrantId> {
+        let mut out = vec![self.id];
+        let mut cur = self.parent.as_deref();
+        while let Some(g) = cur {
+            out.push(g.id);
+            cur = g.parent.as_deref();
+        }
+        out
     }
     pub fn principal(&self) -> PrincipalId {
         self.principal
@@ -236,10 +253,43 @@ impl Grant {
         })
     }
 
+    /// Reserve a call plus estimated cost at every grant in the chain,
+    /// root first (one consistent order across concurrent callers, so no
+    /// lock-order inversion). Failure at any level releases the reservations
+    /// already made at ancestors. This makes a parent budget a real
+    /// aggregate limit across direct calls, children, and siblings.
+    pub fn reserve_chain(
+        &self,
+        estimated_cost: Money,
+    ) -> Result<ChainReservation, GrantCheckError> {
+        // Collect root-first.
+        let mut chain: Vec<Grant> = vec![self.clone()];
+        let mut cur = self.parent_ref();
+        while let Some(g) = cur {
+            chain.push(g.clone());
+            cur = g.parent_ref();
+        }
+        chain.reverse();
+
+        let mut reserved: Vec<Reservation> = Vec::new();
+        for g in &chain {
+            match g.reserve(estimated_cost) {
+                Ok(r) => reserved.push(r),
+                Err(e) => {
+                    for r in reserved {
+                        r.release();
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        Ok(ChainReservation { reserved })
+    }
+
     /// Derive a strictly-narrower child grant. Enforces every attenuation
     /// rule in DESIGN.md section 4.
     pub fn delegate(
-        &self,
+        self: &Arc<Self>,
         id: GrantId,
         req: DelegationRequest,
     ) -> Result<Arc<Grant>, AttenuationError> {
@@ -285,18 +335,34 @@ impl Grant {
             return Err(AttenuationError::DepthExhausted);
         }
 
+        // Omitted limits inherit the parent's *remaining* limits; an
+        // unlimited parent permits unlimited children. Empty scope selections
+        // inherit the parent's scopes.
+        let inherited_calls = match req.max_calls {
+            Some(_) => req.max_calls,
+            None => self.limits.max_calls.and(self.remaining_calls()),
+        };
+        let inherited_cost = match req.max_cost {
+            Some(_) => req.max_cost,
+            None => self.limits.max_cost.and(self.remaining_cost()),
+        };
+        let scopes = if req.scopes.is_empty() {
+            self.limits.scopes.clone()
+        } else {
+            req.scopes.clone()
+        };
         let child = Arc::new(Grant {
             id,
-            parent: Some(self.id),
+            parent: Some(self.clone()),
             principal: req.principal,
             rights: req.rights,
             limits: GrantLimits {
                 expires_at: req.expires_at,
-                max_calls: req.max_calls,
-                max_cost: req.max_cost,
+                max_calls: inherited_calls,
+                max_cost: inherited_cost,
                 max_delegation_depth: self.limits.max_delegation_depth,
                 argument_schema: req.argument_schema,
-                scopes: req.scopes,
+                scopes,
             },
             depth: self.depth + 1,
             state: Arc::new(GrantState {
@@ -336,6 +402,27 @@ impl Grant {
             if let Some(child) = weak.upgrade() {
                 child.revoke_recursive(visited);
             }
+        }
+    }
+}
+
+/// Reservations across a whole grant chain. `settle` applies the actual
+/// cost at every level; `release` refunds every estimate. Call attempts
+/// stay consumed at every level either way.
+pub struct ChainReservation {
+    reserved: Vec<Reservation>,
+}
+
+impl ChainReservation {
+    pub fn settle(self, actual: Money) {
+        for r in self.reserved {
+            r.settle(actual);
+        }
+    }
+
+    pub fn release(self) {
+        for r in self.reserved {
+            r.release();
         }
     }
 }

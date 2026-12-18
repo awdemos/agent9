@@ -11,10 +11,10 @@
 use agent9_capability::{CallContext, CallError, Capability, Output, ScopedArtifactWriter};
 use agent9_event::{ArtifactStore, Event, EventLog};
 use agent9_grant::GrantCheckError;
-use agent9_namespace::{Cap, CapRegistry};
+use agent9_namespace::{Cap, CapRegistry, Mount, NamespaceBuilder, NamespaceSnapshot};
 use agent9_types::{
-    ApprovalId, ApprovalRequirement, GrantId, IdGen, InvocationId, Money, PrincipalId, TaskId,
-    TerminalState,
+    AgentPath, ApprovalId, ApprovalRequirement, GrantId, IdGen, InvocationId, Money, PrincipalId,
+    TaskId, TerminalState,
 };
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap};
@@ -69,9 +69,6 @@ pub struct Broker {
     idempotency: Mutex<HashMap<(GrantId, String), IdempotencyRecord>>,
     /// Invocations currently in flight, for cancellation fan-out.
     in_flight: Mutex<HashMap<InvocationId, tokio_util::sync::CancellationToken>>,
-    /// child grant -> parent grant, recorded by the control plane so
-    /// approval bindings can walk the grant chain.
-    grant_parents: Mutex<HashMap<GrantId, GrantId>>,
     default_timeout: Duration,
 }
 
@@ -86,7 +83,6 @@ impl Broker {
             approvals: Mutex::new(HashMap::new()),
             idempotency: Mutex::new(HashMap::new()),
             in_flight: Mutex::new(HashMap::new()),
-            grant_parents: Mutex::new(HashMap::new()),
             default_timeout: Duration::from_secs(30),
         }
     }
@@ -187,17 +183,17 @@ impl Broker {
         if !needed {
             return Ok(());
         }
+        // Approvals bind to the *complete* grant chain (leaf first):
+        // a parent approval does not authorize a child merely because
+        // they share an ancestor.
+        let live_chain = grant.chain();
         let approvals = self.approvals.lock().expect("approvals poisoned");
         let ok = approvals.values().any(|a| {
             a.principal == principal
                 && a.capability_version == descriptor.version
                 && a.request_digest == digest
                 && a.expires_at > SystemTime::now()
-                && grant_chain_matches(
-                    &a.grant_chain,
-                    grant,
-                    &self.grant_parents.lock().expect("grant parents poisoned"),
-                )
+                && a.grant_chain == live_chain
         });
         if ok {
             Ok(())
@@ -218,8 +214,39 @@ impl Broker {
         hasher.finalize().to_hex().to_string()
     }
 
-    /// The one authorized invocation path.
+    /// Mint a capability for an existing provider target and grant:
+    /// generates the random token, registers it with the broker's private
+    /// registry, and returns the capability for namespace mounting.
+    /// Possession of a target id or an unregistered `Cap` authorizes
+    /// nothing.
+    pub fn mint_capability(
+        &self,
+        target: agent9_types::TargetId,
+        grant: Arc<agent9_grant::Grant>,
+    ) -> Cap {
+        let cap = Cap::new(target, grant);
+        self.registry.register(cap.clone());
+        cap
+    }
+
+    /// The one authorized invocation path. Accepts an opaque 256-bit
+    /// token; the broker resolves it through its private registry and
+    /// rejects unknown tokens. Every invocation still consults live grant
+    /// state, so a resolved token creates no permanent authority.
     pub async fn invoke(
+        &self,
+        token: &[u8; 32],
+        task_id: TaskId,
+        args: Value,
+    ) -> Result<Output, BrokerError> {
+        let (cap, _registered_target) = self
+            .registry
+            .resolve(token)
+            .ok_or(BrokerError::UnknownHandle)?;
+        self.invoke_resolved(&cap, task_id, args).await
+    }
+
+    async fn invoke_resolved(
         &self,
         cap: &Cap,
         task_id: TaskId,
@@ -242,6 +269,7 @@ impl Broker {
             capability: descriptor.id,
             version: descriptor.version.clone(),
             principal: grant.principal(),
+            grant: grant.id(),
             request_digest: digest.clone(),
         });
         if let Err(e) = self.check_approval(&descriptor, grant.principal(), &grant, &digest) {
@@ -290,9 +318,10 @@ impl Broker {
             agent9_types::IdempotencySemantics::None => None,
         };
 
-        // 5. Atomic budget reservation (declared cost as estimate).
+        // 5. Atomic budget reservation across the whole grant chain,
+        // root first (declared cost as estimate).
         let reservation = grant
-            .reserve(descriptor.declared_cost)
+            .reserve_chain(descriptor.declared_cost)
             .map_err(|e| self.deny(invocation, &e.to_string()))?;
         self.events
             .append(Event::InvocationAuthorized { invocation });
@@ -471,21 +500,6 @@ impl Broker {
     }
 }
 
-fn grant_chain_matches(
-    chain: &[GrantId],
-    grant: &agent9_grant::Grant,
-    parents: &HashMap<GrantId, GrantId>,
-) -> bool {
-    let mut current = Some(grant.id());
-    while let Some(id) = current {
-        if chain.contains(&id) {
-            return true;
-        }
-        current = parents.get(&id).copied();
-    }
-    false
-}
-
 fn rand_fill(buf: &mut [u8; 16]) {
     use rand::Rng;
     rand::rng().fill_bytes(buf);
@@ -499,6 +513,13 @@ pub struct ControlPlane<'a> {
 impl<'a> ControlPlane<'a> {
     pub fn new(broker: &'a Broker) -> ControlPlane<'a> {
         ControlPlane { broker }
+    }
+
+    /// Mint a capability for an existing provider target and grant:
+    /// registers the random token with the broker and returns the cap for
+    /// namespace mounting.
+    pub fn mint(&self, target: agent9_types::TargetId, grant: Arc<agent9_grant::Grant>) -> Cap {
+        self.broker.mint_capability(target, grant)
     }
 
     pub fn issue_grant(
@@ -524,16 +545,32 @@ impl<'a> ControlPlane<'a> {
     ) -> Result<Arc<agent9_grant::Grant>, agent9_grant::AttenuationError> {
         let id = self.broker.ids.grant();
         let child = parent.delegate(id, req)?;
-        self.broker
-            .grant_parents
-            .lock()
-            .expect("grant parents poisoned")
-            .insert(id, parent.id());
         self.broker.events.append(Event::GrantDelegated {
             grant: id,
             parent: parent.id(),
         });
         Ok(child)
+    }
+
+    /// Convenience: request an approval bound to a canonical request.
+    #[allow(clippy::too_many_arguments)]
+    pub fn grant_approval(
+        &self,
+        principal: PrincipalId,
+        grant_chain: Vec<GrantId>,
+        capability_version: String,
+        request_digest: String,
+        ttl: Duration,
+        decided_by: PrincipalId,
+    ) -> ApprovalId {
+        self.broker.grant_approval(
+            principal,
+            grant_chain,
+            capability_version,
+            request_digest,
+            ttl,
+            decided_by,
+        )
     }
 
     pub fn revoke(&self, grant: &Arc<agent9_grant::Grant>) {
@@ -552,6 +589,86 @@ impl<'a> ControlPlane<'a> {
         // revocation for the root it was asked about. Descendant state is
         // already revoked by `Grant::revoke`'s cascade.
     }
+
+    /// Derive a child namespace from a parent snapshot: each selection
+    /// names an existing parent path plus a `DelegationRequest`. Absent
+    /// paths stay absent; the child snapshot has its own task identity and
+    /// starts at generation one. On any failure, child grants created by
+    /// that attempt are revoked and no snapshot is returned.
+    pub fn derive_namespace(
+        &self,
+        parent: &NamespaceSnapshot,
+        child_task: TaskId,
+        selections: Vec<DeriveSelection>,
+    ) -> Result<Arc<NamespaceSnapshot>, DeriveError> {
+        let mut created: Vec<Arc<agent9_grant::Grant>> = Vec::new();
+        let outcome = self.derive_inner(parent, child_task, selections, &mut created);
+        if outcome.is_err() {
+            for g in created {
+                g.revoke();
+            }
+        }
+        outcome
+    }
+
+    fn derive_inner(
+        &self,
+        parent: &NamespaceSnapshot,
+        child_task: TaskId,
+        selections: Vec<DeriveSelection>,
+        created: &mut Vec<Arc<agent9_grant::Grant>>,
+    ) -> Result<Arc<NamespaceSnapshot>, DeriveError> {
+        let mut builder = NamespaceBuilder::new(child_task, None);
+        for sel in selections {
+            let mount = parent
+                .resolve(&sel.path)
+                .ok_or_else(|| DeriveError::MissingMount(sel.path.clone()))?;
+            match mount {
+                Mount::Resource { resource, grant } => {
+                    let child = self
+                        .delegate(grant, sel.request.clone())
+                        .map_err(DeriveError::Attenuation)?;
+                    created.push(child.clone());
+                    builder = builder
+                        .mount_resource(sel.path.as_str(), *resource, child)
+                        .map_err(DeriveError::Namespace)?;
+                }
+                Mount::Capability(cap) => {
+                    let child = self
+                        .delegate(cap.grant_arc(), sel.request.clone())
+                        .map_err(DeriveError::Attenuation)?;
+                    created.push(child.clone());
+                    let new_cap = self.broker.mint_capability(cap.target(), child);
+                    builder = builder
+                        .mount_capability(sel.path.as_str(), new_cap)
+                        .map_err(DeriveError::Namespace)?;
+                }
+            }
+        }
+        let snap = builder.build();
+        self.broker.events.append(Event::NamespaceConstructed {
+            task: child_task,
+            generation: snap.generation(),
+        });
+        Ok(snap)
+    }
+}
+
+/// One mount to carry into a derived child namespace.
+#[derive(Clone, Debug)]
+pub struct DeriveSelection {
+    pub path: AgentPath,
+    pub request: agent9_grant::DelegationRequest,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum DeriveError {
+    #[error("parent has no mount at {0}")]
+    MissingMount(AgentPath),
+    #[error("attenuation failed: {0}")]
+    Attenuation(#[from] agent9_grant::AttenuationError),
+    #[error("namespace construction failed: {0}")]
+    Namespace(#[from] agent9_namespace::NamespaceError),
 }
 
 #[cfg(test)]
