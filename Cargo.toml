@@ -1,0 +1,28 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[workspace.dependencies]
+agent9-types = { path = "crates/agent9-types" }
+agent9-event = { path = "crates/agent9-event" }
+agent9-capability = { path = "crates/agent9-capability" }
+agent9-grant = { path = "crates/agent9-grant" }
+agent9-namespace = { path = "crates/agent9-namespace" }
+agent9-broker = { path = "crates/agent9-broker" }
+agent9-provider = { path = "crates/agent9-provider" }
+
+async-trait = "0.1"
+bitflags = { version = "2.13", features = ["serde"] }
+blake3 = "1.8"
+jsonschema = { version = "0.66", default-features = false }
+rand = "0.10"
+schemars = "1.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1.54", features = ["macros", "rt-multi-thread", "time", "sync"] }
+tokio-util = "0.7"
