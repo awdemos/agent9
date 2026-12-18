@@ -20,21 +20,27 @@ pub struct Cap {
     token: [u8; 32],
     target: TargetId,
     grant: Arc<Grant>,
+    task: agent9_types::TaskId,
 }
 
 impl Cap {
-    pub fn new(target: TargetId, grant: Arc<Grant>) -> Cap {
+    pub fn new(target: TargetId, grant: Arc<Grant>, task: agent9_types::TaskId) -> Cap {
         let mut token = [0u8; 32];
         rand::rng().fill_bytes(&mut token);
         Cap {
             token,
             target,
             grant,
+            task,
         }
     }
 
     pub fn target(&self) -> TargetId {
         self.target
+    }
+
+    pub fn task(&self) -> agent9_types::TaskId {
+        self.task
     }
 
     pub fn grant(&self) -> &Arc<Grant> {
@@ -132,6 +138,11 @@ pub enum NamespaceError {
     MissingMountRight,
     #[error("grant lacks INVOKE right for capability mount")]
     MissingInvokeRight,
+    #[error("capability task mismatch: expected {expected}, actual {actual}")]
+    TaskMismatch {
+        expected: agent9_types::TaskId,
+        actual: agent9_types::TaskId,
+    },
     #[error("invalid path: {0}")]
     InvalidPath(String),
 }
@@ -179,6 +190,12 @@ impl NamespaceBuilder {
         if !cap.grant().rights().contains(Rights::INVOKE) {
             return Err(NamespaceError::MissingInvokeRight);
         }
+        if cap.task() != self.task {
+            return Err(NamespaceError::TaskMismatch {
+                expected: self.task,
+                actual: cap.task(),
+            });
+        }
         self.insert(path, Mount::Capability(cap))
     }
 
@@ -213,7 +230,7 @@ impl NamespaceBuilder {
     }
 }
 
-/// Registry mapping live capability tokens to their (target, grant) pairs.
+/// Registry mapping live capability tokens to their target, grant, and task.
 /// The broker resolves IPC tokens through this; agents never see it.
 #[derive(Default)]
 pub struct CapRegistry {
@@ -313,7 +330,7 @@ mod tests {
     fn capability_mount_requires_invoke_right() {
         let task = agent9_types::TaskId::new(1);
         let g = grant(Rights::READ); // no INVOKE
-        let cap = Cap::new(TargetId::new(1), g);
+        let cap = Cap::new(TargetId::new(1), g, task);
         let err = NamespaceBuilder::new(task, None)
             .mount_capability("/task/tools/x", cap)
             .unwrap_err();
@@ -321,10 +338,26 @@ mod tests {
     }
 
     #[test]
+    fn capability_mount_rejects_task_mismatch() {
+        let g = grant(Rights::INVOKE);
+        let cap = Cap::new(TargetId::new(1), g, agent9_types::TaskId::new(1));
+        let err = NamespaceBuilder::new(agent9_types::TaskId::new(2), None)
+            .mount_capability("/task/tools/x", cap)
+            .unwrap_err();
+        assert_eq!(
+            err,
+            NamespaceError::TaskMismatch {
+                expected: agent9_types::TaskId::new(2),
+                actual: agent9_types::TaskId::new(1),
+            }
+        );
+    }
+
+    #[test]
     fn unmount_creates_new_generation_without_touching_old() {
         let task = agent9_types::TaskId::new(1);
         let g = grant(Rights::READ | Rights::INVOKE);
-        let cap = Cap::new(TargetId::new(1), g.clone());
+        let cap = Cap::new(TargetId::new(1), g.clone(), task);
         let v1 = NamespaceBuilder::new(task, None)
             .mount_resource("/task/goal", ResourceId::new(1), g.clone())
             .unwrap()
@@ -359,7 +392,7 @@ mod tests {
     fn cap_registry_roundtrip() {
         let reg = CapRegistry::new();
         let g = grant(Rights::INVOKE);
-        let cap = Cap::new(TargetId::new(7), g);
+        let cap = Cap::new(TargetId::new(7), g, agent9_types::TaskId::new(1));
         let token = *cap.token_bytes();
         reg.register(cap);
         let (resolved, target) = reg.resolve(&token).unwrap();

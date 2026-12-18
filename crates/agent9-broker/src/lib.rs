@@ -13,8 +13,8 @@ use agent9_event::{ArtifactStore, Event, EventLog};
 use agent9_grant::GrantCheckError;
 use agent9_namespace::{Cap, CapRegistry};
 use agent9_types::{
-    ApprovalId, ApprovalRequirement, GrantId, IdGen, InvocationId, Money, PrincipalId, TaskId,
-    TerminalState,
+    ApprovalId, ApprovalRequirement, CapabilityId, GrantId, IdGen, InvocationId, Money,
+    PrincipalId, TaskId, TerminalState,
 };
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap};
@@ -31,18 +31,22 @@ pub enum BrokerError {
     Denied(String),
     #[error("approval required (id {0:?})")]
     ApprovalRequired(ApprovalId),
+    #[error("idempotency key conflicts with a different request")]
+    IdempotencyConflict,
     #[error("provider error: {0}")]
     Provider(#[from] CallError),
 }
 
 /// A bound approval. Bindings per DESIGN.md section 5: principal + grant
-/// chain + capability version + canonical arguments + request digest +
-/// expiry + nonce. Replaying an approval against altered arguments fails.
+/// chain + capability identity and version + canonical arguments + request
+/// digest + expiry + nonce. Replaying an approval against altered arguments
+/// fails.
 #[derive(Clone, Debug)]
 pub struct Approval {
     pub id: ApprovalId,
     pub principal: PrincipalId,
     pub grant_chain: Vec<GrantId>,
+    pub capability: CapabilityId,
     pub capability_version: String,
     pub request_digest: String,
     pub expires_at: SystemTime,
@@ -51,10 +55,17 @@ pub struct Approval {
 }
 
 #[derive(Clone, Debug)]
+enum IdempotencyOutcome {
+    InFlight,
+    Completed(Result<Value, String>),
+}
+
+#[derive(Clone, Debug)]
 struct IdempotencyRecord {
     #[allow(dead_code)] // recorded for reconciliation tooling (slice 6)
     invocation: InvocationId,
-    outcome: Result<Value, String>,
+    request_digest: String,
+    outcome: IdempotencyOutcome,
 }
 
 pub struct Broker {
@@ -64,9 +75,9 @@ pub struct Broker {
     events: Arc<EventLog>,
     artifacts: Arc<ArtifactStore>,
     approvals: Mutex<HashMap<ApprovalId, Approval>>,
-    /// (grant, key) -> record. Lives for the grant's lifetime; a revoked
-    /// grant's keys die with it because reservations fail first.
-    idempotency: Mutex<HashMap<(GrantId, String), IdempotencyRecord>>,
+    /// (grant, capability, key) -> record. Lives for the grant's lifetime; a
+    /// revoked grant's keys die with it because reservations fail first.
+    idempotency: Mutex<HashMap<(GrantId, CapabilityId, String), IdempotencyRecord>>,
     /// Invocations currently in flight, for cancellation fan-out.
     in_flight: Mutex<HashMap<InvocationId, tokio_util::sync::CancellationToken>>,
     default_timeout: Duration,
@@ -132,10 +143,15 @@ impl Broker {
     /// Issue an approval bound to a canonical request. The approver must be
     /// a distinct principal from the requester (checked by the caller /
     /// control plane; the broker records who decided).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "approval bindings are explicit at this trusted API"
+    )]
     pub fn grant_approval(
         &self,
         principal: PrincipalId,
         grant_chain: Vec<GrantId>,
+        capability: CapabilityId,
         capability_version: String,
         request_digest: String,
         ttl: Duration,
@@ -148,6 +164,7 @@ impl Broker {
             id,
             principal,
             grant_chain,
+            capability,
             capability_version,
             request_digest,
             expires_at: SystemTime::now() + ttl,
@@ -183,6 +200,7 @@ impl Broker {
         let approvals = self.approvals.lock().expect("approvals poisoned");
         let ok = approvals.values().any(|a| {
             a.principal == principal
+                && a.capability == descriptor.id
                 && a.capability_version == descriptor.version
                 && a.request_digest == digest
                 && a.expires_at > SystemTime::now()
@@ -195,11 +213,17 @@ impl Broker {
         }
     }
 
-    /// Canonical digest of an invocation: blake3 over the sorted-key JSON
-    /// serialization of the arguments plus capability version. serde_json
+    /// Canonical digest of an invocation: blake3 over the capability identity,
+    /// version, and sorted-key JSON serialization of the arguments. serde_json
     /// maps are BTreeMap-ordered by default, so this is stable.
-    pub fn request_digest(capability_version: &str, args: &Value) -> String {
+    pub fn request_digest(
+        capability: CapabilityId,
+        capability_version: &str,
+        args: &Value,
+    ) -> String {
         let mut hasher = blake3::Hasher::new();
+        hasher.update(&capability.get().to_le_bytes());
+        hasher.update(&[0u8]);
         hasher.update(capability_version.as_bytes());
         hasher.update(&[0u8]);
         let payload = serde_json::to_vec(args).unwrap_or_default();
@@ -229,15 +253,26 @@ impl Broker {
             .map_err(|e| self.deny(invocation, &e.to_string()))?;
 
         // 2. Canonical digest + approval policy.
-        let digest = Self::request_digest(&descriptor.version, &args);
+        let digest = Self::request_digest(descriptor.id, &descriptor.version, &args);
         self.events.append(Event::CapabilityRequested {
             invocation,
+            task: task_id,
             capability: descriptor.id,
             version: descriptor.version.clone(),
             principal: grant.principal(),
             grant: grant.id(),
             request_digest: digest.clone(),
         });
+        if cap.task() != task_id {
+            return Err(self.deny(
+                invocation,
+                &format!(
+                    "capability task mismatch: expected {}, actual {}",
+                    cap.task(),
+                    task_id
+                ),
+            ));
+        }
         if let Err(e) = self.check_approval(&descriptor, grant.principal(), &grant, &digest) {
             self.events.append(Event::InvocationDenied {
                 invocation,
@@ -261,22 +296,32 @@ impl Broker {
                     .and_then(Value::as_str)
                     .ok_or_else(|| self.deny(invocation, "missing idempotency_key"))?;
                 let mut table = self.idempotency.lock().expect("idempotency poisoned");
-                if let Some(record) = table.get(&(grant.id(), key.to_string())) {
+                let cache_key = (grant.id(), descriptor.id, key.to_string());
+                if let Some(record) = table.get(&cache_key) {
+                    if record.request_digest != digest {
+                        return Err(BrokerError::IdempotencyConflict);
+                    }
                     // Replay: return the recorded outcome, never re-execute.
                     return match &record.outcome {
-                        Ok(v) => Ok(Output {
+                        IdempotencyOutcome::InFlight => Err(BrokerError::Provider(
+                            CallError::Provider("in flight".into()),
+                        )),
+                        IdempotencyOutcome::Completed(Ok(v)) => Ok(Output {
                             value: v.clone(),
                             artifacts: vec![],
                             cost: Money::ZERO,
                         }),
-                        Err(e) => Err(BrokerError::Provider(CallError::Provider(e.clone()))),
+                        IdempotencyOutcome::Completed(Err(e)) => {
+                            Err(BrokerError::Provider(CallError::Provider(e.clone())))
+                        }
                     };
                 }
                 table.insert(
-                    (grant.id(), key.to_string()),
+                    cache_key,
                     IdempotencyRecord {
                         invocation,
-                        outcome: Err("in flight".into()),
+                        request_digest: digest.clone(),
+                        outcome: IdempotencyOutcome::InFlight,
                     },
                 );
                 Some(key.to_string())
@@ -410,10 +455,11 @@ impl Broker {
                 if let Some(key) = &idem_key {
                     let mut table = self.idempotency.lock().expect("idempotency poisoned");
                     table.insert(
-                        (grant.id(), key.clone()),
+                        (grant.id(), descriptor.id, key.clone()),
                         IdempotencyRecord {
                             invocation,
-                            outcome: Ok(output.value.clone()),
+                            request_digest: digest.clone(),
+                            outcome: IdempotencyOutcome::Completed(Ok(output.value.clone())),
                         },
                     );
                 }
@@ -427,10 +473,11 @@ impl Broker {
                 if let Some(key) = &idem_key {
                     let mut table = self.idempotency.lock().expect("idempotency poisoned");
                     table.insert(
-                        (grant.id(), key.clone()),
+                        (grant.id(), descriptor.id, key.clone()),
                         IdempotencyRecord {
                             invocation,
-                            outcome: Err(e.to_string()),
+                            request_digest: digest.clone(),
+                            outcome: IdempotencyOutcome::Completed(Err(e.to_string())),
                         },
                     );
                 }
@@ -480,6 +527,8 @@ pub struct ChildMount {
 pub enum DeriveNamespaceError {
     #[error("parent mount not found: {0}")]
     MissingMount(agent9_types::AgentPath),
+    #[error("parent capability is not registered with this broker: {0}")]
+    UnregisteredCapability(agent9_types::AgentPath),
     #[error(transparent)]
     Attenuation(#[from] agent9_grant::AttenuationError),
     #[error(transparent)]
@@ -501,8 +550,9 @@ impl<'a> ControlPlane<'a> {
         &self,
         target: agent9_types::TargetId,
         grant: Arc<agent9_grant::Grant>,
+        task: TaskId,
     ) -> Cap {
-        let cap = Cap::new(target, grant);
+        let cap = Cap::new(target, grant, task);
         self.broker.registry.register(cap.clone());
         cap
     }
@@ -554,10 +604,28 @@ impl<'a> ControlPlane<'a> {
                         .ok_or_else(|| DeriveNamespaceError::MissingMount(selected.path.clone()))?;
                     builder = match mount {
                         agent9_namespace::Mount::Capability(parent_cap) => {
+                            let (registered_cap, target) = self
+                                .broker
+                                .registry
+                                .resolve(parent_cap.token_bytes())
+                                .ok_or_else(|| {
+                                    DeriveNamespaceError::UnregisteredCapability(
+                                        selected.path.clone(),
+                                    )
+                                })?;
+                            if target != parent_cap.target()
+                                || registered_cap.target() != parent_cap.target()
+                                || !Arc::ptr_eq(registered_cap.grant(), parent_cap.grant())
+                                || self.broker.provider(target).is_none()
+                            {
+                                return Err(DeriveNamespaceError::UnregisteredCapability(
+                                    selected.path.clone(),
+                                ));
+                            }
                             let grant =
                                 self.delegate(parent_cap.grant(), selected.delegation.clone())?;
                             issued.push(grant.clone());
-                            let cap = self.issue_cap(parent_cap.target(), grant);
+                            let cap = self.issue_cap(parent_cap.target(), grant, task);
                             builder.mount_capability(selected.path.as_str(), cap)?
                         }
                         agent9_namespace::Mount::Resource {
@@ -612,13 +680,13 @@ mod tests {
         let a: Value = serde_json::from_str(r#"{"b":1,"a":2}"#).unwrap();
         let b: Value = serde_json::from_str(r#"{"a":2,"b":1}"#).unwrap();
         assert_eq!(
-            Broker::request_digest("1.0", &a),
-            Broker::request_digest("1.0", &b)
+            Broker::request_digest(CapabilityId::new(1), "1.0", &a),
+            Broker::request_digest(CapabilityId::new(1), "1.0", &b)
         );
         let c: Value = serde_json::from_str(r#"{"a":3,"b":1}"#).unwrap();
         assert_ne!(
-            Broker::request_digest("1.0", &a),
-            Broker::request_digest("1.0", &c)
+            Broker::request_digest(CapabilityId::new(1), "1.0", &a),
+            Broker::request_digest(CapabilityId::new(1), "1.0", &c)
         );
     }
 
@@ -626,8 +694,8 @@ mod tests {
     fn digest_binds_version() {
         let a: Value = serde_json::from_str(r#"{"x":1}"#).unwrap();
         assert_ne!(
-            Broker::request_digest("1.0", &a),
-            Broker::request_digest("2.0", &a)
+            Broker::request_digest(CapabilityId::new(1), "1.0", &a),
+            Broker::request_digest(CapabilityId::new(1), "2.0", &a)
         );
     }
 }

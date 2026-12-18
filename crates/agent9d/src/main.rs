@@ -41,11 +41,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let parent_ns = NamespaceBuilder::new(TaskId::new(1), None)
         .mount_capability(
             editor_path.as_str(),
-            cp.issue_cap(editor_target, root.clone()),
+            cp.issue_cap(editor_target, root.clone(), TaskId::new(1)),
         )?
         .mount_capability(
             deploy_path.as_str(),
-            cp.issue_cap(deploy_target, root.clone()),
+            cp.issue_cap(deploy_target, root.clone(), TaskId::new(1)),
         )?
         .build();
 
