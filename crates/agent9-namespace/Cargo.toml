@@ -1,0 +1,14 @@
+[package]
+name = "agent9-namespace"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+agent9-grant = { workspace = true }
+agent9-types = { workspace = true }
+rand = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }
+tokio-util = { workspace = true }

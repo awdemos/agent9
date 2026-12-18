@@ -1,0 +1,369 @@
+//! Immutable namespace snapshots, resolution, and derived namespaces
+//! (DESIGN.md section 3).
+//!
+//! A snapshot is append-only: mounting or unmounting produces a new
+//! generation, so an in-flight resolution can never observe a half-mutated
+//! tree. Unmounting removes a *name*; revocation (grant crate) removes
+//! *authority* — the two are independent.
+
+use agent9_grant::Grant;
+use agent9_types::{AgentPath, GrantId, ResourceId, Rights, TargetId};
+use rand::Rng;
+use std::collections::BTreeMap;
+use std::sync::{Arc, RwLock};
+
+/// An opaque authority handle. Deliberately not `Serialize`: at an IPC
+/// boundary it is a random 256-bit token resolved by the broker, and even
+/// that token is useless without live grant state behind it.
+#[derive(Clone)]
+pub struct Cap {
+    token: [u8; 32],
+    target: TargetId,
+    grant: Arc<Grant>,
+}
+
+impl Cap {
+    pub fn new(target: TargetId, grant: Arc<Grant>) -> Cap {
+        let mut token = [0u8; 32];
+        rand::rng().fill_bytes(&mut token);
+        Cap {
+            token,
+            target,
+            grant,
+        }
+    }
+
+    pub fn target(&self) -> TargetId {
+        self.target
+    }
+
+    pub fn grant(&self) -> &Grant {
+        &self.grant
+    }
+
+    pub fn grant_id(&self) -> GrantId {
+        self.grant.id()
+    }
+
+    /// Constant-time-ish token comparison for the broker's handle table.
+    pub fn token_bytes(&self) -> &[u8; 32] {
+        &self.token
+    }
+}
+
+impl std::fmt::Debug for Cap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Cap")
+            .field("target", &self.target)
+            .field("grant", &self.grant.id())
+            .finish()
+    }
+}
+
+#[derive(Clone)]
+pub enum Mount {
+    Resource {
+        resource: ResourceId,
+        grant: Arc<Grant>,
+    },
+    Capability(Cap),
+}
+
+impl std::fmt::Debug for Mount {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Mount::Resource { resource, grant } => f
+                .debug_struct("Resource")
+                .field("resource", resource)
+                .field("grant", &grant.id())
+                .finish(),
+            Mount::Capability(cap) => cap.fmt(f),
+        }
+    }
+}
+
+/// Immutable snapshot. Clone is cheap and yields another reader of the same
+/// generation; mutation happens only through `NamespaceBuilder`.
+#[derive(Clone, Debug)]
+pub struct NamespaceSnapshot {
+    generation: u64,
+    mounts: Arc<BTreeMap<AgentPath, Mount>>,
+}
+
+impl NamespaceSnapshot {
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn resolve(&self, path: &AgentPath) -> Option<&Mount> {
+        self.mounts.get(path)
+    }
+
+    /// Resolve a prefix (e.g. listing `/task/tools`). Returns the mounts
+    /// at or under `path`, using true prefix-segment semantics (a sibling
+    /// like `/task/toolsfoo` is NOT included).
+    pub fn resolve_prefix(&self, path: &AgentPath) -> Vec<(AgentPath, &Mount)> {
+        self.mounts
+            .iter()
+            .filter(|(k, _)| k.is_under(path))
+            .map(|(k, v)| (k.clone(), v))
+            .collect()
+    }
+
+    pub fn len(&self) -> usize {
+        self.mounts.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.mounts.is_empty()
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum NamespaceError {
+    #[error("path already mounted: {0}")]
+    Duplicate(AgentPath),
+    #[error("grant lacks MOUNT right")]
+    MissingMountRight,
+    #[error("grant lacks INVOKE right for capability mount")]
+    MissingInvokeRight,
+    #[error("invalid path: {0}")]
+    InvalidPath(String),
+}
+
+impl From<agent9_types::PathError> for NamespaceError {
+    fn from(e: agent9_types::PathError) -> NamespaceError {
+        NamespaceError::InvalidPath(e.to_string())
+    }
+}
+
+/// Builds a new generation. The builder owns its mounts privately; `build`
+/// publishes one immutable snapshot.
+#[derive(Debug)]
+pub struct NamespaceBuilder {
+    task: agent9_types::TaskId,
+    generation: u64,
+    mounts: BTreeMap<AgentPath, Mount>,
+}
+
+impl NamespaceBuilder {
+    pub fn new(task: agent9_types::TaskId, base: Option<&NamespaceSnapshot>) -> NamespaceBuilder {
+        NamespaceBuilder {
+            task,
+            generation: base.map_or(1, |b| b.generation + 1),
+            mounts: base.map(|b| (*b.mounts).clone()).unwrap_or_default(),
+        }
+    }
+
+    pub fn mount_resource(
+        self,
+        path: &str,
+        resource: ResourceId,
+        grant: Arc<Grant>,
+    ) -> Result<NamespaceBuilder, NamespaceError> {
+        let path = AgentPath::parse(path)?;
+        self.insert(path, Mount::Resource { resource, grant })
+    }
+
+    pub fn mount_capability(
+        self,
+        path: &str,
+        cap: Cap,
+    ) -> Result<NamespaceBuilder, NamespaceError> {
+        let path = AgentPath::parse(path)?;
+        if !cap.grant().rights().contains(Rights::INVOKE) {
+            return Err(NamespaceError::MissingInvokeRight);
+        }
+        self.insert(path, Mount::Capability(cap))
+    }
+
+    fn insert(mut self, path: AgentPath, mount: Mount) -> Result<NamespaceBuilder, NamespaceError> {
+        if self.mounts.contains_key(&path) {
+            return Err(NamespaceError::Duplicate(path));
+        }
+        self.mounts.insert(path, mount);
+        Ok(self)
+    }
+
+    pub fn unmount(self, path: &AgentPath) -> NamespaceBuilder {
+        let mut mounts = self.mounts.clone();
+        mounts.remove(path);
+        NamespaceBuilder {
+            task: self.task,
+            generation: self.generation,
+            mounts,
+        }
+    }
+
+    pub fn task(&self) -> agent9_types::TaskId {
+        self.task
+    }
+
+    pub fn build(self) -> Arc<NamespaceSnapshot> {
+        Arc::new(NamespaceSnapshot {
+            generation: self.generation,
+            mounts: Arc::new(self.mounts),
+        })
+    }
+}
+
+/// Registry mapping live capability tokens to their (target, grant) pairs.
+/// The broker resolves IPC tokens through this; agents never see it.
+#[derive(Default)]
+pub struct CapRegistry {
+    inner: RwLock<Vec<(Cap, TargetId)>>,
+}
+
+impl CapRegistry {
+    pub fn new() -> CapRegistry {
+        CapRegistry::default()
+    }
+
+    pub fn register(&self, cap: Cap) {
+        let target = cap.target();
+        self.inner
+            .write()
+            .expect("cap registry poisoned")
+            .push((cap, target));
+    }
+
+    pub fn resolve(&self, token: &[u8; 32]) -> Option<(Cap, TargetId)> {
+        self.inner
+            .read()
+            .expect("cap registry poisoned")
+            .iter()
+            .find(|(cap, _)| cap.token_bytes() == token)
+            .cloned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agent9_grant::in_seconds;
+    use agent9_types::{GrantLimits, PrincipalId};
+    use std::time::Duration;
+
+    fn grant(rights: Rights) -> Arc<Grant> {
+        Grant::issue(
+            GrantId::new(1),
+            PrincipalId::new(1),
+            rights,
+            GrantLimits {
+                expires_at: in_seconds(3600),
+                max_calls: None,
+                max_cost: None,
+                max_delegation_depth: 0,
+                argument_schema: None,
+                scopes: vec![],
+            },
+        )
+    }
+
+    #[test]
+    fn snapshot_is_immutable_across_generations() {
+        let task = agent9_types::TaskId::new(1);
+        let g = grant(Rights::READ | Rights::INVOKE);
+        let v1 = NamespaceBuilder::new(task, None)
+            .mount_resource("/task/goal", ResourceId::new(1), g.clone())
+            .unwrap()
+            .build();
+        let v2 = NamespaceBuilder::new(task, Some(&v1))
+            .mount_resource("/task/context", ResourceId::new(2), g.clone())
+            .unwrap()
+            .build();
+
+        assert_eq!(v1.generation(), 1);
+        assert_eq!(v2.generation(), 2);
+        // v1 never sees v2's mount, and v2 sees both.
+        assert!(
+            v1.resolve(&AgentPath::parse("/task/context").unwrap())
+                .is_none()
+        );
+        assert!(
+            v2.resolve(&AgentPath::parse("/task/context").unwrap())
+                .is_some()
+        );
+        assert!(
+            v2.resolve(&AgentPath::parse("/task/goal").unwrap())
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn duplicate_mount_rejected() {
+        let task = agent9_types::TaskId::new(1);
+        let g = grant(Rights::READ);
+        let b = NamespaceBuilder::new(task, None)
+            .mount_resource("/task/goal", ResourceId::new(1), g.clone())
+            .unwrap();
+        let err = b
+            .mount_resource("/task/goal", ResourceId::new(2), g)
+            .unwrap_err();
+        assert!(matches!(err, NamespaceError::Duplicate(_)), "{err}");
+    }
+
+    #[test]
+    fn capability_mount_requires_invoke_right() {
+        let task = agent9_types::TaskId::new(1);
+        let g = grant(Rights::READ); // no INVOKE
+        let cap = Cap::new(TargetId::new(1), g);
+        let err = NamespaceBuilder::new(task, None)
+            .mount_capability("/task/tools/x", cap)
+            .unwrap_err();
+        assert!(matches!(err, NamespaceError::MissingInvokeRight));
+    }
+
+    #[test]
+    fn unmount_creates_new_generation_without_touching_old() {
+        let task = agent9_types::TaskId::new(1);
+        let g = grant(Rights::READ | Rights::INVOKE);
+        let cap = Cap::new(TargetId::new(1), g.clone());
+        let v1 = NamespaceBuilder::new(task, None)
+            .mount_resource("/task/goal", ResourceId::new(1), g.clone())
+            .unwrap()
+            .mount_capability("/task/tools/compiler", cap)
+            .unwrap()
+            .build();
+        let p = AgentPath::parse("/task/tools/compiler").unwrap();
+        let v2 = NamespaceBuilder::new(task, Some(&v1)).unmount(&p).build();
+        assert!(v1.resolve(&p).is_some());
+        assert!(v2.resolve(&p).is_none());
+        assert_eq!(v2.generation(), 2);
+    }
+
+    #[test]
+    fn prefix_resolution() {
+        let task = agent9_types::TaskId::new(1);
+        let g = grant(Rights::READ | Rights::INVOKE);
+        let v1 = NamespaceBuilder::new(task, None)
+            .mount_resource("/task/tools/a", ResourceId::new(1), g.clone())
+            .unwrap()
+            .mount_resource("/task/tools/b", ResourceId::new(2), g.clone())
+            .unwrap()
+            .mount_resource("/task/other", ResourceId::new(3), g)
+            .unwrap()
+            .build();
+        let prefix = AgentPath::parse("/task/tools").unwrap();
+        let found = v1.resolve_prefix(&prefix);
+        assert_eq!(found.len(), 2);
+    }
+
+    #[test]
+    fn cap_registry_roundtrip() {
+        let reg = CapRegistry::new();
+        let g = grant(Rights::INVOKE);
+        let cap = Cap::new(TargetId::new(7), g);
+        let token = *cap.token_bytes();
+        reg.register(cap);
+        let (resolved, target) = reg.resolve(&token).unwrap();
+        assert_eq!(target, TargetId::new(7));
+        assert_eq!(resolved.grant_id(), GrantId::new(1));
+        assert!(reg.resolve(&[0u8; 32]).is_none());
+    }
+
+    #[allow(dead_code)]
+    fn _unused() {
+        let _ = Duration::from_secs(0);
+    }
+}

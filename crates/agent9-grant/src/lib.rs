@@ -1,0 +1,761 @@
+//! Grants, attenuation, cascading revocation, and atomic budgets
+//! (DESIGN.md sections 2 and 4).
+//!
+//! A grant is the unit of authority. Children may only narrow: rights,
+//! expiry, argument constraints, scopes, budget, delegation depth.
+//! Revocation cascades down the grant tree independently of namespaces —
+//! unmounting removes a name, revocation removes authority.
+
+use agent9_types::{GrantId, GrantLimits, Money, PrincipalId, ResourcePattern, Rights};
+use schemars::Schema;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, SystemTime};
+use tokio_util::sync::CancellationToken;
+
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum AttenuationError {
+    #[error("child rights exceed parent rights")]
+    RightsEscalation,
+    #[error("child outlives parent grant")]
+    ExpiryEscalation,
+    #[error("child argument schema is not a narrowing of the parent's")]
+    ArgumentSchemaEscalation,
+    #[error("child scope is not covered by a parent scope")]
+    ScopeEscalation,
+    #[error("child budget exceeds parent remaining budget")]
+    BudgetEscalation,
+    #[error("delegation depth limit reached")]
+    DepthExhausted,
+    #[error("parent grant is revoked")]
+    ParentRevoked,
+    #[error("parent grant has expired")]
+    ParentExpired,
+    #[error("parent lacks DELEGATE right")]
+    NoDelegateRight,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum GrantCheckError {
+    #[error("grant is revoked")]
+    Revoked,
+    #[error("grant has expired")]
+    Expired,
+    #[error("call budget exhausted")]
+    CallsExhausted,
+    #[error("cost budget exhausted")]
+    CostExhausted,
+    #[error("missing right")]
+    MissingRight,
+}
+
+struct GrantState {
+    revoked: AtomicBool,
+    calls_used: AtomicU64,
+    cost_spent_micros: AtomicU64,
+    /// Serializes budget reservation so two concurrent calls cannot both
+    /// pass a remaining-budget check and overspend (DESIGN.md section 5).
+    budget_lock: Mutex<()>,
+    cancel: CancellationToken,
+}
+
+/// An issued grant. Clone the `Arc`, never duplicate the authority: all
+/// clones share one `GrantState`.
+#[derive(Clone)]
+pub struct Grant {
+    id: GrantId,
+    parent: Option<GrantId>,
+    principal: PrincipalId,
+    rights: Rights,
+    limits: GrantLimits,
+    depth: u8,
+    state: Arc<GrantState>,
+    /// Strong-enough links for cascading revocation. Weak so the tree does
+    /// not leak children that were dropped. Arc so `Grant` stays Clone.
+    children: Arc<Mutex<Vec<Weak<Grant>>>>,
+}
+
+impl std::fmt::Debug for Grant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Grant")
+            .field("id", &self.id)
+            .field("parent", &self.parent)
+            .field("principal", &self.principal)
+            .field("rights", &self.rights)
+            .field("depth", &self.depth)
+            .field("revoked", &self.state.revoked.load(Ordering::Acquire))
+            .finish()
+    }
+}
+
+/// Request to create a strictly-narrower child grant.
+#[derive(Clone, Debug)]
+pub struct DelegationRequest {
+    pub principal: PrincipalId,
+    pub rights: Rights,
+    pub expires_at: SystemTime,
+    pub max_calls: Option<u64>,
+    pub max_cost: Option<Money>,
+    pub argument_schema: Option<Schema>,
+    pub scopes: Vec<ResourcePattern>,
+}
+
+impl Default for DelegationRequest {
+    fn default() -> Self {
+        DelegationRequest {
+            principal: PrincipalId::new(0),
+            rights: Rights::empty(),
+            expires_at: std::time::UNIX_EPOCH,
+            max_calls: None,
+            max_cost: None,
+            argument_schema: None,
+            scopes: vec![],
+        }
+    }
+}
+
+impl Grant {
+    /// Issue a root grant at depth 0.
+    pub fn issue(
+        id: GrantId,
+        principal: PrincipalId,
+        rights: Rights,
+        limits: GrantLimits,
+    ) -> Arc<Grant> {
+        Arc::new(Grant {
+            id,
+            parent: None,
+            principal,
+            rights,
+            limits,
+            depth: 0,
+            state: Arc::new(GrantState {
+                revoked: AtomicBool::new(false),
+                calls_used: AtomicU64::new(0),
+                cost_spent_micros: AtomicU64::new(0),
+                budget_lock: Mutex::new(()),
+                cancel: CancellationToken::new(),
+            }),
+            children: Arc::new(Mutex::new(Vec::new())),
+        })
+    }
+
+    pub fn id(&self) -> GrantId {
+        self.id
+    }
+    pub fn parent(&self) -> Option<GrantId> {
+        self.parent
+    }
+    pub fn principal(&self) -> PrincipalId {
+        self.principal
+    }
+    pub fn rights(&self) -> Rights {
+        self.rights
+    }
+    pub fn limits(&self) -> &GrantLimits {
+        &self.limits
+    }
+    pub fn depth(&self) -> u8 {
+        self.depth
+    }
+    pub fn is_revoked(&self) -> bool {
+        self.state.revoked.load(Ordering::Acquire)
+    }
+    pub fn cancellation(&self) -> CancellationToken {
+        self.state.cancel.clone()
+    }
+    pub fn calls_used(&self) -> u64 {
+        self.state.calls_used.load(Ordering::Acquire)
+    }
+    pub fn cost_spent(&self) -> Money {
+        Money {
+            micros: self.state.cost_spent_micros.load(Ordering::Acquire),
+        }
+    }
+
+    pub fn remaining_calls(&self) -> Option<u64> {
+        self.limits
+            .max_calls
+            .and_then(|m| m.checked_sub(self.calls_used()))
+    }
+
+    pub fn remaining_cost(&self) -> Option<Money> {
+        self.limits
+            .max_cost
+            .and_then(|m| m.checked_sub(self.cost_spent()))
+    }
+
+    pub fn is_expired(&self) -> bool {
+        self.limits.expires_at <= SystemTime::now()
+    }
+
+    /// Check invoke-time conditions without consuming budget.
+    pub fn check_invoke(&self) -> Result<(), GrantCheckError> {
+        if self.is_revoked() {
+            return Err(GrantCheckError::Revoked);
+        }
+        if self.is_expired() {
+            return Err(GrantCheckError::Expired);
+        }
+        if !self.rights.contains(Rights::INVOKE) {
+            return Err(GrantCheckError::MissingRight);
+        }
+        if self.remaining_calls() == Some(0) {
+            return Err(GrantCheckError::CallsExhausted);
+        }
+        Ok(())
+    }
+
+    /// Atomically reserve a call plus an estimated cost. The returned
+    /// `Reservation` must be settled (charge actual) or released (refund
+    /// estimate). Dropping it without settling leaves the estimate charged
+    /// (fail-closed).
+    pub fn reserve(&self, estimated_cost: Money) -> Result<Reservation, GrantCheckError> {
+        self.check_invoke()?;
+        let _guard = self
+            .state
+            .budget_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // Re-check under the lock: a concurrent reservation may have spent it.
+        if self.remaining_calls() == Some(0) {
+            return Err(GrantCheckError::CallsExhausted);
+        }
+        if let Some(remaining) = self.remaining_cost()
+            && estimated_cost.micros > remaining.micros
+        {
+            return Err(GrantCheckError::CostExhausted);
+        }
+        self.state.calls_used.fetch_add(1, Ordering::AcqRel);
+        self.state
+            .cost_spent_micros
+            .fetch_add(estimated_cost.micros, Ordering::AcqRel);
+        Ok(Reservation {
+            grant: self.clone(),
+            estimated: estimated_cost,
+        })
+    }
+
+    /// Derive a strictly-narrower child grant. Enforces every attenuation
+    /// rule in DESIGN.md section 4.
+    pub fn delegate(
+        &self,
+        id: GrantId,
+        req: DelegationRequest,
+    ) -> Result<Arc<Grant>, AttenuationError> {
+        if !self.rights.contains(Rights::DELEGATE) {
+            return Err(AttenuationError::NoDelegateRight);
+        }
+        if self.is_revoked() {
+            return Err(AttenuationError::ParentRevoked);
+        }
+        if self.is_expired() {
+            return Err(AttenuationError::ParentExpired);
+        }
+        if req.rights | self.rights != self.rights {
+            return Err(AttenuationError::RightsEscalation);
+        }
+        if req.expires_at > self.limits.expires_at {
+            return Err(AttenuationError::ExpiryEscalation);
+        }
+        if !argument_schema_narrows(
+            self.limits.argument_schema.as_ref(),
+            req.argument_schema.as_ref(),
+        ) {
+            return Err(AttenuationError::ArgumentSchemaEscalation);
+        }
+        for scope in &req.scopes {
+            if !self.limits.scopes.iter().any(|p| p.covers(scope)) {
+                return Err(AttenuationError::ScopeEscalation);
+            }
+        }
+        if let Some(child_max) = req.max_cost {
+            let remaining = self.remaining_cost().unwrap_or(Money::ZERO);
+            if child_max > remaining {
+                return Err(AttenuationError::BudgetEscalation);
+            }
+        }
+        if let Some(child_max) = req.max_calls {
+            let remaining = self.remaining_calls().unwrap_or(0);
+            if child_max > remaining {
+                return Err(AttenuationError::BudgetEscalation);
+            }
+        }
+        if self.depth + 1 > self.limits.max_delegation_depth {
+            return Err(AttenuationError::DepthExhausted);
+        }
+
+        let child = Arc::new(Grant {
+            id,
+            parent: Some(self.id),
+            principal: req.principal,
+            rights: req.rights,
+            limits: GrantLimits {
+                expires_at: req.expires_at,
+                max_calls: req.max_calls,
+                max_cost: req.max_cost,
+                max_delegation_depth: self.limits.max_delegation_depth,
+                argument_schema: req.argument_schema,
+                scopes: req.scopes,
+            },
+            depth: self.depth + 1,
+            state: Arc::new(GrantState {
+                revoked: AtomicBool::new(false),
+                calls_used: AtomicU64::new(0),
+                cost_spent_micros: AtomicU64::new(0),
+                budget_lock: Mutex::new(()),
+                cancel: CancellationToken::new(),
+            }),
+            children: Arc::new(Mutex::new(Vec::new())),
+        });
+        self.children
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Arc::downgrade(&child));
+        Ok(child)
+    }
+
+    /// Revoke this grant and, recursively, every live descendant. Cancels
+    /// in-flight work through each grant's cancellation token.
+    pub fn revoke(&self) {
+        self.revoke_recursive(&mut std::collections::HashSet::new());
+    }
+
+    fn revoke_recursive(&self, visited: &mut std::collections::HashSet<GrantId>) {
+        if !visited.insert(self.id) {
+            return;
+        }
+        self.state.revoked.store(true, Ordering::Release);
+        self.state.cancel.cancel();
+        let children = self
+            .children
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        for weak in children {
+            if let Some(child) = weak.upgrade() {
+                child.revoke_recursive(visited);
+            }
+        }
+    }
+}
+
+/// A budget reservation. `settle` charges the actual cost (refunding the
+/// unused estimate); `release` refunds the full estimate on failure. The
+/// call count is never refunded — a consumed attempt stays consumed.
+pub struct Reservation {
+    grant: Grant,
+    estimated: Money,
+}
+
+impl Reservation {
+    pub fn grant(&self) -> &Grant {
+        &self.grant
+    }
+
+    pub fn settle(self, actual: Money) {
+        let grant = &self.grant;
+        let _guard = grant
+            .state
+            .budget_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // spent currently includes `estimated`; move it to `actual`.
+        // If actual exceeded the estimate, the overage is charged on top
+        // (the broker surfaces this in the invocation record).
+        grant
+            .state
+            .cost_spent_micros
+            .fetch_sub(self.estimated.micros, Ordering::AcqRel);
+        grant
+            .state
+            .cost_spent_micros
+            .fetch_add(actual.micros, Ordering::AcqRel);
+    }
+
+    pub fn release(self) {
+        let grant = &self.grant;
+        let _guard = grant
+            .state
+            .budget_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        grant
+            .state
+            .cost_spent_micros
+            .fetch_sub(self.estimated.micros, Ordering::AcqRel);
+    }
+}
+
+/// Conservative argument-schema narrowing check:
+/// - parent None => anything allowed (child may narrow or not)
+/// - parent Some, child None => escalation (removes a constraint)
+/// - both Some => child must refine the parent. Full subsumption is
+///   undecidable; we check the pragmatic subset used for deployment-style
+///   narrowing: property subsets, const/enum tightening, type equality.
+fn argument_schema_narrows(parent: Option<&Schema>, child: Option<&Schema>) -> bool {
+    match (parent, child) {
+        (None, _) => true,
+        (Some(_), None) => false,
+        (Some(p), Some(c)) => {
+            let (Ok(pv), Ok(cv)) = (
+                serde_json::to_value(p.as_value()),
+                serde_json::to_value(c.as_value()),
+            ) else {
+                return false;
+            };
+            narrowing_ok(&pv, &cv)
+        }
+    }
+}
+
+fn narrowing_ok(parent: &serde_json::Value, child: &serde_json::Value) -> bool {
+    // Top-level const in child: the const value must itself be valid under
+    // the parent schema (the child forces exactly that instance).
+    if let Some(child_const) = child.get("const") {
+        return jsonschema::is_valid(parent, child_const);
+    }
+    // Top-level enum narrowing: child enum must be a subset of parent's.
+    if let (Some(ce), Some(pe)) = (child.get("enum"), parent.get("enum")) {
+        return ce.as_array().is_some_and(|cv| {
+            pe.as_array()
+                .is_some_and(|pv| cv.iter().all(|v| pv.contains(v)))
+        });
+    }
+    // Property-level subset with recursive strictness.
+    let cp = child.get("properties").and_then(|p| p.as_object());
+    let pp = parent.get("properties").and_then(|p| p.as_object());
+    if let (Some(cp), Some(pp)) = (cp, pp) {
+        for (name, csub) in cp {
+            match pp.get(name) {
+                Some(psub) => {
+                    if !subschema_narrows(psub, csub) {
+                        return false;
+                    }
+                }
+                // Child adds a property the parent doesn't mention: allowed
+                // unless the parent forbids additional properties.
+                None => {
+                    if parent.get("additionalProperties") == Some(&serde_json::Value::Bool(false)) {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+fn subschema_narrows(parent: &serde_json::Value, child: &serde_json::Value) -> bool {
+    if let (Some(pc), Some(cc)) = (parent.get("const"), child.get("const")) {
+        return pc == cc;
+    }
+    if let (Some(pe), Some(ce)) = (parent.get("enum"), child.get("enum")) {
+        return ce.as_array().is_some_and(|cv| {
+            pe.as_array()
+                .is_some_and(|pv| cv.iter().all(|v| pv.contains(v)))
+        });
+    }
+    if let (Some(pt), Some(ct)) = (parent.get("type"), child.get("type"))
+        && pt != ct
+    {
+        return false;
+    }
+    if let (Some(cp), Some(pp)) = (
+        child.get("properties").and_then(|p| p.as_object()),
+        parent.get("properties").and_then(|p| p.as_object()),
+    ) {
+        for (name, csub) in cp {
+            if let Some(psub) = pp.get(name)
+                && !subschema_narrows(psub, csub)
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Convenience: expiry `secs` from now.
+pub fn in_seconds(secs: u64) -> SystemTime {
+    SystemTime::now() + Duration::from_secs(secs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn limits(calls: Option<u64>, cost: Option<Money>, depth: u8) -> GrantLimits {
+        GrantLimits {
+            expires_at: in_seconds(3600),
+            max_calls: calls,
+            max_cost: cost,
+            max_delegation_depth: depth,
+            argument_schema: None,
+            scopes: vec![ResourcePattern::parse("/repo/*").unwrap()],
+        }
+    }
+
+    fn root(rights: Rights) -> Arc<Grant> {
+        Grant::issue(
+            GrantId::new(1),
+            PrincipalId::new(1),
+            rights,
+            limits(Some(10), Some(Money::from_dollars(5)), 3),
+        )
+    }
+
+    fn req(rights: Rights) -> DelegationRequest {
+        DelegationRequest {
+            principal: PrincipalId::new(2),
+            rights,
+            expires_at: in_seconds(60),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn child_cannot_escalate_rights() {
+        let parent = root(Rights::INVOKE | Rights::READ | Rights::DELEGATE);
+        assert!(
+            matches!(
+                parent.delegate(GrantId::new(2), req(Rights::INVOKE | Rights::WRITE)),
+                Err(AttenuationError::RightsEscalation)
+            ),
+            "AttenuationError::RightsEscalation"
+        );
+    }
+
+    #[test]
+    fn child_cannot_outlive_parent() {
+        let parent = root(Rights::INVOKE | Rights::DELEGATE);
+        let mut r = req(Rights::INVOKE);
+        r.expires_at = in_seconds(7200);
+        assert!(
+            matches!(
+                parent.delegate(GrantId::new(2), r),
+                Err(AttenuationError::ExpiryEscalation)
+            ),
+            "AttenuationError::ExpiryEscalation"
+        );
+    }
+
+    #[test]
+    fn child_scope_must_be_covered() {
+        let parent = root(Rights::INVOKE | Rights::DELEGATE);
+        let mut bad = req(Rights::INVOKE);
+        bad.scopes = vec![ResourcePattern::parse("/secrets/*").unwrap()];
+        assert!(
+            matches!(
+                parent.delegate(GrantId::new(2), bad),
+                Err(AttenuationError::ScopeEscalation)
+            ),
+            "AttenuationError::ScopeEscalation"
+        );
+        let mut good = req(Rights::INVOKE);
+        good.scopes = vec![ResourcePattern::parse("/repo/agent9").unwrap()];
+        assert!(parent.delegate(GrantId::new(2), good).is_ok());
+    }
+
+    #[test]
+    fn child_budget_cannot_exceed_remaining() {
+        let parent = root(Rights::INVOKE | Rights::DELEGATE);
+        let mut r = req(Rights::INVOKE);
+        r.max_cost = Some(Money::from_dollars(99));
+        assert!(
+            matches!(
+                parent.delegate(GrantId::new(2), r),
+                Err(AttenuationError::BudgetEscalation)
+            ),
+            "AttenuationError::BudgetEscalation"
+        );
+    }
+
+    #[test]
+    fn delegate_requires_right() {
+        let parent = root(Rights::INVOKE);
+        assert!(
+            matches!(
+                parent.delegate(GrantId::new(2), req(Rights::INVOKE)),
+                Err(AttenuationError::NoDelegateRight)
+            ),
+            "AttenuationError::NoDelegateRight"
+        );
+    }
+
+    #[test]
+    fn depth_limit_enforced() {
+        let parent = Grant::issue(
+            GrantId::new(1),
+            PrincipalId::new(1),
+            Rights::all(),
+            limits(Some(100), None, 0),
+        );
+        assert!(
+            matches!(
+                parent.delegate(GrantId::new(2), req(Rights::INVOKE)),
+                Err(AttenuationError::DepthExhausted)
+            ),
+            "AttenuationError::DepthExhausted"
+        );
+    }
+
+    #[test]
+    fn revocation_blocks_invoke_and_cancels() {
+        let g = root(Rights::INVOKE);
+        assert!(g.check_invoke().is_ok());
+        g.revoke();
+        assert!(g.is_revoked());
+        assert!(
+            matches!(g.check_invoke(), Err(GrantCheckError::Revoked)),
+            "GrantCheckError::Revoked"
+        );
+        assert!(g.cancellation().is_cancelled());
+    }
+
+    #[test]
+    fn revocation_cascades_to_descendants() {
+        let parent = root(Rights::all());
+        let child = parent
+            .delegate(GrantId::new(2), req(Rights::INVOKE | Rights::DELEGATE))
+            .unwrap();
+        let grandchild = child
+            .delegate(
+                GrantId::new(3),
+                DelegationRequest {
+                    principal: PrincipalId::new(3),
+                    rights: Rights::INVOKE,
+                    expires_at: in_seconds(30),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(!grandchild.is_revoked());
+        parent.revoke();
+        assert!(child.is_revoked());
+        assert!(grandchild.is_revoked());
+        assert!(grandchild.cancellation().is_cancelled());
+    }
+
+    #[test]
+    fn argument_schema_must_narrow_not_expand() {
+        let parent_schema: Schema = serde_json::from_value(serde_json::json!({
+            "type": "object",
+            "properties": {
+                "environment": {"type": "string", "enum": ["staging", "production"]}
+            }
+        }))
+        .unwrap();
+        let narrowing: Schema = serde_json::from_value(serde_json::json!({
+            "type": "object",
+            "properties": {
+                "environment": {"type": "string", "const": "staging"}
+            }
+        }))
+        .unwrap();
+        let expanding: Schema = serde_json::from_value(serde_json::json!({
+            "type": "object",
+            "properties": {
+                "environment": {"type": "string", "enum": ["staging", "production", "dev"]}
+            }
+        }))
+        .unwrap();
+
+        let parent = Grant::issue(
+            GrantId::new(1),
+            PrincipalId::new(1),
+            Rights::INVOKE | Rights::DELEGATE,
+            GrantLimits {
+                argument_schema: Some(parent_schema),
+                ..limits(Some(10), None, 3)
+            },
+        );
+        let mut ok = req(Rights::INVOKE);
+        ok.argument_schema = Some(narrowing);
+        assert!(parent.delegate(GrantId::new(2), ok).is_ok());
+
+        let mut bad = req(Rights::INVOKE);
+        bad.argument_schema = Some(expanding);
+        assert!(
+            matches!(
+                parent.delegate(GrantId::new(3), bad),
+                Err(AttenuationError::ArgumentSchemaEscalation)
+            ),
+            "AttenuationError::ArgumentSchemaEscalation"
+        );
+
+        let mut dropped = req(Rights::INVOKE);
+        dropped.argument_schema = None;
+        assert!(
+            matches!(
+                parent.delegate(GrantId::new(4), dropped),
+                Err(AttenuationError::ArgumentSchemaEscalation)
+            ),
+            "AttenuationError::ArgumentSchemaEscalation"
+        );
+    }
+
+    #[test]
+    fn reservation_enforces_cost_budget() {
+        let g = Grant::issue(
+            GrantId::new(1),
+            PrincipalId::new(1),
+            Rights::INVOKE,
+            limits(Some(10), Some(Money::from_dollars(1)), 0),
+        );
+        let r1 = g.reserve(Money::from_dollars(1)).unwrap();
+        assert!(
+            matches!(
+                g.reserve(Money::from_dollars(1)),
+                Err(GrantCheckError::CostExhausted)
+            ),
+            "GrantCheckError::CostExhausted"
+        );
+        r1.settle(Money::from_dollars(1));
+        assert_eq!(g.cost_spent(), Money::from_dollars(1));
+    }
+
+    #[test]
+    fn settle_refunds_unused_estimate() {
+        let g = root(Rights::INVOKE);
+        let r = g.reserve(Money::from_dollars(1)).unwrap();
+        assert_eq!(g.cost_spent(), Money::from_dollars(1));
+        r.settle(Money::from_dollars(0));
+        assert_eq!(g.cost_spent(), Money::ZERO);
+    }
+
+    #[test]
+    fn release_refunds_on_failure() {
+        let g = root(Rights::INVOKE);
+        let r = g.reserve(Money::from_dollars(1)).unwrap();
+        r.release();
+        assert_eq!(g.cost_spent(), Money::ZERO);
+        assert_eq!(g.calls_used(), 1); // the attempt still counts
+    }
+
+    #[test]
+    fn concurrent_reserve_cannot_overspend() {
+        let g = Arc::new(Grant::issue(
+            GrantId::new(1),
+            PrincipalId::new(1),
+            Rights::INVOKE,
+            limits(Some(100), Some(Money::from_dollars(5)), 0),
+        ));
+        let results = Arc::new(Mutex::new(Vec::new()));
+        let handles: Vec<_> = (0..10)
+            .map(|_| {
+                let g = g.clone();
+                let results = results.clone();
+                std::thread::spawn(move || {
+                    let ok = g.reserve(Money::from_dollars(1)).is_ok();
+                    results.lock().unwrap().push(ok);
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let ok = results.lock().unwrap().iter().filter(|ok| **ok).count();
+        assert_eq!(ok, 5, "exactly 5 of 10 concurrent $1 reservations succeed");
+    }
+}
