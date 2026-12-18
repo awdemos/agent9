@@ -610,6 +610,8 @@ async fn derived_namespace_limits_child_authority() {
         )
         .unwrap();
 
+    assert_eq!(child_ns.task(), TaskId::new(2));
+    assert_eq!(parent_ns.task(), TaskId::new(1));
     assert_eq!(child_ns.generation(), 1);
     assert!(child_ns.resolve(&editor_path).is_some());
     assert!(child_ns.resolve(&deploy_path).is_none());
