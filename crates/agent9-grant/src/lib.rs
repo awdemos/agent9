@@ -189,9 +189,9 @@ impl Grant {
     }
 
     pub fn remaining_cost(&self) -> Option<Money> {
-        self.limits
-            .max_cost
-            .and_then(|m| m.checked_sub(self.cost_spent()))
+        self.limits.max_cost.map(|maximum| Money {
+            micros: maximum.micros.saturating_sub(self.cost_spent().micros),
+        })
     }
 
     pub fn is_expired(&self) -> bool {
@@ -254,7 +254,10 @@ impl Grant {
         self.state.calls_used.fetch_add(1, Ordering::AcqRel);
         self.state
             .cost_spent_micros
-            .fetch_add(estimated_cost.micros, Ordering::AcqRel);
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |spent| {
+                Some(spent.saturating_add(estimated_cost.micros))
+            })
+            .expect("cost reservation always supplies a value");
         Ok(())
     }
 
@@ -417,11 +420,17 @@ fn adjust_cost(grant: &Grant, estimated: Money, actual: Money) {
     grant
         .state
         .cost_spent_micros
-        .fetch_sub(estimated.micros, Ordering::AcqRel);
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |spent| {
+            Some(spent.saturating_sub(estimated.micros))
+        })
+        .expect("estimate settlement always supplies a value");
     grant
         .state
         .cost_spent_micros
-        .fetch_add(actual.micros, Ordering::AcqRel);
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |spent| {
+            Some(spent.saturating_add(actual.micros))
+        })
+        .expect("actual settlement always supplies a value");
 }
 
 /// Conservative argument-schema narrowing check:
@@ -826,6 +835,50 @@ mod tests {
         }
         let ok = results.lock().unwrap().iter().filter(|ok| **ok).count();
         assert_eq!(ok, 5, "exactly 5 of 10 concurrent $1 reservations succeed");
+    }
+
+    #[test]
+    fn over_settlement_exhausts_finite_budget() {
+        let parent = Grant::issue(
+            GrantId::new(1),
+            PrincipalId::new(1),
+            Rights::INVOKE | Rights::DELEGATE,
+            limits(Some(10), Some(Money::from_dollars(1)), 3),
+        );
+        let mut request = req(Rights::INVOKE);
+        request.max_cost = Some(Money::from_dollars(1));
+        let child = parent.delegate(GrantId::new(2), request).unwrap();
+
+        let reservation = child.reserve(Money::from_dollars(1)).unwrap();
+        reservation.settle(Money::from_dollars(2));
+        assert_eq!(parent.cost_spent(), Money::from_dollars(2));
+        assert_eq!(parent.remaining_cost(), Some(Money::ZERO));
+        assert_eq!(child.remaining_cost(), Some(Money::ZERO));
+        assert!(matches!(
+            child.reserve(Money::from_dollars(1)),
+            Err(GrantCheckError::CostExhausted)
+        ));
+    }
+
+    #[test]
+    fn cost_accounting_saturates_instead_of_wrapping() {
+        let grant = Grant::issue(
+            GrantId::new(1),
+            PrincipalId::new(1),
+            Rights::INVOKE,
+            limits(Some(10), None, 0),
+        );
+        let reservation = grant
+            .reserve(Money {
+                micros: u64::MAX - 1,
+            })
+            .unwrap();
+        reservation.settle(Money {
+            micros: u64::MAX - 1,
+        });
+        let reservation = grant.reserve(Money { micros: 1 }).unwrap();
+        reservation.settle(Money { micros: u64::MAX });
+        assert_eq!(grant.cost_spent().micros, u64::MAX);
     }
 
     #[test]
