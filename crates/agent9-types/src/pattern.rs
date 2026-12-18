@@ -73,8 +73,8 @@ fn glob(pat: &str, val: &str) -> bool {
 fn seg_match(p: &[&str], r: &[&str]) -> bool {
     match (p.first(), r.first()) {
         (None, None) => true,
-        (None, Some(_)) | (Some(_), None) => false,
         (Some(&"**"), _) => (0..=r.len()).any(|i| seg_match(&p[1..], &r[i..])),
+        (None, Some(_)) | (Some(_), None) => false,
         (Some(&ps), Some(&rs)) => glob(ps, rs) && seg_match(&p[1..], &r[1..]),
     }
 }
@@ -82,8 +82,8 @@ fn seg_match(p: &[&str], r: &[&str]) -> bool {
 fn seg_covers(p: &[&str], o: &[&str]) -> bool {
     match (p.first(), o.first()) {
         (None, None) => true,
-        (None, Some(_)) | (Some(_), None) => false,
         (Some(&"**"), _) => (0..=o.len()).any(|i| seg_covers(&p[1..], &o[i..])),
+        (None, Some(_)) | (Some(_), None) => false,
         (Some(&ps), Some(&os)) => {
             if os == "**" {
                 false
@@ -148,6 +148,17 @@ mod tests {
         assert!(p("/repo/**").covers(&p("/repo/**")));
         assert!(!p("/repo/*").matches("/repo/a/b"));
         assert!(p("/repo/**").matches("/repo/a/b"));
+    }
+
+    #[test]
+    fn recursive_wildcard_accepts_zero_segments() {
+        assert_eq!(
+            (
+                p("/repo/**").matches("/repo"),
+                p("/repo/**").covers(&p("/repo"))
+            ),
+            (true, true)
+        );
     }
 
     #[test]

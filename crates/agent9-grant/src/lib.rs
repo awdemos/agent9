@@ -60,6 +60,23 @@ struct GrantState {
     cancel: CancellationToken,
 }
 
+#[derive(Default)]
+struct VisitedGrants {
+    states: std::collections::HashMap<*const GrantState, Arc<GrantState>>,
+}
+
+impl VisitedGrants {
+    fn insert(&mut self, state: &Arc<GrantState>) -> bool {
+        match self.states.entry(Arc::as_ptr(state)) {
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(Arc::clone(state));
+                true
+            }
+            std::collections::hash_map::Entry::Occupied(_) => false,
+        }
+    }
+}
+
 /// An issued grant. Clone the `Arc`, never duplicate the authority: all
 /// clones share one `GrantState`.
 #[derive(Clone)]
@@ -362,16 +379,12 @@ impl Grant {
     /// Return this grant's ID and the IDs of its live descendants.
     pub fn revocation_tree(&self) -> Vec<GrantId> {
         let mut tree = Vec::new();
-        self.collect_revocation_tree(&mut std::collections::HashSet::new(), &mut tree);
+        self.collect_revocation_tree(&mut VisitedGrants::default(), &mut tree);
         tree
     }
 
-    fn collect_revocation_tree(
-        &self,
-        visited: &mut std::collections::HashSet<*const GrantState>,
-        tree: &mut Vec<GrantId>,
-    ) {
-        if !visited.insert(Arc::as_ptr(&self.state)) {
+    fn collect_revocation_tree(&self, visited: &mut VisitedGrants, tree: &mut Vec<GrantId>) {
+        if !visited.insert(&self.state) {
             return;
         }
         tree.push(self.id);
@@ -392,11 +405,11 @@ impl Grant {
     /// Revoke this grant and, recursively, every live descendant. Cancels
     /// in-flight work through each grant's cancellation token.
     pub fn revoke(&self) {
-        self.revoke_recursive(&mut std::collections::HashSet::new());
+        self.revoke_recursive(&mut VisitedGrants::default());
     }
 
-    fn revoke_recursive(&self, visited: &mut std::collections::HashSet<*const GrantState>) {
-        if !visited.insert(Arc::as_ptr(&self.state)) {
+    fn revoke_recursive(&self, visited: &mut VisitedGrants) {
+        if !visited.insert(&self.state) {
             return;
         }
         self.state.revoked.store(true, Ordering::Release);
@@ -501,24 +514,14 @@ fn argument_schema_narrows(parent: Option<&Schema>, child: Option<&Schema>) -> b
 }
 
 fn narrowing_ok(parent: &serde_json::Value, child: &serde_json::Value) -> bool {
-    subschema_narrows(parent, child)
-}
-
-fn schema_tree_contains(value: &serde_json::Value, keywords: &[&str]) -> bool {
-    match value {
-        serde_json::Value::Object(object) => object.iter().any(|(key, value)| {
-            keywords.contains(&key.as_str()) || schema_tree_contains(value, keywords)
-        }),
-        serde_json::Value::Array(values) => values
-            .iter()
-            .any(|value| schema_tree_contains(value, keywords)),
-        _ => false,
-    }
-}
-
-fn subschema_narrows(parent: &serde_json::Value, child: &serde_json::Value) -> bool {
-    if parent == child {
+    if parent == child
+        || parent == &serde_json::Value::Bool(true)
+        || child == &serde_json::Value::Bool(false)
+    {
         return true;
+    }
+    if parent == &serde_json::Value::Bool(false) || child == &serde_json::Value::Bool(true) {
+        return false;
     }
     const REQUIRES_EQUALITY: &[&str] = &[
         "unevaluatedProperties",
@@ -528,6 +531,63 @@ fn subschema_narrows(parent: &serde_json::Value, child: &serde_json::Value) -> b
     ];
     if schema_tree_contains(parent, REQUIRES_EQUALITY) {
         return false;
+    }
+    subschema_narrows(parent, child)
+}
+
+fn schema_tree_contains(schema: &serde_json::Value, keywords: &[&str]) -> bool {
+    let Some(object) = schema.as_object() else {
+        return false;
+    };
+    if object.keys().any(|key| keywords.contains(&key.as_str())) {
+        return true;
+    }
+    object.iter().any(|(key, value)| match key.as_str() {
+        "$defs" | "definitions" | "properties" | "patternProperties" | "dependentSchemas" => {
+            value.as_object().is_some_and(|schemas| {
+                schemas
+                    .values()
+                    .any(|schema| schema_tree_contains(schema, keywords))
+            })
+        }
+        "dependencies" => value.as_object().is_some_and(|dependencies| {
+            dependencies.values().any(|dependency| {
+                (dependency.is_object() || dependency.is_boolean())
+                    && schema_tree_contains(dependency, keywords)
+            })
+        }),
+        "allOf" | "anyOf" | "oneOf" | "prefixItems" => value.as_array().is_some_and(|schemas| {
+            schemas
+                .iter()
+                .any(|schema| schema_tree_contains(schema, keywords))
+        }),
+        "items" => match value {
+            serde_json::Value::Array(schemas) => schemas
+                .iter()
+                .any(|schema| schema_tree_contains(schema, keywords)),
+            serde_json::Value::Object(_) | serde_json::Value::Bool(_) => {
+                schema_tree_contains(value, keywords)
+            }
+            _ => false,
+        },
+        "additionalItems"
+        | "additionalProperties"
+        | "contains"
+        | "contentSchema"
+        | "else"
+        | "if"
+        | "not"
+        | "propertyNames"
+        | "then"
+        | "unevaluatedItems"
+        | "unevaluatedProperties" => schema_tree_contains(value, keywords),
+        _ => false,
+    })
+}
+
+fn subschema_narrows(parent: &serde_json::Value, child: &serde_json::Value) -> bool {
+    if parent == child {
+        return true;
     }
     match (parent, child) {
         (serde_json::Value::Bool(true), _) => return true,
@@ -888,6 +948,20 @@ mod tests {
         child.revoke();
         assert!(grandchild.is_revoked());
         assert_eq!(parent.revocation_tree(), vec![GrantId::new(1)]);
+    }
+
+    #[test]
+    fn revocation_visitation_retains_state_ownership() {
+        let grant = root(Rights::INVOKE);
+        let weak = Arc::downgrade(&grant.state);
+        let mut visited = VisitedGrants::default();
+        assert!(visited.insert(&grant.state));
+        assert!(!visited.insert(&grant.state));
+
+        drop(grant);
+        assert!(weak.upgrade().is_some());
+        drop(visited);
+        assert!(weak.upgrade().is_none());
     }
 
     #[test]
@@ -1384,6 +1458,95 @@ mod tests {
             unexpected_delegation_results.is_empty(),
             "unexpected delegation results: {unexpected_delegation_results:#?}"
         );
+    }
+
+    #[test]
+    fn schema_keyword_lookalikes_do_not_block_safe_narrowing() {
+        let cases = [
+            (
+                "property name",
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "unevaluatedProperties": {
+                            "type": "string",
+                            "enum": ["staging", "production"]
+                        }
+                    }
+                }),
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "unevaluatedProperties": {
+                            "type": "string",
+                            "const": "staging"
+                        }
+                    }
+                }),
+            ),
+            (
+                "definition name",
+                serde_json::json!({
+                    "$defs": {"unevaluatedItems": {"type": "string"}},
+                    "type": "object",
+                    "properties": {
+                        "environment": {"type": "string", "enum": ["staging", "production"]}
+                    }
+                }),
+                serde_json::json!({
+                    "$defs": {"unevaluatedItems": {"type": "string"}},
+                    "type": "object",
+                    "properties": {
+                        "environment": {"type": "string", "const": "staging"}
+                    }
+                }),
+            ),
+            (
+                "const instance data",
+                serde_json::json!({"const": {"$dynamicRef": "staging"}}),
+                serde_json::json!({"enum": [{"$dynamicRef": "staging"}]}),
+            ),
+            (
+                "enum instance data",
+                serde_json::json!({
+                    "enum": [
+                        {"$recursiveRef": "staging"},
+                        {"$recursiveRef": "production"}
+                    ]
+                }),
+                serde_json::json!({"const": {"$recursiveRef": "staging"}}),
+            ),
+        ];
+
+        let mut rejections = Vec::new();
+        for (index, (name, parent, child)) in cases.into_iter().enumerate() {
+            let parent = schema_parent(serde_json::from_value(parent).unwrap());
+            let mut request = req(Rights::INVOKE);
+            request.argument_schema = Some(serde_json::from_value(child).unwrap());
+            if let Err(error) = parent.delegate(GrantId::new(index as u64 + 2), request) {
+                rejections.push(format!("{name}: {error:?}"));
+            }
+        }
+        assert!(
+            rejections.is_empty(),
+            "safe narrowing rejected: {rejections:#?}"
+        );
+    }
+
+    #[test]
+    fn false_schema_narrows_parent_with_unevaluated_keywords() {
+        let parent = schema_parent(
+            serde_json::from_value(serde_json::json!({
+                "type": "object",
+                "properties": {"environment": {"const": "staging"}},
+                "unevaluatedProperties": false
+            }))
+            .unwrap(),
+        );
+        let mut request = req(Rights::INVOKE);
+        request.argument_schema =
+            Some(serde_json::from_value(serde_json::Value::Bool(false)).unwrap());
+        assert!(parent.delegate(GrantId::new(2), request).is_ok());
     }
 
     #[test]
