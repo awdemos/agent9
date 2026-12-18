@@ -470,6 +470,22 @@ fn rand_fill(buf: &mut [u8; 16]) {
     rand::rng().fill_bytes(buf);
 }
 
+#[derive(Clone, Debug)]
+pub struct ChildMount {
+    pub path: agent9_types::AgentPath,
+    pub delegation: agent9_grant::DelegationRequest,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum DeriveNamespaceError {
+    #[error("parent mount not found: {0}")]
+    MissingMount(agent9_types::AgentPath),
+    #[error(transparent)]
+    Attenuation(#[from] agent9_grant::AttenuationError),
+    #[error(transparent)]
+    Namespace(#[from] agent9_namespace::NamespaceError),
+}
+
 /// Control-plane helpers: issuance and delegation with event logging.
 pub struct ControlPlane<'a> {
     broker: &'a Broker,
@@ -519,6 +535,54 @@ impl<'a> ControlPlane<'a> {
             parent: parent.id(),
         });
         Ok(child)
+    }
+
+    /// Derive a child snapshot by delegating selected mounts from a parent.
+    pub fn derive_namespace(
+        &self,
+        parent: &agent9_namespace::NamespaceSnapshot,
+        task: TaskId,
+        mounts: &[ChildMount],
+    ) -> Result<Arc<agent9_namespace::NamespaceSnapshot>, DeriveNamespaceError> {
+        let mut issued = Vec::new();
+        let result: Result<Arc<agent9_namespace::NamespaceSnapshot>, DeriveNamespaceError> =
+            (|| {
+                let mut builder = agent9_namespace::NamespaceBuilder::new(task, None);
+                for selected in mounts {
+                    let mount = parent
+                        .resolve(&selected.path)
+                        .ok_or_else(|| DeriveNamespaceError::MissingMount(selected.path.clone()))?;
+                    builder = match mount {
+                        agent9_namespace::Mount::Capability(parent_cap) => {
+                            let grant =
+                                self.delegate(parent_cap.grant(), selected.delegation.clone())?;
+                            issued.push(grant.clone());
+                            let cap = self.issue_cap(parent_cap.target(), grant);
+                            builder.mount_capability(selected.path.as_str(), cap)?
+                        }
+                        agent9_namespace::Mount::Resource {
+                            resource,
+                            grant: parent_grant,
+                        } => {
+                            let grant = self.delegate(parent_grant, selected.delegation.clone())?;
+                            issued.push(grant.clone());
+                            builder.mount_resource(selected.path.as_str(), *resource, grant)?
+                        }
+                    };
+                }
+                let snapshot = builder.build();
+                self.broker.events.append(Event::NamespaceConstructed {
+                    task,
+                    generation: snapshot.generation(),
+                });
+                Ok(snapshot)
+            })();
+        if result.is_err() {
+            for grant in issued {
+                self.revoke(&grant);
+            }
+        }
+        result
     }
 
     pub fn revoke(&self, grant: &Arc<agent9_grant::Grant>) {
