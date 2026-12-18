@@ -33,6 +33,8 @@ pub enum BrokerError {
     ApprovalRequired(ApprovalId),
     #[error("idempotency key conflicts with a different request")]
     IdempotencyConflict,
+    #[error("idempotency request is in flight")]
+    IdempotencyInFlight,
     #[error("provider error: {0}")]
     Provider(#[from] CallError),
 }
@@ -57,7 +59,7 @@ pub struct Approval {
 #[derive(Clone, Debug)]
 enum IdempotencyOutcome {
     InFlight,
-    Completed(Result<Value, String>),
+    Completed(Result<Value, CallError>),
 }
 
 #[derive(Clone, Debug)]
@@ -297,24 +299,40 @@ impl Broker {
                     .ok_or_else(|| self.deny(invocation, "missing idempotency_key"))?;
                 let mut table = self.idempotency.lock().expect("idempotency poisoned");
                 let cache_key = (grant.id(), descriptor.id, key.to_string());
-                if let Some(record) = table.get(&cache_key) {
+                let replay = if let Some(record) = table.get(&cache_key) {
                     if record.request_digest != digest {
-                        return Err(BrokerError::IdempotencyConflict);
+                        Some(Err(BrokerError::IdempotencyConflict))
+                    } else {
+                        // Replay: return the recorded outcome, never re-execute.
+                        Some(match &record.outcome {
+                            IdempotencyOutcome::InFlight => Err(BrokerError::IdempotencyInFlight),
+                            IdempotencyOutcome::Completed(Ok(v)) => Ok(Output {
+                                value: v.clone(),
+                                artifacts: vec![],
+                                cost: Money::ZERO,
+                            }),
+                            IdempotencyOutcome::Completed(Err(e)) => {
+                                Err(BrokerError::Provider(e.clone()))
+                            }
+                        })
                     }
-                    // Replay: return the recorded outcome, never re-execute.
-                    return match &record.outcome {
-                        IdempotencyOutcome::InFlight => Err(BrokerError::Provider(
-                            CallError::Provider("in flight".into()),
-                        )),
-                        IdempotencyOutcome::Completed(Ok(v)) => Ok(Output {
-                            value: v.clone(),
-                            artifacts: vec![],
-                            cost: Money::ZERO,
-                        }),
-                        IdempotencyOutcome::Completed(Err(e)) => {
-                            Err(BrokerError::Provider(CallError::Provider(e.clone())))
-                        }
-                    };
+                } else {
+                    None
+                };
+                if let Some(result) = replay {
+                    drop(table);
+                    if let Err(error) = &result
+                        && matches!(
+                            error,
+                            BrokerError::IdempotencyConflict | BrokerError::IdempotencyInFlight
+                        )
+                    {
+                        self.events.append(Event::InvocationDenied {
+                            invocation,
+                            reason: error.to_string(),
+                        });
+                    }
+                    return result;
                 }
                 table.insert(
                     cache_key,
@@ -477,7 +495,7 @@ impl Broker {
                         IdempotencyRecord {
                             invocation,
                             request_digest: digest.clone(),
-                            outcome: IdempotencyOutcome::Completed(Err(e.to_string())),
+                            outcome: IdempotencyOutcome::Completed(Err(e.clone())),
                         },
                     );
                 }
