@@ -10,11 +10,9 @@ use agent9_broker::{Broker, BrokerError, ControlPlane};
 use agent9_capability::CallError;
 use agent9_event::{ArtifactStore, Event, EventLog};
 use agent9_grant::{DelegationRequest, in_seconds};
-use agent9_namespace::{Cap, Mount, NamespaceBuilder};
+use agent9_namespace::{Cap, NamespaceBuilder};
 use agent9_provider::{boom, deploy, echo, slow};
-use agent9_types::{
-    AgentPath, GrantId, GrantLimits, Money, PrincipalId, ResourceId, Rights, TaskId,
-};
+use agent9_types::{AgentPath, GrantLimits, Money, PrincipalId, ResourceId, Rights, TaskId};
 use std::sync::Arc;
 use std::time::Duration;
 
