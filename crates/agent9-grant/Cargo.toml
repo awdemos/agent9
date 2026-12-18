@@ -5,7 +5,6 @@ edition.workspace = true
 
 [dependencies]
 agent9-types = { workspace = true }
-jsonschema = { workspace = true }
 schemars = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
