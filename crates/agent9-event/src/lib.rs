@@ -36,6 +36,7 @@ pub enum Event {
     },
     CapabilityRequested {
         invocation: InvocationId,
+        task: TaskId,
         capability: CapabilityId,
         version: String,
         principal: PrincipalId,

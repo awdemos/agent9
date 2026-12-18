@@ -116,12 +116,109 @@ impl agent9_capability::Capability for SurpriseCostProvider {
     }
 }
 
+struct CountingProvider {
+    descriptor: Arc<agent9_types::Descriptor>,
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+    output: &'static str,
+}
+
+impl CountingProvider {
+    fn new(
+        id: agent9_types::CapabilityId,
+        output: &'static str,
+        approval: agent9_types::ApprovalRequirement,
+        idempotency: agent9_types::IdempotencySemantics,
+    ) -> Self {
+        Self {
+            descriptor: Arc::new(agent9_types::Descriptor {
+                id,
+                version: "0.1.0".into(),
+                input_schema: serde_json::from_value(serde_json::json!({})).unwrap(),
+                output_schema: serde_json::from_value(serde_json::json!({})).unwrap(),
+                effects: Default::default(),
+                approval,
+                idempotency,
+                declared_cost: Money::ZERO,
+            }),
+            calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            output,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl agent9_capability::Capability for CountingProvider {
+    fn descriptor(&self) -> Arc<agent9_types::Descriptor> {
+        self.descriptor.clone()
+    }
+
+    async fn invoke(
+        &self,
+        _args: serde_json::Value,
+        _cx: agent9_capability::CallContext,
+    ) -> Result<agent9_capability::Output, agent9_capability::CallError> {
+        let calls = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        Ok(agent9_capability::Output {
+            value: serde_json::json!({"source": self.output, "calls": calls}),
+            artifacts: vec![],
+            cost: Money::ZERO,
+        })
+    }
+}
+
+#[tokio::test]
+async fn derivation_rejects_unregistered_parent_capability() {
+    let b = broker();
+    let cp = ControlPlane::new(&b);
+    let provider = Arc::new(CountingProvider::new(
+        b.ids().capability(),
+        "derivation",
+        agent9_types::ApprovalRequirement::Never,
+        agent9_types::IdempotencySemantics::None,
+    ));
+    let calls = provider.calls.clone();
+    let target = b.register(provider);
+    let parent = root_grant(&b, Rights::INVOKE | Rights::DELEGATE);
+    let unregistered = Cap::new(target, parent, TaskId::new(1));
+    let token = *unregistered.token_bytes();
+
+    let err = b
+        .invoke(&token, TaskId::new(1), serde_json::json!({}))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, BrokerError::UnknownHandle), "{err}");
+
+    let path = AgentPath::parse("/task/tools/editor").unwrap();
+    let parent_ns = NamespaceBuilder::new(TaskId::new(1), None)
+        .mount_capability(path.as_str(), unregistered)
+        .unwrap()
+        .build();
+    let event_start = b.events().len();
+    let err = cp
+        .derive_namespace(
+            &parent_ns,
+            TaskId::new(2),
+            &[selected(path.as_str(), Rights::INVOKE)],
+        )
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        DeriveNamespaceError::UnregisteredCapability(ref actual) if actual == &path
+    ));
+    assert!(
+        !b.events().entries()[event_start..]
+            .iter()
+            .any(|entry| matches!(entry.event, Event::GrantDelegated { .. }))
+    );
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
 #[tokio::test]
 async fn unregistered_capabilities_cannot_invoke() {
     let b = broker();
     let target = b.register(echo(b.ids().capability()));
     let grant = root_grant(&b, Rights::INVOKE);
-    let unregistered = Cap::new(target, grant);
+    let unregistered = Cap::new(target, grant, TaskId::new(1));
 
     let err = b
         .invoke(
@@ -139,7 +236,7 @@ async fn registered_token_invokes_and_unmounted_names_are_absent() {
     let b = broker();
     let target = b.register(echo(b.ids().capability()));
     let grant = root_grant(&b, Rights::READ | Rights::INVOKE | Rights::MOUNT);
-    let cap = ControlPlane::new(&b).issue_cap(target, grant.clone());
+    let cap = ControlPlane::new(&b).issue_cap(target, grant.clone(), TaskId::new(1));
     let ns = NamespaceBuilder::new(TaskId::new(1), None)
         .mount_resource("/task/goal", ResourceId::new(1), grant)
         .unwrap()
@@ -255,8 +352,8 @@ async fn revocation_cascades_and_beats_resolved_handles() {
         .unwrap();
 
     // Agent resolves handles before revocation.
-    let parent_cap = cp.issue_cap(target, parent.clone());
-    let child_cap = cp.issue_cap(target, child.clone());
+    let parent_cap = cp.issue_cap(target, parent.clone(), TaskId::new(1));
+    let child_cap = cp.issue_cap(target, child.clone(), TaskId::new(1));
 
     cp.revoke(&parent);
 
@@ -295,9 +392,10 @@ async fn revocation_cascades_and_beats_resolved_handles() {
 #[tokio::test]
 async fn approvals_cannot_be_replayed_with_altered_arguments() {
     let b = broker();
-    let target = b.register(deploy(b.ids().capability()));
+    let capability = b.ids().capability();
+    let target = b.register(deploy(capability));
     let g = root_grant(&b, Rights::INVOKE | Rights::MOUNT);
-    let cap = ControlPlane::new(&b).issue_cap(target, g.clone());
+    let cap = ControlPlane::new(&b).issue_cap(target, g.clone(), TaskId::new(1));
     let task = TaskId::new(1);
 
     let staging = serde_json::json!({
@@ -305,7 +403,7 @@ async fn approvals_cannot_be_replayed_with_altered_arguments() {
         "environment": "staging",
         "idempotency_key": "k1",
     });
-    let digest = Broker::request_digest("0.1.0", &staging);
+    let digest = Broker::request_digest(capability, "0.1.0", &staging);
 
     // No approval yet: denied.
     let err = b
@@ -318,6 +416,7 @@ async fn approvals_cannot_be_replayed_with_altered_arguments() {
     let id = b.grant_approval(
         g.principal(),
         vec![g.id()],
+        capability,
         "0.1.0".into(),
         digest.clone(),
         Duration::from_secs(60),
@@ -341,6 +440,71 @@ async fn approvals_cannot_be_replayed_with_altered_arguments() {
         .await
         .unwrap_err();
     assert!(matches!(err, BrokerError::ApprovalRequired(_)), "{err}");
+}
+
+#[tokio::test]
+async fn approval_does_not_cross_capabilities() {
+    let b = broker();
+    let cp = ControlPlane::new(&b);
+    let task = TaskId::new(1);
+    let capability_a = b.ids().capability();
+    let capability_b = b.ids().capability();
+    let provider_a = Arc::new(CountingProvider::new(
+        capability_a,
+        "approval-a",
+        agent9_types::ApprovalRequirement::Always,
+        agent9_types::IdempotencySemantics::None,
+    ));
+    let provider_b = Arc::new(CountingProvider::new(
+        capability_b,
+        "approval-b",
+        agent9_types::ApprovalRequirement::Always,
+        agent9_types::IdempotencySemantics::None,
+    ));
+    let calls_a = provider_a.calls.clone();
+    let calls_b = provider_b.calls.clone();
+    let target_a = b.register(provider_a);
+    let target_b = b.register(provider_b);
+    let grant = root_grant(&b, Rights::INVOKE);
+    let cap_a = cp.issue_cap(target_a, grant.clone(), task);
+    let cap_b = cp.issue_cap(target_b, grant.clone(), task);
+    let args = serde_json::json!({"request": "same"});
+
+    b.grant_approval(
+        grant.principal(),
+        vec![grant.id()],
+        capability_a,
+        "0.1.0".into(),
+        Broker::request_digest(capability_a, "0.1.0", &args),
+        Duration::from_secs(60),
+        PrincipalId::new(99),
+    );
+    let out_a = b
+        .invoke(cap_a.token_bytes(), task, args.clone())
+        .await
+        .unwrap();
+    assert_eq!(out_a.value["source"], "approval-a");
+    assert_eq!(calls_a.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    let err = b
+        .invoke(cap_b.token_bytes(), task, args.clone())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, BrokerError::ApprovalRequired(_)), "{err}");
+    assert_eq!(calls_b.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    b.grant_approval(
+        grant.principal(),
+        vec![grant.id()],
+        capability_b,
+        "0.1.0".into(),
+        Broker::request_digest(capability_b, "0.1.0", &args),
+        Duration::from_secs(60),
+        PrincipalId::new(99),
+    );
+    let out_b = b.invoke(cap_b.token_bytes(), task, args).await.unwrap();
+    assert_eq!(out_b.value["source"], "approval-b");
+    assert_eq!(calls_b.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 
 /// 5. Concurrent calls cannot overspend: budget reservation is atomic.
@@ -390,7 +554,7 @@ async fn provider_crash_is_unknown_not_failed() {
     let b = broker();
     let target = b.register(boom(b.ids().capability()));
     let g = root_grant(&b, Rights::INVOKE);
-    let cap = ControlPlane::new(&b).issue_cap(target, g);
+    let cap = ControlPlane::new(&b).issue_cap(target, g, TaskId::new(1));
     let err = b
         .invoke(cap.token_bytes(), TaskId::new(1), serde_json::json!({}))
         .await
@@ -418,7 +582,7 @@ async fn deadline_cancels_provider() {
     );
     let target = b.register(slow(b.ids().capability()));
     let g = root_grant(&b, Rights::INVOKE);
-    let cap = ControlPlane::new(&b).issue_cap(target, g);
+    let cap = ControlPlane::new(&b).issue_cap(target, g, TaskId::new(1));
     let err = b
         .invoke(
             cap.token_bytes(),
@@ -438,9 +602,10 @@ async fn deadline_cancels_provider() {
 #[tokio::test]
 async fn idempotency_key_replays_outcome() {
     let b = broker();
-    let target = b.register(deploy(b.ids().capability()));
+    let capability = b.ids().capability();
+    let target = b.register(deploy(capability));
     let g = root_grant(&b, Rights::INVOKE);
-    let cap = ControlPlane::new(&b).issue_cap(target, g.clone());
+    let cap = ControlPlane::new(&b).issue_cap(target, g.clone(), TaskId::new(1));
     let task = TaskId::new(1);
     let args = serde_json::json!({
         "application": "billing-api",
@@ -448,10 +613,11 @@ async fn idempotency_key_replays_outcome() {
         "idempotency_key": "dup-1",
     });
     // Approve once.
-    let digest = Broker::request_digest("0.1.0", &args);
+    let digest = Broker::request_digest(capability, "0.1.0", &args);
     b.grant_approval(
         g.principal(),
         vec![g.id()],
+        capability,
         "0.1.0".into(),
         digest,
         Duration::from_secs(60),
@@ -464,6 +630,63 @@ async fn idempotency_key_replays_outcome() {
     // Same key, same grant: replay, no second execution.
     let second = b.invoke(cap.token_bytes(), task, args).await.unwrap();
     assert_eq!(first.value, second.value);
+}
+
+#[tokio::test]
+async fn idempotency_does_not_cross_capabilities_or_requests() {
+    let b = broker();
+    let cp = ControlPlane::new(&b);
+    let task = TaskId::new(1);
+    let capability_a = b.ids().capability();
+    let capability_b = b.ids().capability();
+    let provider_a = Arc::new(CountingProvider::new(
+        capability_a,
+        "idempotency-a",
+        agent9_types::ApprovalRequirement::Never,
+        agent9_types::IdempotencySemantics::KeyRequired,
+    ));
+    let provider_b = Arc::new(CountingProvider::new(
+        capability_b,
+        "idempotency-b",
+        agent9_types::ApprovalRequirement::Never,
+        agent9_types::IdempotencySemantics::KeyRequired,
+    ));
+    let calls_a = provider_a.calls.clone();
+    let calls_b = provider_b.calls.clone();
+    let target_a = b.register(provider_a);
+    let target_b = b.register(provider_b);
+    let grant = root_grant(&b, Rights::INVOKE);
+    let cap_a = cp.issue_cap(target_a, grant.clone(), task);
+    let cap_b = cp.issue_cap(target_b, grant, task);
+    let args = serde_json::json!({
+        "request": "original",
+        "idempotency_key": "shared-key",
+    });
+
+    let first_a = b
+        .invoke(cap_a.token_bytes(), task, args.clone())
+        .await
+        .unwrap();
+    assert_eq!(first_a.value["source"], "idempotency-a");
+    let first_b = b
+        .invoke(cap_b.token_bytes(), task, args.clone())
+        .await
+        .unwrap();
+    assert_eq!(first_b.value["source"], "idempotency-b");
+    assert_eq!(calls_a.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(calls_b.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    let altered = serde_json::json!({
+        "request": "altered",
+        "idempotency_key": "shared-key",
+    });
+    let err = b
+        .invoke(cap_a.token_bytes(), task, altered)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, BrokerError::IdempotencyConflict), "{err}");
+    assert_eq!(calls_a.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(calls_b.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
@@ -507,8 +730,12 @@ async fn concurrent_sibling_invocations_cannot_overspend_parent() {
             },
         )
         .unwrap();
-    let first_token = *cp.issue_cap(target, first.clone()).token_bytes();
-    let second_token = *cp.issue_cap(target, second.clone()).token_bytes();
+    let first_token = *cp
+        .issue_cap(target, first.clone(), TaskId::new(1))
+        .token_bytes();
+    let second_token = *cp
+        .issue_cap(target, second.clone(), TaskId::new(1))
+        .token_bytes();
     let tokens = [first_token, second_token];
 
     let handles: Vec<_> = (0..8)
@@ -537,7 +764,8 @@ async fn concurrent_sibling_invocations_cannot_overspend_parent() {
 #[tokio::test]
 async fn parent_approval_does_not_authorize_child() {
     let b = broker();
-    let target = b.register(deploy(b.ids().capability()));
+    let capability = b.ids().capability();
+    let target = b.register(deploy(capability));
     let cp = ControlPlane::new(&b);
     let parent = root_grant(&b, Rights::INVOKE | Rights::DELEGATE);
     let child = cp
@@ -554,7 +782,7 @@ async fn parent_approval_does_not_authorize_child() {
             },
         )
         .unwrap();
-    let child_cap = cp.issue_cap(target, child.clone());
+    let child_cap = cp.issue_cap(target, child.clone(), TaskId::new(1));
     let task = TaskId::new(1);
     let staging = serde_json::json!({
         "application": "billing-api",
@@ -565,8 +793,9 @@ async fn parent_approval_does_not_authorize_child() {
     let approval = b.grant_approval(
         parent.principal(),
         vec![parent.id()],
+        capability,
         "0.1.0".into(),
-        Broker::request_digest("0.1.0", &staging),
+        Broker::request_digest(capability, "0.1.0", &staging),
         Duration::from_secs(60),
         PrincipalId::new(99),
     );
@@ -580,8 +809,9 @@ async fn parent_approval_does_not_authorize_child() {
     b.grant_approval(
         child.principal(),
         child.grant_chain(),
+        capability,
         "0.1.0".into(),
-        Broker::request_digest("0.1.0", &staging),
+        Broker::request_digest(capability, "0.1.0", &staging),
         Duration::from_secs(60),
         PrincipalId::new(99),
     );
@@ -612,9 +842,15 @@ fn parent_with_tools(
     let parent = root_grant(b, Rights::INVOKE | Rights::MOUNT | Rights::DELEGATE);
     let cp = ControlPlane::new(b);
     let namespace = NamespaceBuilder::new(TaskId::new(1), None)
-        .mount_capability("/task/tools/editor", cp.issue_cap(editor, parent.clone()))
+        .mount_capability(
+            "/task/tools/editor",
+            cp.issue_cap(editor, parent.clone(), TaskId::new(1)),
+        )
         .unwrap()
-        .mount_capability("/task/tools/deploy", cp.issue_cap(deploy, parent.clone()))
+        .mount_capability(
+            "/task/tools/deploy",
+            cp.issue_cap(deploy, parent.clone(), TaskId::new(1)),
+        )
         .unwrap()
         .build();
     (parent, namespace)
@@ -633,6 +869,74 @@ fn selected(path: &str, rights: Rights) -> ChildMount {
             scopes: vec![],
         },
     }
+}
+
+#[tokio::test]
+async fn child_token_rejects_parent_task() {
+    let b = broker();
+    let cp = ControlPlane::new(&b);
+    let capability = b.ids().capability();
+    let provider = Arc::new(CountingProvider::new(
+        capability,
+        "child",
+        agent9_types::ApprovalRequirement::Never,
+        agent9_types::IdempotencySemantics::None,
+    ));
+    let calls = provider.calls.clone();
+    let target = b.register(provider);
+    let parent = root_grant(&b, Rights::INVOKE | Rights::DELEGATE);
+    let path = AgentPath::parse("/task/tools/editor").unwrap();
+    let parent_ns = NamespaceBuilder::new(TaskId::new(1), None)
+        .mount_capability(path.as_str(), cp.issue_cap(target, parent, TaskId::new(1)))
+        .unwrap()
+        .build();
+    let child_ns = cp
+        .derive_namespace(
+            &parent_ns,
+            TaskId::new(2),
+            &[selected(path.as_str(), Rights::INVOKE)],
+        )
+        .unwrap();
+    let child_cap = match child_ns.resolve(&path) {
+        Some(Mount::Capability(cap)) => cap,
+        _ => panic!("child capability not mounted"),
+    };
+    let child_grant = child_cap.grant_id();
+    let child_token = *child_cap.token_bytes();
+
+    let err = b
+        .invoke(&child_token, TaskId::new(1), serde_json::json!({}))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, BrokerError::Denied(ref reason) if reason.contains("task")),
+        "{err}"
+    );
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    let entries = b.events().entries();
+    let requested = entries
+        .iter()
+        .find_map(|entry| match &entry.event {
+            Event::CapabilityRequested {
+                invocation,
+                task: attempted_task,
+                grant,
+                capability: requested_capability,
+                ..
+            } if *attempted_task == TaskId::new(1)
+                && *grant == child_grant
+                && *requested_capability == capability =>
+            {
+                Some(*invocation)
+            }
+            _ => None,
+        })
+        .expect("task mismatch has a capability request event");
+    assert!(entries.iter().any(|entry| matches!(
+        &entry.event,
+        Event::InvocationDenied { invocation, .. } if *invocation == requested
+    )));
 }
 
 #[tokio::test]
@@ -774,7 +1078,9 @@ async fn zero_estimate_provider_cannot_repeat_after_exhausting_budget() {
         Rights::INVOKE,
         limits(Some(100), Some(Money::from_dollars(1)), 0),
     );
-    let token = *cp.issue_cap(target, grant.clone()).token_bytes();
+    let token = *cp
+        .issue_cap(target, grant.clone(), TaskId::new(1))
+        .token_bytes();
 
     let first = b
         .invoke(&token, TaskId::new(1), serde_json::json!({}))
