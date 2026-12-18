@@ -40,20 +40,35 @@ fn root_grant(b: &Broker, rights: Rights) -> Arc<agent9_grant::Grant> {
     )
 }
 
-/// 1. Unmounted capabilities are unreachable: the namespace simply has no
-///    name for them, so there is nothing to resolve and no handle to forge
-///    (tokens are random and broker-resolved).
 #[tokio::test]
-async fn unmounted_capabilities_unreachable() {
+async fn unregistered_capabilities_cannot_invoke() {
     let b = broker();
     let target = b.register(echo(b.ids().capability()));
-    let g = root_grant(&b, Rights::READ | Rights::INVOKE | Rights::MOUNT);
+    let grant = root_grant(&b, Rights::INVOKE);
+    let unregistered = Cap::new(target, grant);
+
+    let err = b
+        .invoke(
+            unregistered.token_bytes(),
+            TaskId::new(1),
+            serde_json::json!({"message": "x"}),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, BrokerError::UnknownHandle), "{err}");
+}
+
+#[tokio::test]
+async fn registered_token_invokes_and_unmounted_names_are_absent() {
+    let b = broker();
+    let target = b.register(echo(b.ids().capability()));
+    let grant = root_grant(&b, Rights::READ | Rights::INVOKE | Rights::MOUNT);
+    let cap = ControlPlane::new(&b).issue_cap(target, grant.clone());
     let ns = NamespaceBuilder::new(TaskId::new(1), None)
-        .mount_resource("/task/goal", ResourceId::new(1), g.clone())
+        .mount_resource("/task/goal", ResourceId::new(1), grant)
         .unwrap()
         .build();
 
-    // /task/tools/deploy was never mounted.
     assert!(
         ns.resolve(&AgentPath::parse("/task/tools/deploy").unwrap())
             .is_none()
@@ -62,26 +77,15 @@ async fn unmounted_capabilities_unreachable() {
         ns.resolve(&AgentPath::parse("/task/credentials").unwrap())
             .is_none()
     );
-
-    // Even a correctly-shaped Cap for a *different* target cannot be used
-    // through this namespace: resolution is name-based, and the name is
-    // absent. A forged token fails broker resolution.
-    let forged = Cap::new(target, g.clone());
-    let err = b
-        .invoke(&forged, TaskId::new(1), serde_json::json!({"message": "x"}))
-        .await;
-    // The forged cap here points at a registered target with a live grant,
-    // so it succeeds at the broker — the point is the *namespace* never
-    // yields it. Verify the namespace side:
-    assert!(err.is_ok());
-    assert!(
-        ns.resolve(&AgentPath::parse("/task/tools/editor").unwrap())
-            .is_none()
-    );
-
-    // A cap whose grant was never mounted still can't be *discovered*;
-    // discovery requires a mount, and mounts require MOUNT right + build.
-    let _ = forged;
+    let out = b
+        .invoke(
+            cap.token_bytes(),
+            TaskId::new(1),
+            serde_json::json!({"message": "hello"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.value["echoed"], "hello");
 }
 
 /// 2. Child grants cannot escalate in any dimension.
@@ -174,16 +178,16 @@ async fn revocation_cascades_and_beats_resolved_handles() {
         )
         .unwrap();
 
-    // Agent resolves handles *before* revocation.
-    let parent_cap = Cap::new(target, parent.clone());
-    let child_cap = Cap::new(target, child.clone());
+    // Agent resolves handles before revocation.
+    let parent_cap = cp.issue_cap(target, parent.clone());
+    let child_cap = cp.issue_cap(target, child.clone());
 
     cp.revoke(&parent);
 
     assert!(child.is_revoked());
     let err = b
         .invoke(
-            &parent_cap,
+            parent_cap.token_bytes(),
             TaskId::new(1),
             serde_json::json!({"message": "x"}),
         )
@@ -192,7 +196,7 @@ async fn revocation_cascades_and_beats_resolved_handles() {
     assert!(matches!(err, BrokerError::Denied(_)), "{err}");
     let err = b
         .invoke(
-            &child_cap,
+            child_cap.token_bytes(),
             TaskId::new(1),
             serde_json::json!({"message": "x"}),
         )
@@ -217,6 +221,7 @@ async fn approvals_cannot_be_replayed_with_altered_arguments() {
     let b = broker();
     let target = b.register(deploy(b.ids().capability()));
     let g = root_grant(&b, Rights::INVOKE | Rights::MOUNT);
+    let cap = ControlPlane::new(&b).issue_cap(target, g.clone());
     let task = TaskId::new(1);
 
     let staging = serde_json::json!({
@@ -228,7 +233,7 @@ async fn approvals_cannot_be_replayed_with_altered_arguments() {
 
     // No approval yet: denied.
     let err = b
-        .invoke(&Cap::new(target, g.clone()), task, staging.clone())
+        .invoke(cap.token_bytes(), task, staging.clone())
         .await
         .unwrap_err();
     assert!(matches!(err, BrokerError::ApprovalRequired(_)), "{err}");
@@ -245,9 +250,7 @@ async fn approvals_cannot_be_replayed_with_altered_arguments() {
     assert!(id.get() > 0);
 
     // Same approved request: allowed.
-    let out = b
-        .invoke(&Cap::new(target, g.clone()), task, staging.clone())
-        .await;
+    let out = b.invoke(cap.token_bytes(), task, staging.clone()).await;
     assert!(out.is_ok(), "{out:?}");
 
     // Altered arguments (production instead of staging): different digest,
@@ -258,7 +261,7 @@ async fn approvals_cannot_be_replayed_with_altered_arguments() {
         "idempotency_key": "k1",
     });
     let err = b
-        .invoke(&Cap::new(target, g.clone()), task, production)
+        .invoke(cap.token_bytes(), task, production)
         .await
         .unwrap_err();
     assert!(matches!(err, BrokerError::ApprovalRequired(_)), "{err}");
@@ -311,12 +314,9 @@ async fn provider_crash_is_unknown_not_failed() {
     let b = broker();
     let target = b.register(boom(b.ids().capability()));
     let g = root_grant(&b, Rights::INVOKE);
+    let cap = ControlPlane::new(&b).issue_cap(target, g);
     let err = b
-        .invoke(
-            &Cap::new(target, g.clone()),
-            TaskId::new(1),
-            serde_json::json!({}),
-        )
+        .invoke(cap.token_bytes(), TaskId::new(1), serde_json::json!({}))
         .await
         .unwrap_err();
     match err {
@@ -342,9 +342,10 @@ async fn deadline_cancels_provider() {
     );
     let target = b.register(slow(b.ids().capability()));
     let g = root_grant(&b, Rights::INVOKE);
+    let cap = ControlPlane::new(&b).issue_cap(target, g);
     let err = b
         .invoke(
-            &Cap::new(target, g),
+            cap.token_bytes(),
             TaskId::new(1),
             serde_json::json!({"millis": 5000}),
         )
@@ -363,6 +364,7 @@ async fn idempotency_key_replays_outcome() {
     let b = broker();
     let target = b.register(deploy(b.ids().capability()));
     let g = root_grant(&b, Rights::INVOKE);
+    let cap = ControlPlane::new(&b).issue_cap(target, g.clone());
     let task = TaskId::new(1);
     let args = serde_json::json!({
         "application": "billing-api",
@@ -380,13 +382,10 @@ async fn idempotency_key_replays_outcome() {
         PrincipalId::new(99),
     );
     let first = b
-        .invoke(&Cap::new(target, g.clone()), task, args.clone())
+        .invoke(cap.token_bytes(), task, args.clone())
         .await
         .unwrap();
     // Same key, same grant: replay, no second execution.
-    let second = b
-        .invoke(&Cap::new(target, g.clone()), task, args)
-        .await
-        .unwrap();
+    let second = b.invoke(cap.token_bytes(), task, args).await.unwrap();
     assert_eq!(first.value, second.value);
 }
