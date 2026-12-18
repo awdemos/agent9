@@ -21,15 +21,17 @@ separate, unforgeable capability grant.**
 
 ## Status
 
-Slice 1-4 of DESIGN.md section 10: in-process providers, immutable namespace
-snapshots, opaque capabilities, grants with attenuation and cascading
-revocation, broker-mediated invocation with structured events, budgets,
-bound approvals, and idempotency-key reservation. Security tests live in
+Slices 1-5 of DESIGN.md section 10: in-process providers, immutable namespace
+snapshots, broker-authenticated opaque tokens, grants with attenuation and
+cascading revocation, derived child namespaces, aggregate ancestor budgets,
+broker-mediated invocation with structured events, exact-chain approvals, and
+idempotency-key reservation. Security tests live in
 `crates/agent9-broker/tests/security.rs`.
 
 ## Build
 
 ```sh
-cargo build --workspace
-cargo test --workspace
+forge build --workspace
+forge test --workspace
+forge run -p agent9d
 ```
