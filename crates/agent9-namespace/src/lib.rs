@@ -86,11 +86,16 @@ impl std::fmt::Debug for Mount {
 /// generation; mutation happens only through `NamespaceBuilder`.
 #[derive(Clone, Debug)]
 pub struct NamespaceSnapshot {
+    task: agent9_types::TaskId,
     generation: u64,
     mounts: Arc<BTreeMap<AgentPath, Mount>>,
 }
 
 impl NamespaceSnapshot {
+    pub fn task(&self) -> agent9_types::TaskId {
+        self.task
+    }
+
     pub fn generation(&self) -> u64 {
         self.generation
     }
@@ -201,6 +206,7 @@ impl NamespaceBuilder {
 
     pub fn build(self) -> Arc<NamespaceSnapshot> {
         Arc::new(NamespaceSnapshot {
+            task: self.task,
             generation: self.generation,
             mounts: Arc::new(self.mounts),
         })
