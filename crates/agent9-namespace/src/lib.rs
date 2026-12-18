@@ -41,6 +41,10 @@ impl Cap {
         &self.grant
     }
 
+    pub fn grant_arc(&self) -> &Arc<Grant> {
+        &self.grant
+    }
+
     pub fn grant_id(&self) -> GrantId {
         self.grant.id()
     }

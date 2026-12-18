@@ -39,6 +39,7 @@ pub enum Event {
         capability: CapabilityId,
         version: String,
         principal: PrincipalId,
+        grant: GrantId,
         request_digest: String,
     },
     InvocationAuthorized {
