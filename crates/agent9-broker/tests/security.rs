@@ -121,6 +121,7 @@ struct CountingProvider {
     calls: Arc<std::sync::atomic::AtomicUsize>,
     output: &'static str,
     error: Option<CallError>,
+    cost: Money,
     started: Option<Arc<tokio::sync::Notify>>,
     release: Option<Arc<tokio::sync::Notify>>,
 }
@@ -146,6 +147,7 @@ impl CountingProvider {
             calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             output,
             error: None,
+            cost: Money::ZERO,
             started: None,
             release: None,
         }
@@ -177,6 +179,14 @@ impl CountingProvider {
         provider.release = Some(release.clone());
         (provider, started, release)
     }
+
+    fn with_costs(mut self, declared: Money, actual: Money) -> Self {
+        Arc::get_mut(&mut self.descriptor)
+            .expect("descriptor is uniquely owned")
+            .declared_cost = declared;
+        self.cost = actual;
+        self
+    }
 }
 
 #[async_trait::async_trait]
@@ -203,7 +213,7 @@ impl agent9_capability::Capability for CountingProvider {
         Ok(agent9_capability::Output {
             value: serde_json::json!({"source": self.output, "calls": calls}),
             artifacts: vec![],
-            cost: Money::ZERO,
+            cost: self.cost,
         })
     }
 }
@@ -637,6 +647,386 @@ async fn deadline_cancels_provider() {
         matches!(err, BrokerError::Provider(CallError::Deadline)),
         "{err}"
     );
+}
+
+#[tokio::test]
+async fn caller_abandonment_settles_actual_cost() {
+    let b = broker();
+    let cp = ControlPlane::new(&b);
+    let capability = b.ids().capability();
+    let (provider, started, release) = CountingProvider::blocking(capability);
+    let provider = provider.with_costs(Money::from_dollars(1), Money::from_dollars(2));
+    let calls = provider.calls.clone();
+    let target = b.register(Arc::new(provider));
+    let grant = root_grant(&b, Rights::INVOKE);
+    let token = *cp
+        .issue_cap(target, grant.clone(), TaskId::new(1))
+        .token_bytes();
+    let args = serde_json::json!({
+        "request": "abandoned",
+        "idempotency_key": "abandoned-key",
+    });
+
+    let caller = {
+        let b = b.clone();
+        let args = args.clone();
+        tokio::spawn(async move { b.invoke(&token, TaskId::new(1), args).await })
+    };
+    started.notified().await;
+    let invocation = b
+        .events()
+        .entries()
+        .iter()
+        .find_map(|entry| match &entry.event {
+            Event::CapabilityRequested {
+                invocation,
+                grant: requested_grant,
+                ..
+            } if *requested_grant == grant.id() => Some(*invocation),
+            _ => None,
+        })
+        .expect("started provider has a request event");
+    caller.abort();
+    assert!(caller.await.unwrap_err().is_cancelled());
+    release.notify_one();
+
+    let events = b.events().clone();
+    tokio::time::timeout(Duration::from_secs(5), async move {
+        loop {
+            let terminated = events.entries().iter().any(|entry| match &entry.event {
+                Event::InvocationSucceeded {
+                    invocation: settled,
+                    ..
+                }
+                | Event::InvocationFailed {
+                    invocation: settled,
+                    ..
+                } => *settled == invocation,
+                _ => false,
+            });
+            if terminated {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("abandoned invocation reaches a terminal event");
+
+    assert_eq!(grant.cost_spent(), Money::from_dollars(2));
+    let replay = b
+        .invoke(&token, TaskId::new(1), args)
+        .await
+        .expect("idempotency record contains the completed output");
+    assert_eq!(replay.value["calls"], 1);
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    let entries = b.events().entries();
+    let terminal: Vec<_> = entries
+        .iter()
+        .filter(|entry| match &entry.event {
+            Event::InvocationSucceeded {
+                invocation: settled,
+                ..
+            }
+            | Event::InvocationFailed {
+                invocation: settled,
+                ..
+            } => *settled == invocation,
+            _ => false,
+        })
+        .collect();
+    assert_eq!(terminal.len(), 1, "terminal events: {terminal:?}");
+    assert!(matches!(
+        terminal[0].event,
+        Event::InvocationSucceeded {
+            terminal: agent9_types::TerminalState::Succeeded,
+            ..
+        }
+    ));
+}
+
+#[tokio::test]
+async fn budget_denial_does_not_poison_idempotency() {
+    let b = broker();
+    let cp = ControlPlane::new(&b);
+    let provider = Arc::new(
+        CountingProvider::new(
+            b.ids().capability(),
+            "budget-retry",
+            agent9_types::ApprovalRequirement::Never,
+            agent9_types::IdempotencySemantics::KeyRequired,
+        )
+        .with_costs(Money::from_dollars(1), Money::from_dollars(1)),
+    );
+    let calls = provider.calls.clone();
+    let target = b.register(provider);
+    let parent = cp.issue_grant(
+        PrincipalId::new(1),
+        Rights::INVOKE | Rights::DELEGATE,
+        limits(Some(100), Some(Money::from_dollars(1)), 1),
+    );
+    let child = cp
+        .delegate(
+            &parent,
+            DelegationRequest {
+                principal: PrincipalId::new(2),
+                rights: Rights::INVOKE,
+                expires_at: in_seconds(60),
+                max_calls: Some(10),
+                max_cost: Some(Money::from_dollars(1)),
+                argument_schema: None,
+                scopes: vec![],
+            },
+        )
+        .unwrap();
+    let token = *cp
+        .issue_cap(target, child.clone(), TaskId::new(1))
+        .token_bytes();
+    let args = serde_json::json!({
+        "request": "retry-after-budget",
+        "idempotency_key": "budget-key",
+    });
+    let held = parent.reserve(Money::from_dollars(1)).unwrap();
+
+    let denied = b
+        .invoke(&token, TaskId::new(1), args.clone())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(denied, BrokerError::Denied(ref reason) if reason.contains("cost budget")),
+        "{denied}"
+    );
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(child.cost_spent(), Money::ZERO);
+
+    held.release();
+    let output = b
+        .invoke(&token, TaskId::new(1), args)
+        .await
+        .expect("released budget permits the same idempotency key");
+    assert_eq!(output.value["source"], "budget-retry");
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(child.cost_spent(), Money::from_dollars(1));
+    assert_eq!(parent.cost_spent(), Money::from_dollars(1));
+}
+
+#[tokio::test]
+async fn cancellation_is_grant_scoped() {
+    let b = broker();
+    let cp = ControlPlane::new(&b);
+    let (provider_a, started_a, _release_a) = CountingProvider::blocking(b.ids().capability());
+    let (provider_b, started_b, release_b) = CountingProvider::blocking(b.ids().capability());
+    let target_a = b.register(Arc::new(provider_a));
+    let target_b = b.register(Arc::new(provider_b));
+    let parent = root_grant(&b, Rights::INVOKE | Rights::DELEGATE);
+    let request = |principal| DelegationRequest {
+        principal,
+        rights: Rights::INVOKE,
+        expires_at: in_seconds(60),
+        max_calls: Some(10),
+        max_cost: Some(Money::from_dollars(1)),
+        argument_schema: None,
+        scopes: vec![],
+    };
+    let grant_a = cp.delegate(&parent, request(PrincipalId::new(2))).unwrap();
+    let grant_b = cp.delegate(&parent, request(PrincipalId::new(3))).unwrap();
+    let token_a = *cp
+        .issue_cap(target_a, grant_a.clone(), TaskId::new(1))
+        .token_bytes();
+    let token_b = *cp
+        .issue_cap(target_b, grant_b, TaskId::new(1))
+        .token_bytes();
+    let args = serde_json::json!({"idempotency_key": "cancel-scope"});
+
+    let call_a = {
+        let b = b.clone();
+        let args = args.clone();
+        tokio::spawn(async move { b.invoke(&token_a, TaskId::new(1), args).await })
+    };
+    let call_b = {
+        let b = b.clone();
+        tokio::spawn(async move { b.invoke(&token_b, TaskId::new(1), args).await })
+    };
+    started_a.notified().await;
+    started_b.notified().await;
+
+    b.cancel_in_flight(grant_a.id());
+    let cancelled = call_a.await.unwrap();
+    assert!(
+        matches!(cancelled, Err(BrokerError::Provider(CallError::Cancelled))),
+        "{cancelled:?}"
+    );
+
+    release_b.notify_one();
+    let sibling = call_b
+        .await
+        .unwrap()
+        .expect("sibling grant remains runnable");
+    assert_eq!(sibling.value["source"], "blocking");
+}
+
+#[tokio::test]
+async fn invalid_grant_schema_returns_error() {
+    let b = broker();
+    let cp = ControlPlane::new(&b);
+    let provider = Arc::new(
+        CountingProvider::new(
+            b.ids().capability(),
+            "invalid-schema",
+            agent9_types::ApprovalRequirement::Never,
+            agent9_types::IdempotencySemantics::None,
+        )
+        .with_costs(Money::from_dollars(1), Money::from_dollars(1)),
+    );
+    let calls = provider.calls.clone();
+    let target = b.register(provider);
+    let parent = root_grant(&b, Rights::INVOKE | Rights::DELEGATE);
+    let schemas = [
+        serde_json::json!({"type": 42}),
+        serde_json::json!({"$ref": "#/$defs/missing"}),
+    ];
+
+    for (index, schema) in schemas.into_iter().enumerate() {
+        let child = cp
+            .delegate(
+                &parent,
+                DelegationRequest {
+                    principal: PrincipalId::new(10 + index as u64),
+                    rights: Rights::INVOKE,
+                    expires_at: in_seconds(60),
+                    max_calls: Some(10),
+                    max_cost: Some(Money::from_dollars(1)),
+                    argument_schema: Some(serde_json::from_value(schema).unwrap()),
+                    scopes: vec![],
+                },
+            )
+            .unwrap();
+        let token = *cp
+            .issue_cap(target, child.clone(), TaskId::new(1))
+            .token_bytes();
+        let event_start = b.events().len();
+
+        let error = b
+            .invoke(&token, TaskId::new(1), serde_json::json!({}))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, BrokerError::InvalidGrantSchema(_)),
+            "{error}"
+        );
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(child.calls_used(), 0);
+        assert_eq!(child.cost_spent(), Money::ZERO);
+        assert_eq!(parent.calls_used(), 0);
+        assert_eq!(parent.cost_spent(), Money::ZERO);
+
+        let entries = b.events().entries();
+        let invocation = entries[event_start..]
+            .iter()
+            .find_map(|entry| match &entry.event {
+                Event::CapabilityRequested {
+                    invocation,
+                    grant,
+                    task,
+                    ..
+                } if *grant == child.id() && *task == TaskId::new(1) => Some(*invocation),
+                _ => None,
+            })
+            .expect("invalid schema has a request event");
+        assert!(entries[event_start..].iter().any(|entry| matches!(
+            &entry.event,
+            Event::InvocationDenied {
+                invocation: denied,
+                reason,
+            } if *denied == invocation && reason.contains("invalid grant schema")
+        )));
+    }
+}
+
+#[tokio::test]
+async fn early_denials_have_request_lineage() {
+    let b = broker();
+    let cp = ControlPlane::new(&b);
+    let provider = Arc::new(CountingProvider::new(
+        b.ids().capability(),
+        "early-denial",
+        agent9_types::ApprovalRequirement::Never,
+        agent9_types::IdempotencySemantics::None,
+    ));
+    let calls = provider.calls.clone();
+    let target = b.register(provider);
+    let parent = root_grant(&b, Rights::INVOKE | Rights::DELEGATE);
+    let request = |principal| DelegationRequest {
+        principal,
+        rights: Rights::INVOKE,
+        expires_at: in_seconds(60),
+        max_calls: Some(1),
+        max_cost: Some(Money::from_dollars(1)),
+        argument_schema: None,
+        scopes: vec![],
+    };
+    let revoked = cp.delegate(&parent, request(PrincipalId::new(2))).unwrap();
+    let exhausted = cp.delegate(&parent, request(PrincipalId::new(3))).unwrap();
+    let task = TaskId::new(7);
+    let revoked_token = *cp.issue_cap(target, revoked.clone(), task).token_bytes();
+    let exhausted_token = *cp.issue_cap(target, exhausted.clone(), task).token_bytes();
+
+    cp.revoke(&revoked);
+    let revoked_start = b.events().len();
+    let revoked_error = b
+        .invoke(&revoked_token, task, serde_json::json!({}))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(revoked_error, BrokerError::Denied(ref reason) if reason.contains("revoked")),
+        "{revoked_error}"
+    );
+
+    b.invoke(&exhausted_token, task, serde_json::json!({}))
+        .await
+        .unwrap();
+    let exhausted_start = b.events().len();
+    let exhausted_error = b
+        .invoke(&exhausted_token, task, serde_json::json!({}))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(exhausted_error, BrokerError::Denied(ref reason) if reason.contains("call budget")),
+        "{exhausted_error}"
+    );
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    let entries = b.events().entries();
+    let assert_lineage = |event_start: usize, grant: GrantId, reason: &str| {
+        let events = &entries[event_start..];
+        let invocation = events
+            .iter()
+            .find_map(|entry| match &entry.event {
+                Event::InvocationDenied {
+                    invocation,
+                    reason: actual,
+                } if actual.contains(reason) => Some(*invocation),
+                _ => None,
+            })
+            .expect("denial event exists");
+        assert!(
+            events.iter().any(|entry| matches!(
+                &entry.event,
+                Event::CapabilityRequested {
+                    invocation: requested,
+                    grant: requested_grant,
+                    task: requested_task,
+                    ..
+                } if *requested == invocation
+                    && *requested_grant == grant
+                    && *requested_task == task
+            )),
+            "denial {invocation:?} lacks request lineage for {grant:?} and {task:?}"
+        );
+    };
+    assert_lineage(revoked_start, revoked.id(), "revoked");
+    assert_lineage(exhausted_start, exhausted.id(), "call budget");
 }
 
 /// Bonus: idempotency key replay returns the recorded outcome without
@@ -1210,6 +1600,162 @@ fn failed_derivation_revokes_grants_already_created() {
             &entry.event,
             Event::GrantRevoked { grant: revoked } if *revoked == grant
         )));
+    }
+}
+
+#[test]
+fn derivation_events_reconstruct_provenance() {
+    let b = broker();
+    let cp = ControlPlane::new(&b);
+    let (_parent, parent_ns) = parent_with_tools(&b);
+    let child_task = TaskId::new(2);
+    let child_ns = cp
+        .derive_namespace(
+            &parent_ns,
+            child_task,
+            &[selected("/task/tools/editor", Rights::INVOKE)],
+        )
+        .unwrap();
+    let child_grant = match child_ns.resolve(&AgentPath::parse("/task/tools/editor").unwrap()) {
+        Some(Mount::Capability(cap)) => cap.grant_id(),
+        _ => panic!("child capability not mounted"),
+    };
+
+    let second_parent = NamespaceBuilder::new(TaskId::new(1), Some(&parent_ns)).build();
+    assert_eq!(second_parent.generation(), 2);
+    let failed_task = TaskId::new(3);
+    let error = cp
+        .derive_namespace(
+            &second_parent,
+            failed_task,
+            &[
+                selected("/task/tools/editor", Rights::INVOKE),
+                selected("/task/tools/deploy", Rights::INVOKE | Rights::WRITE),
+            ],
+        )
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        DeriveNamespaceError::Attenuation(agent9_grant::AttenuationError::RightsEscalation)
+    ));
+
+    let entries = b.events().entries();
+    assert!(entries.iter().any(|entry| matches!(
+        &entry.event,
+        Event::NamespaceDerived {
+            task,
+            generation,
+            parent_task,
+            parent_generation,
+            grants,
+        } if *task == child_task
+            && *generation == child_ns.generation()
+            && *parent_task == parent_ns.task()
+            && *parent_generation == parent_ns.generation()
+            && grants.as_slice() == [child_grant]
+    )));
+
+    let rolled_back = entries
+        .iter()
+        .find_map(|entry| match &entry.event {
+            Event::GrantDelegated { grant, .. } if *grant != child_grant => Some(*grant),
+            _ => None,
+        })
+        .expect("failed derivation delegated one grant");
+    assert!(entries.iter().any(|entry| matches!(
+        &entry.event,
+        Event::NamespaceDerivationFailed {
+            task,
+            parent_task,
+            parent_generation,
+            grants,
+            error,
+        } if *task == failed_task
+            && *parent_task == second_parent.task()
+            && *parent_generation == second_parent.generation()
+            && grants.as_slice() == [rolled_back]
+            && error.contains("rights")
+    )));
+    assert!(entries.iter().any(|entry| matches!(
+        &entry.event,
+        Event::GrantRevoked { grant } if *grant == rolled_back
+    )));
+}
+
+#[test]
+fn delegation_and_revocation_events_are_ordered() {
+    let b = broker();
+    let cp = ControlPlane::new(&b);
+
+    for index in 0..32 {
+        let parent = root_grant(&b, Rights::INVOKE | Rights::DELEGATE);
+        let request = |principal| DelegationRequest {
+            principal,
+            rights: Rights::INVOKE,
+            expires_at: in_seconds(60),
+            max_calls: Some(1),
+            max_cost: Some(Money::from_dollars(1)),
+            argument_schema: None,
+            scopes: vec![],
+        };
+        let event_start = b.events().len();
+        let existing = cp.delegate(&parent, request(PrincipalId::new(2))).unwrap();
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let raced = std::thread::scope(|scope| {
+            let delegate = {
+                let b = b.clone();
+                let parent = parent.clone();
+                let barrier = barrier.clone();
+                scope.spawn(move || {
+                    barrier.wait();
+                    ControlPlane::new(&b).delegate(&parent, request(PrincipalId::new(3)))
+                })
+            };
+            let revoke = {
+                let b = b.clone();
+                let parent = parent.clone();
+                scope.spawn(move || {
+                    barrier.wait();
+                    ControlPlane::new(&b).revoke(&parent);
+                })
+            };
+            revoke.join().unwrap();
+            delegate.join().unwrap().ok()
+        });
+
+        assert!(existing.is_revoked());
+        let mut expected = vec![existing.id()];
+        if let Some(child) = raced {
+            assert!(
+                child.is_revoked(),
+                "raced child survived revocation {index}"
+            );
+            expected.push(child.id());
+        }
+        let entries = b.events().entries();
+        let events = &entries[event_start..];
+        for grant in expected {
+            let delegated = events
+                .iter()
+                .find_map(|entry| match &entry.event {
+                    Event::GrantDelegated {
+                        grant: delegated, ..
+                    } if *delegated == grant => Some(entry.seq),
+                    _ => None,
+                })
+                .expect("child delegation was logged");
+            let revoked = events
+                .iter()
+                .find_map(|entry| match &entry.event {
+                    Event::GrantRevoked { grant: revoked } if *revoked == grant => Some(entry.seq),
+                    _ => None,
+                })
+                .expect("revoked child has a revocation event");
+            assert!(
+                delegated < revoked,
+                "child {grant:?} revocation preceded delegation in race {index}"
+            );
+        }
     }
 }
 
