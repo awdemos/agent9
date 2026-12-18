@@ -264,23 +264,30 @@ impl Grant {
         ) {
             return Err(AttenuationError::ArgumentSchemaEscalation);
         }
-        for scope in &req.scopes {
-            if !self.limits.scopes.iter().any(|p| p.covers(scope)) {
-                return Err(AttenuationError::ScopeEscalation);
-            }
-        }
-        if let Some(child_max) = req.max_cost {
-            let remaining = self.remaining_cost().unwrap_or(Money::ZERO);
-            if child_max > remaining {
+        let max_calls = match (self.remaining_calls(), req.max_calls) {
+            (Some(remaining), Some(child)) if child > remaining => {
                 return Err(AttenuationError::BudgetEscalation);
             }
-        }
-        if let Some(child_max) = req.max_calls {
-            let remaining = self.remaining_calls().unwrap_or(0);
-            if child_max > remaining {
+            (Some(remaining), None) => Some(remaining),
+            (_, requested) => requested,
+        };
+        let max_cost = match (self.remaining_cost(), req.max_cost) {
+            (Some(remaining), Some(child)) if child > remaining => {
                 return Err(AttenuationError::BudgetEscalation);
             }
-        }
+            (Some(remaining), None) => Some(remaining),
+            (_, requested) => requested,
+        };
+        let scopes = if req.scopes.is_empty() {
+            self.limits.scopes.clone()
+        } else {
+            for scope in &req.scopes {
+                if !self.limits.scopes.iter().any(|p| p.covers(scope)) {
+                    return Err(AttenuationError::ScopeEscalation);
+                }
+            }
+            req.scopes.clone()
+        };
         if self.depth + 1 > self.limits.max_delegation_depth {
             return Err(AttenuationError::DepthExhausted);
         }
@@ -292,11 +299,11 @@ impl Grant {
             rights: req.rights,
             limits: GrantLimits {
                 expires_at: req.expires_at,
-                max_calls: req.max_calls,
-                max_cost: req.max_cost,
+                max_calls,
+                max_cost,
                 max_delegation_depth: self.limits.max_delegation_depth,
                 argument_schema: req.argument_schema,
-                scopes: req.scopes,
+                scopes,
             },
             depth: self.depth + 1,
             state: Arc::new(GrantState {
@@ -390,9 +397,9 @@ impl Reservation {
 /// Conservative argument-schema narrowing check:
 /// - parent None => anything allowed (child may narrow or not)
 /// - parent Some, child None => escalation (removes a constraint)
-/// - both Some => child must refine the parent. Full subsumption is
-///   undecidable; we check the pragmatic subset used for deployment-style
-///   narrowing: property subsets, const/enum tightening, type equality.
+/// - both Some => child must refine the parent. Supported constraints are
+///   checked recursively, and other parent constraint keywords must remain
+///   unchanged in the child schema.
 fn argument_schema_narrows(parent: Option<&Schema>, child: Option<&Schema>) -> bool {
     match (parent, child) {
         (None, _) => true,
@@ -410,70 +417,102 @@ fn argument_schema_narrows(parent: Option<&Schema>, child: Option<&Schema>) -> b
 }
 
 fn narrowing_ok(parent: &serde_json::Value, child: &serde_json::Value) -> bool {
-    // Top-level const in child: the const value must itself be valid under
-    // the parent schema (the child forces exactly that instance).
-    if let Some(child_const) = child.get("const") {
-        return jsonschema::is_valid(parent, child_const);
-    }
-    // Top-level enum narrowing: child enum must be a subset of parent's.
-    if let (Some(ce), Some(pe)) = (child.get("enum"), parent.get("enum")) {
-        return ce.as_array().is_some_and(|cv| {
-            pe.as_array()
-                .is_some_and(|pv| cv.iter().all(|v| pv.contains(v)))
-        });
-    }
-    // Property-level subset with recursive strictness.
-    let cp = child.get("properties").and_then(|p| p.as_object());
-    let pp = parent.get("properties").and_then(|p| p.as_object());
-    if let (Some(cp), Some(pp)) = (cp, pp) {
-        for (name, csub) in cp {
-            match pp.get(name) {
-                Some(psub) => {
-                    if !subschema_narrows(psub, csub) {
-                        return false;
-                    }
-                }
-                // Child adds a property the parent doesn't mention: allowed
-                // unless the parent forbids additional properties.
-                None => {
-                    if parent.get("additionalProperties") == Some(&serde_json::Value::Bool(false)) {
-                        return false;
-                    }
-                }
-            }
-        }
-    }
-    true
+    subschema_narrows(parent, child)
 }
 
 fn subschema_narrows(parent: &serde_json::Value, child: &serde_json::Value) -> bool {
-    if let (Some(pc), Some(cc)) = (parent.get("const"), child.get("const")) {
-        return pc == cc;
+    if parent == child {
+        return true;
     }
-    if let (Some(pe), Some(ce)) = (parent.get("enum"), child.get("enum")) {
-        return ce.as_array().is_some_and(|cv| {
-            pe.as_array()
-                .is_some_and(|pv| cv.iter().all(|v| pv.contains(v)))
-        });
+    if let Some(parent_const) = parent.get("const") {
+        let narrowed = child.get("const") == Some(parent_const)
+            || child
+                .get("enum")
+                .and_then(|value| value.as_array())
+                .is_some_and(|values| {
+                    !values.is_empty() && values.iter().all(|value| value == parent_const)
+                });
+        if !narrowed {
+            return false;
+        }
     }
-    if let (Some(pt), Some(ct)) = (parent.get("type"), child.get("type"))
-        && pt != ct
+    if let Some(parent_enum) = parent.get("enum").and_then(|value| value.as_array()) {
+        let narrowed = if let Some(child_const) = child.get("const") {
+            parent_enum.contains(child_const)
+        } else if let Some(child_enum) = child.get("enum").and_then(|value| value.as_array()) {
+            child_enum.iter().all(|value| parent_enum.contains(value))
+        } else {
+            false
+        };
+        if !narrowed {
+            return false;
+        }
+    }
+    if let Some(parent_type) = parent.get("type")
+        && child.get("type") != Some(parent_type)
     {
         return false;
     }
-    if let (Some(cp), Some(pp)) = (
-        child.get("properties").and_then(|p| p.as_object()),
-        parent.get("properties").and_then(|p| p.as_object()),
-    ) {
-        for (name, csub) in cp {
-            if let Some(psub) = pp.get(name)
-                && !subschema_narrows(psub, csub)
-            {
+    if let Some(parent_properties) = parent.get("properties").and_then(|value| value.as_object()) {
+        let Some(child_properties) = child.get("properties").and_then(|value| value.as_object())
+        else {
+            return parent_properties.is_empty();
+        };
+        for (name, parent_schema) in parent_properties {
+            let Some(child_schema) = child_properties.get(name) else {
+                return false;
+            };
+            if !subschema_narrows(parent_schema, child_schema) {
                 return false;
             }
         }
+        if parent.get("additionalProperties") == Some(&serde_json::Value::Bool(false)) {
+            for name in child_properties.keys() {
+                if !parent_properties.contains_key(name) {
+                    return false;
+                }
+            }
+        }
     }
-    true
+    if let Some(parent_required) = parent.get("required").and_then(|value| value.as_array()) {
+        let Some(child_required) = child.get("required").and_then(|value| value.as_array()) else {
+            return parent_required.is_empty();
+        };
+        if parent_required
+            .iter()
+            .any(|name| !child_required.contains(name))
+        {
+            return false;
+        }
+    }
+    if parent.get("additionalProperties") == Some(&serde_json::Value::Bool(false))
+        && child.get("additionalProperties") != Some(&serde_json::Value::Bool(false))
+    {
+        return false;
+    }
+    const STRUCTURAL: &[&str] = &[
+        "const",
+        "enum",
+        "type",
+        "properties",
+        "required",
+        "additionalProperties",
+    ];
+    const ANNOTATIONS: &[&str] = &[
+        "$schema",
+        "$id",
+        "title",
+        "description",
+        "examples",
+        "default",
+    ];
+    parent.as_object().is_none_or(|object| {
+        object.iter().all(|(key, value)| {
+            STRUCTURAL.contains(&key.as_str())
+                || ANNOTATIONS.contains(&key.as_str())
+                || child.get(key) == Some(value)
+        })
+    })
 }
 
 /// Convenience: expiry `secs` from now.
@@ -757,5 +796,67 @@ mod tests {
         }
         let ok = results.lock().unwrap().iter().filter(|ok| **ok).count();
         assert_eq!(ok, 5, "exactly 5 of 10 concurrent $1 reservations succeed");
+    }
+
+    #[test]
+    fn omitted_limits_inherit_parent_remaining_budget_and_scopes() {
+        let parent = root(Rights::INVOKE | Rights::DELEGATE);
+        let reservation = parent.reserve(Money::from_dollars(2)).unwrap();
+        reservation.settle(Money::from_dollars(2));
+
+        let child = parent
+            .delegate(GrantId::new(2), req(Rights::INVOKE))
+            .unwrap();
+        assert_eq!(child.limits().max_calls, Some(9));
+        assert_eq!(child.limits().max_cost, Some(Money::from_dollars(3)));
+        assert_eq!(child.limits().scopes, parent.limits().scopes);
+    }
+
+    #[test]
+    fn unlimited_parent_allows_limited_child() {
+        let parent = Grant::issue(
+            GrantId::new(1),
+            PrincipalId::new(1),
+            Rights::INVOKE | Rights::DELEGATE,
+            limits(None, None, 3),
+        );
+        let mut request = req(Rights::INVOKE);
+        request.max_calls = Some(2);
+        request.max_cost = Some(Money::from_dollars(1));
+        let child = parent.delegate(GrantId::new(2), request).unwrap();
+        assert_eq!(child.limits().max_calls, Some(2));
+        assert_eq!(child.limits().max_cost, Some(Money::from_dollars(1)));
+    }
+
+    #[test]
+    fn property_constraint_cannot_be_dropped() {
+        let parent_schema: Schema = serde_json::from_value(serde_json::json!({
+            "type": "object",
+            "properties": {
+                "environment": {"type": "string", "enum": ["staging", "production"]}
+            },
+            "required": ["environment"]
+        }))
+        .unwrap();
+        let dropped: Schema = serde_json::from_value(serde_json::json!({
+            "type": "object",
+            "properties": {"environment": {"type": "string"}}
+        }))
+        .unwrap();
+        let parent = Grant::issue(
+            GrantId::new(1),
+            PrincipalId::new(1),
+            Rights::INVOKE | Rights::DELEGATE,
+            GrantLimits {
+                argument_schema: Some(parent_schema),
+                ..limits(Some(10), None, 3)
+            },
+        );
+        let mut request = req(Rights::INVOKE);
+        request.argument_schema = Some(dropped);
+        assert!(matches!(
+            parent.delegate(GrantId::new(2), request),
+            Err(AttenuationError::ArgumentSchemaEscalation)
+        ));
     }
 }
