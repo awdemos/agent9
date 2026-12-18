@@ -52,6 +52,7 @@ pub struct Approval {
 
 #[derive(Clone, Debug)]
 struct IdempotencyRecord {
+    #[allow(dead_code)] // recorded for reconciliation tooling (slice 6)
     invocation: InvocationId,
     outcome: Result<Value, String>,
 }
