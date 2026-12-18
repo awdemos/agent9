@@ -76,6 +76,46 @@ impl agent9_capability::TypedCapability for DollarProvider {
     }
 }
 
+struct SurpriseCostProvider {
+    descriptor: Arc<agent9_types::Descriptor>,
+}
+
+impl SurpriseCostProvider {
+    fn new(id: agent9_types::CapabilityId) -> Self {
+        Self {
+            descriptor: Arc::new(agent9_types::Descriptor {
+                id,
+                version: "0.1.0".into(),
+                input_schema: serde_json::from_value(serde_json::json!({})).unwrap(),
+                output_schema: serde_json::from_value(serde_json::json!({})).unwrap(),
+                effects: Default::default(),
+                approval: agent9_types::ApprovalRequirement::Never,
+                idempotency: agent9_types::IdempotencySemantics::None,
+                declared_cost: Money::ZERO,
+            }),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl agent9_capability::Capability for SurpriseCostProvider {
+    fn descriptor(&self) -> Arc<agent9_types::Descriptor> {
+        self.descriptor.clone()
+    }
+
+    async fn invoke(
+        &self,
+        _args: serde_json::Value,
+        _cx: agent9_capability::CallContext,
+    ) -> Result<agent9_capability::Output, agent9_capability::CallError> {
+        Ok(agent9_capability::Output {
+            value: serde_json::json!({"ok": true}),
+            artifacts: vec![],
+            cost: Money::from_dollars(1),
+        })
+    }
+}
+
 #[tokio::test]
 async fn unregistered_capabilities_cannot_invoke() {
     let b = broker();
@@ -722,4 +762,34 @@ fn failed_derivation_revokes_grants_already_created() {
             Event::GrantRevoked { grant: revoked } if *revoked == grant
         )));
     }
+}
+
+#[tokio::test]
+async fn zero_estimate_provider_cannot_repeat_after_exhausting_budget() {
+    let b = broker();
+    let target = b.register(Arc::new(SurpriseCostProvider::new(b.ids().capability())));
+    let cp = ControlPlane::new(&b);
+    let grant = cp.issue_grant(
+        PrincipalId::new(1),
+        Rights::INVOKE,
+        limits(Some(100), Some(Money::from_dollars(1)), 0),
+    );
+    let token = *cp.issue_cap(target, grant.clone()).token_bytes();
+
+    let first = b
+        .invoke(&token, TaskId::new(1), serde_json::json!({}))
+        .await
+        .unwrap();
+    assert_eq!(first.value["ok"], true);
+    assert_eq!(grant.cost_spent(), Money::from_dollars(1));
+
+    let err = b
+        .invoke(&token, TaskId::new(1), serde_json::json!({}))
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        BrokerError::Denied(ref reason) if reason.contains("cost budget exhausted")
+    ));
+    assert_eq!(grant.cost_spent(), Money::from_dollars(1));
 }

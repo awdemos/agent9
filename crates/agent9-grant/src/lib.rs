@@ -214,6 +214,9 @@ impl Grant {
         if self.remaining_calls() == Some(0) {
             return Err(GrantCheckError::CallsExhausted);
         }
+        if self.remaining_cost() == Some(Money::ZERO) {
+            return Err(GrantCheckError::CostExhausted);
+        }
         Ok(())
     }
 
@@ -917,6 +920,23 @@ mod tests {
         assert_eq!(child.remaining_cost(), Some(Money::ZERO));
         assert!(matches!(
             child.reserve(Money::from_dollars(1)),
+            Err(GrantCheckError::CostExhausted)
+        ));
+    }
+
+    #[test]
+    fn zero_estimate_cannot_continue_after_budget_exhaustion() {
+        let grant = Grant::issue(
+            GrantId::new(1),
+            PrincipalId::new(1),
+            Rights::INVOKE,
+            limits(Some(10), Some(Money::from_dollars(1)), 0),
+        );
+        let reservation = grant.reserve(Money::ZERO).unwrap();
+        reservation.settle(Money::from_dollars(1));
+        assert_eq!(grant.remaining_cost(), Some(Money::ZERO));
+        assert!(matches!(
+            grant.reserve(Money::ZERO),
             Err(GrantCheckError::CostExhausted)
         ));
     }
