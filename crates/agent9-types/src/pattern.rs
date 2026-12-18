@@ -85,7 +85,9 @@ fn seg_covers(p: &[&str], o: &[&str]) -> bool {
         (None, Some(_)) | (Some(_), None) => false,
         (Some(&"**"), _) => (0..=o.len()).any(|i| seg_covers(&p[1..], &o[i..])),
         (Some(&ps), Some(&os)) => {
-            if os.contains('*') {
+            if os == "**" {
+                false
+            } else if os.contains('*') {
                 // Child is broader in this segment; only a full '*' parent
                 // may cover it.
                 ps == "*" && seg_covers(&p[1..], &o[1..])
@@ -138,6 +140,14 @@ mod tests {
         assert!(!p("/repo/*").covers(&p("/repo/agent9/**")));
         assert!(p("/repo/**").covers(&p("/repo/agent9/**")));
         assert!(!p("/repo/*").covers(&p("/other/*")));
+    }
+
+    #[test]
+    fn single_segment_wildcard_does_not_cover_recursive_wildcard() {
+        assert!(!p("/repo/*").covers(&p("/repo/**")));
+        assert!(p("/repo/**").covers(&p("/repo/**")));
+        assert!(!p("/repo/*").matches("/repo/a/b"));
+        assert!(p("/repo/**").matches("/repo/a/b"));
     }
 
     #[test]
