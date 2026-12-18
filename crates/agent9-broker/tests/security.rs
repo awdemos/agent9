@@ -496,3 +496,70 @@ async fn concurrent_sibling_invocations_cannot_overspend_parent() {
     assert_eq!(parent.calls_used(), 3);
     assert_eq!(first.calls_used() + second.calls_used(), 3);
 }
+
+#[tokio::test]
+async fn parent_approval_does_not_authorize_child() {
+    let b = broker();
+    let target = b.register(deploy(b.ids().capability()));
+    let cp = ControlPlane::new(&b);
+    let parent = root_grant(&b, Rights::INVOKE | Rights::DELEGATE);
+    let child = cp
+        .delegate(
+            &parent,
+            DelegationRequest {
+                principal: parent.principal(),
+                rights: Rights::INVOKE,
+                expires_at: in_seconds(60),
+                max_calls: None,
+                max_cost: None,
+                argument_schema: None,
+                scopes: vec![],
+            },
+        )
+        .unwrap();
+    let child_cap = cp.issue_cap(target, child.clone());
+    let task = TaskId::new(1);
+    let staging = serde_json::json!({
+        "application": "billing-api",
+        "environment": "staging",
+        "idempotency_key": "exact-chain"
+    });
+
+    let approval = b.grant_approval(
+        parent.principal(),
+        vec![parent.id()],
+        "0.1.0".into(),
+        Broker::request_digest("0.1.0", &staging),
+        Duration::from_secs(60),
+        PrincipalId::new(99),
+    );
+    assert!(approval.get() > 0);
+    let err = b
+        .invoke(child_cap.token_bytes(), task, staging.clone())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, BrokerError::ApprovalRequired(_)), "{err}");
+
+    b.grant_approval(
+        child.principal(),
+        child.grant_chain(),
+        "0.1.0".into(),
+        Broker::request_digest("0.1.0", &staging),
+        Duration::from_secs(60),
+        PrincipalId::new(99),
+    );
+    let out = b
+        .invoke(child_cap.token_bytes(), task, staging)
+        .await
+        .unwrap();
+    assert_eq!(out.value["deployed"], "billing-api");
+    assert!(b.events().entries().iter().any(|entry| matches!(
+        &entry.event,
+        Event::CapabilityRequested { grant, .. } if *grant == child.id()
+    )));
+    assert!(b.events().entries().iter().any(|entry| matches!(
+        &entry.event,
+        Event::GrantDelegated { grant, parent: parent_id }
+            if *grant == child.id() && *parent_id == parent.id()
+    )));
+}

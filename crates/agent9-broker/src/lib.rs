@@ -69,9 +69,6 @@ pub struct Broker {
     idempotency: Mutex<HashMap<(GrantId, String), IdempotencyRecord>>,
     /// Invocations currently in flight, for cancellation fan-out.
     in_flight: Mutex<HashMap<InvocationId, tokio_util::sync::CancellationToken>>,
-    /// child grant -> parent grant, recorded by the control plane so
-    /// approval bindings can walk the grant chain.
-    grant_parents: Mutex<HashMap<GrantId, GrantId>>,
     default_timeout: Duration,
 }
 
@@ -86,7 +83,6 @@ impl Broker {
             approvals: Mutex::new(HashMap::new()),
             idempotency: Mutex::new(HashMap::new()),
             in_flight: Mutex::new(HashMap::new()),
-            grant_parents: Mutex::new(HashMap::new()),
             default_timeout: Duration::from_secs(30),
         }
     }
@@ -183,17 +179,14 @@ impl Broker {
         if !needed {
             return Ok(());
         }
+        let grant_chain = grant.grant_chain();
         let approvals = self.approvals.lock().expect("approvals poisoned");
         let ok = approvals.values().any(|a| {
             a.principal == principal
                 && a.capability_version == descriptor.version
                 && a.request_digest == digest
                 && a.expires_at > SystemTime::now()
-                && grant_chain_matches(
-                    &a.grant_chain,
-                    grant,
-                    &self.grant_parents.lock().expect("grant parents poisoned"),
-                )
+                && a.grant_chain == grant_chain
         });
         if ok {
             Ok(())
@@ -242,6 +235,7 @@ impl Broker {
             capability: descriptor.id,
             version: descriptor.version.clone(),
             principal: grant.principal(),
+            grant: grant.id(),
             request_digest: digest.clone(),
         });
         if let Err(e) = self.check_approval(&descriptor, grant.principal(), &grant, &digest) {
@@ -471,21 +465,6 @@ impl Broker {
     }
 }
 
-fn grant_chain_matches(
-    chain: &[GrantId],
-    grant: &agent9_grant::Grant,
-    parents: &HashMap<GrantId, GrantId>,
-) -> bool {
-    let mut current = Some(grant.id());
-    while let Some(id) = current {
-        if chain.contains(&id) {
-            return true;
-        }
-        current = parents.get(&id).copied();
-    }
-    false
-}
-
 fn rand_fill(buf: &mut [u8; 16]) {
     use rand::Rng;
     rand::rng().fill_bytes(buf);
@@ -535,11 +514,6 @@ impl<'a> ControlPlane<'a> {
     ) -> Result<Arc<agent9_grant::Grant>, agent9_grant::AttenuationError> {
         let id = self.broker.ids.grant();
         let child = parent.delegate(id, req)?;
-        self.broker
-            .grant_parents
-            .lock()
-            .expect("grant parents poisoned")
-            .insert(id, parent.id());
         self.broker.events.append(Event::GrantDelegated {
             grant: id,
             parent: parent.id(),
