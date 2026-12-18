@@ -2,11 +2,10 @@
 //! (DESIGN.md sections 1 and 5).
 //!
 //! Pipeline per invocation:
-//! resolve → authenticate handle → check revocation/deadline → validate
-//! input schema → enforce grant argument constraints → canonical request
-//! digest → policy/approval → atomically reserve budget + idempotency key →
-//! log Requested/Authorized → execute with cancellation and deadline →
-//! commit artifacts → settle cost → log terminal outcome.
+//! resolve -> authenticate handle -> digest and log request -> task and grant
+//! pre-checks -> policy/approval -> grant argument constraints -> idempotency
+//! and budget reservation -> log Authorized -> execute with cancellation and
+//! deadline -> commit artifacts -> settle cost -> log terminal outcome.
 
 use agent9_capability::{CallContext, CallError, Capability, Output, ScopedArtifactWriter};
 use agent9_event::{ArtifactStore, Event, EventLog};
@@ -17,7 +16,7 @@ use agent9_types::{
     PrincipalId, TaskId, TerminalState,
 };
 use serde_json::Value;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
@@ -29,6 +28,8 @@ pub enum BrokerError {
     Grant(#[from] GrantCheckError),
     #[error("denied: {0}")]
     Denied(String),
+    #[error("invalid grant schema: {0}")]
+    InvalidGrantSchema(String),
     #[error("approval required (id {0:?})")]
     ApprovalRequired(ApprovalId),
     #[error("idempotency key conflicts with a different request")]
@@ -64,10 +65,14 @@ enum IdempotencyOutcome {
 
 #[derive(Clone, Debug)]
 struct IdempotencyRecord {
-    #[allow(dead_code)] // recorded for reconciliation tooling (slice 6)
     invocation: InvocationId,
     request_digest: String,
     outcome: IdempotencyOutcome,
+}
+
+struct InFlight {
+    cancellation: tokio_util::sync::CancellationToken,
+    grant_chain: Vec<GrantId>,
 }
 
 pub struct Broker {
@@ -77,11 +82,12 @@ pub struct Broker {
     events: Arc<EventLog>,
     artifacts: Arc<ArtifactStore>,
     approvals: Mutex<HashMap<ApprovalId, Approval>>,
+    control: Mutex<()>,
     /// (grant, capability, key) -> record. Lives for the grant's lifetime; a
     /// revoked grant's keys die with it because reservations fail first.
     idempotency: Mutex<HashMap<(GrantId, CapabilityId, String), IdempotencyRecord>>,
     /// Invocations currently in flight, for cancellation fan-out.
-    in_flight: Mutex<HashMap<InvocationId, tokio_util::sync::CancellationToken>>,
+    in_flight: Mutex<HashMap<InvocationId, InFlight>>,
     default_timeout: Duration,
 }
 
@@ -94,6 +100,7 @@ impl Broker {
             events,
             artifacts,
             approvals: Mutex::new(HashMap::new()),
+            control: Mutex::new(()),
             idempotency: Mutex::new(HashMap::new()),
             in_flight: Mutex::new(HashMap::new()),
             default_timeout: Duration::from_secs(30),
@@ -235,26 +242,38 @@ impl Broker {
 
     /// Resolve an opaque token and invoke through the live registered grant.
     pub async fn invoke(
-        &self,
+        self: &Arc<Self>,
         token: &[u8; 32],
+        task_id: TaskId,
+        args: Value,
+    ) -> Result<Output, BrokerError> {
+        let broker = self.clone();
+        let token = *token;
+        tokio::spawn(async move { broker.invoke_inner(token, task_id, args).await })
+            .await
+            .unwrap_or_else(|error| {
+                Err(BrokerError::Provider(CallError::Unknown(format!(
+                    "invocation supervisor failed: {error}"
+                ))))
+            })
+    }
+
+    async fn invoke_inner(
+        self: Arc<Self>,
+        token: [u8; 32],
         task_id: TaskId,
         args: Value,
     ) -> Result<Output, BrokerError> {
         let (cap, _) = self
             .registry
-            .resolve(token)
+            .resolve(&token)
             .ok_or(BrokerError::UnknownHandle)?;
         let invocation = self.ids.invocation();
         let grant = cap.grant().clone();
         let provider = self.lookup(&cap)?;
         let descriptor = provider.descriptor();
 
-        // 1. Revocation / deadline / rights / call budget (pre-check).
-        grant
-            .check_invoke()
-            .map_err(|e| self.deny(invocation, &e.to_string()))?;
-
-        // 2. Canonical digest + approval policy.
+        // 1. Canonical digest + request lineage.
         let digest = Self::request_digest(descriptor.id, &descriptor.version, &args);
         self.events.append(Event::CapabilityRequested {
             invocation,
@@ -265,6 +284,11 @@ impl Broker {
             grant: grant.id(),
             request_digest: digest.clone(),
         });
+
+        // 2. Revocation / deadline / rights / call budget + approval policy.
+        grant
+            .check_invoke()
+            .map_err(|e| self.deny(invocation, &e.to_string()))?;
         if cap.task() != task_id {
             return Err(self.deny(
                 invocation,
@@ -284,10 +308,21 @@ impl Broker {
         }
 
         // 3. Grant argument constraints (narrowing schemas on the grant).
-        if let Some(schema) = &grant.limits().argument_schema
-            && !jsonschema::is_valid(schema.as_value(), &args)
-        {
-            return Err(self.deny(invocation, "grant argument constraint violated"));
+        if let Some(schema) = &grant.limits().argument_schema {
+            let validator = match jsonschema::validator_for(schema.as_value()) {
+                Ok(validator) => validator,
+                Err(error) => {
+                    let error = BrokerError::InvalidGrantSchema(error.to_string());
+                    self.events.append(Event::InvocationDenied {
+                        invocation,
+                        reason: error.to_string(),
+                    });
+                    return Err(error);
+                }
+            };
+            if !validator.is_valid(&args) {
+                return Err(self.deny(invocation, "grant argument constraint violated"));
+            }
         }
 
         // 4. Idempotency: reserve the key atomically.
@@ -348,9 +383,23 @@ impl Broker {
         };
 
         // 5. Atomic budget reservation (declared cost as estimate).
-        let reservation = grant
-            .reserve(descriptor.declared_cost)
-            .map_err(|e| self.deny(invocation, &e.to_string()))?;
+        let reservation = match grant.reserve(descriptor.declared_cost) {
+            Ok(reservation) => reservation,
+            Err(error) => {
+                if let Some(key) = &idem_key {
+                    let cache_key = (grant.id(), descriptor.id, key.clone());
+                    let mut table = self.idempotency.lock().expect("idempotency poisoned");
+                    let remove = table.get(&cache_key).is_some_and(|record| {
+                        record.invocation == invocation
+                            && matches!(record.outcome, IdempotencyOutcome::InFlight)
+                    });
+                    if remove {
+                        table.remove(&cache_key);
+                    }
+                }
+                return Err(self.deny(invocation, &error.to_string()));
+            }
+        };
         self.events
             .append(Event::InvocationAuthorized { invocation });
 
@@ -365,10 +414,13 @@ impl Broker {
             artifacts: ScopedArtifactWriter::new(self.artifacts.clone(), invocation),
             progress: progress_tx,
         };
-        self.in_flight
-            .lock()
-            .expect("in-flight poisoned")
-            .insert(invocation, cancel.clone());
+        self.in_flight.lock().expect("in-flight poisoned").insert(
+            invocation,
+            InFlight {
+                cancellation: cancel.clone(),
+                grant_chain: grant.grant_chain(),
+            },
+        );
         self.events.append(Event::InvocationStarted { invocation });
 
         // Drain provider progress notes into the event log.
@@ -505,20 +557,19 @@ impl Broker {
         result.map_err(BrokerError::Provider)
     }
 
-    /// Cancel every in-flight invocation under a grant (used by revocation
-    /// tooling; the grant's own token already fires on revoke).
+    /// Cancel in-flight invocations whose grant chain contains the grant.
     pub fn cancel_in_flight(&self, grant_id: GrantId) {
         let tokens: Vec<_> = self
             .in_flight
             .lock()
             .expect("in-flight poisoned")
             .values()
-            .cloned()
+            .filter(|entry| entry.grant_chain.contains(&grant_id))
+            .map(|entry| entry.cancellation.clone())
             .collect();
-        for t in tokens {
-            t.cancel();
+        for token in tokens {
+            token.cancel();
         }
-        let _ = grant_id;
     }
 
     fn deny(&self, invocation: InvocationId, reason: &str) -> BrokerError {
@@ -596,6 +647,7 @@ impl<'a> ControlPlane<'a> {
         parent: &Arc<agent9_grant::Grant>,
         req: agent9_grant::DelegationRequest,
     ) -> Result<Arc<agent9_grant::Grant>, agent9_grant::AttenuationError> {
+        let _guard = self.broker.control.lock().expect("control poisoned");
         let id = self.broker.ids.grant();
         let child = parent.delegate(id, req)?;
         self.broker.events.append(Event::GrantDelegated {
@@ -612,6 +664,8 @@ impl<'a> ControlPlane<'a> {
         task: TaskId,
         mounts: &[ChildMount],
     ) -> Result<Arc<agent9_namespace::NamespaceSnapshot>, DeriveNamespaceError> {
+        let parent_task = parent.task();
+        let parent_generation = parent.generation();
         let mut issued = Vec::new();
         let result: Result<Arc<agent9_namespace::NamespaceSnapshot>, DeriveNamespaceError> =
             (|| {
@@ -656,36 +710,47 @@ impl<'a> ControlPlane<'a> {
                         }
                     };
                 }
-                let snapshot = builder.build();
+                Ok(builder.build())
+            })();
+        match result {
+            Ok(snapshot) => {
                 self.broker.events.append(Event::NamespaceConstructed {
                     task,
                     generation: snapshot.generation(),
                 });
+                self.broker.events.append(Event::NamespaceDerived {
+                    task,
+                    generation: snapshot.generation(),
+                    parent_task,
+                    parent_generation,
+                    grants: issued.iter().map(|grant| grant.id()).collect(),
+                });
                 Ok(snapshot)
-            })();
-        if result.is_err() {
-            for grant in issued {
-                self.revoke(&grant);
+            }
+            Err(error) => {
+                let grants: Vec<_> = issued.iter().map(|grant| grant.id()).collect();
+                for grant in &issued {
+                    self.revoke(grant);
+                }
+                self.broker.events.append(Event::NamespaceDerivationFailed {
+                    task,
+                    parent_task,
+                    parent_generation,
+                    grants,
+                    error: error.to_string(),
+                });
+                Err(error)
             }
         }
-        result
     }
 
     pub fn revoke(&self, grant: &Arc<agent9_grant::Grant>) {
+        let _guard = self.broker.control.lock().expect("control poisoned");
+        let tree = grant.revocation_tree();
         grant.revoke();
-        self.revoke_tree(grant, &mut BTreeSet::new());
-    }
-
-    fn revoke_tree(&self, grant: &Arc<agent9_grant::Grant>, seen: &mut BTreeSet<GrantId>) {
-        if !seen.insert(grant.id()) {
-            return;
+        for grant in tree {
+            self.broker.events.append(Event::GrantRevoked { grant });
         }
-        self.broker
-            .events
-            .append(Event::GrantRevoked { grant: grant.id() });
-        // Children are weak-linked inside the grant tree; the broker logs
-        // revocation for the root it was asked about. Descendant state is
-        // already revoked by `Grant::revoke`'s cascade.
     }
 }
 

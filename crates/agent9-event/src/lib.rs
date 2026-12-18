@@ -22,6 +22,20 @@ pub enum Event {
         task: TaskId,
         generation: u64,
     },
+    NamespaceDerived {
+        task: TaskId,
+        generation: u64,
+        parent_task: TaskId,
+        parent_generation: u64,
+        grants: Vec<GrantId>,
+    },
+    NamespaceDerivationFailed {
+        task: TaskId,
+        parent_task: TaskId,
+        parent_generation: u64,
+        grants: Vec<GrantId>,
+        error: String,
+    },
     GrantIssued {
         grant: GrantId,
         principal: PrincipalId,
