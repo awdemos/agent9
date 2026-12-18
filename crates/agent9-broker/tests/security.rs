@@ -40,6 +40,48 @@ fn root_grant(b: &Broker, rights: Rights) -> Arc<agent9_grant::Grant> {
     )
 }
 
+struct DollarProvider {
+    descriptor: Arc<agent9_types::Descriptor>,
+}
+
+impl DollarProvider {
+    fn new(id: agent9_types::CapabilityId) -> Self {
+        let input_schema = serde_json::from_value(serde_json::json!({})).unwrap();
+        let output_schema = serde_json::from_value(serde_json::json!({})).unwrap();
+        Self {
+            descriptor: Arc::new(agent9_types::Descriptor {
+                id,
+                version: "0.1.0".into(),
+                input_schema,
+                output_schema,
+                effects: Default::default(),
+                approval: agent9_types::ApprovalRequirement::Never,
+                idempotency: agent9_types::IdempotencySemantics::None,
+                declared_cost: Money::from_dollars(1),
+            }),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl agent9_capability::Capability for DollarProvider {
+    fn descriptor(&self) -> Arc<agent9_types::Descriptor> {
+        self.descriptor.clone()
+    }
+
+    async fn invoke(
+        &self,
+        _args: serde_json::Value,
+        _cx: agent9_capability::CallContext,
+    ) -> Result<agent9_capability::Output, agent9_capability::CallError> {
+        Ok(agent9_capability::Output {
+            value: serde_json::json!({"ok": true}),
+            artifacts: vec![],
+            cost: Money::from_dollars(1),
+        })
+    }
+}
+
 #[tokio::test]
 async fn unregistered_capabilities_cannot_invoke() {
     let b = broker();
@@ -388,4 +430,69 @@ async fn idempotency_key_replays_outcome() {
     // Same key, same grant: replay, no second execution.
     let second = b.invoke(cap.token_bytes(), task, args).await.unwrap();
     assert_eq!(first.value, second.value);
+}
+
+#[tokio::test]
+async fn concurrent_sibling_invocations_cannot_overspend_parent() {
+    let b = broker();
+    let target = b.register(Arc::new(DollarProvider::new(b.ids().capability())));
+    let cp = ControlPlane::new(&b);
+    let parent = cp.issue_grant(
+        PrincipalId::new(1),
+        Rights::INVOKE | Rights::DELEGATE,
+        limits(Some(100), Some(Money::from_dollars(3)), 3),
+    );
+    let first = cp
+        .delegate(
+            &parent,
+            DelegationRequest {
+                principal: PrincipalId::new(2),
+                rights: Rights::INVOKE,
+                expires_at: in_seconds(60),
+                max_calls: Some(100),
+                max_cost: Some(Money::from_dollars(3)),
+                argument_schema: None,
+                scopes: vec![],
+            },
+        )
+        .unwrap();
+    let second = cp
+        .delegate(
+            &parent,
+            DelegationRequest {
+                principal: PrincipalId::new(3),
+                rights: Rights::INVOKE,
+                expires_at: in_seconds(60),
+                max_calls: Some(100),
+                max_cost: Some(Money::from_dollars(3)),
+                argument_schema: None,
+                scopes: vec![],
+            },
+        )
+        .unwrap();
+    let first_token = *cp.issue_cap(target, first.clone()).token_bytes();
+    let second_token = *cp.issue_cap(target, second.clone()).token_bytes();
+    let tokens = [first_token, second_token];
+
+    let handles: Vec<_> = (0..8)
+        .map(|index| {
+            let b = b.clone();
+            let token = tokens[index % 2];
+            tokio::spawn(async move {
+                b.invoke(&token, TaskId::new(1), serde_json::json!({}))
+                    .await
+            })
+        })
+        .collect();
+    let mut succeeded = 0;
+    for handle in handles {
+        if handle.await.unwrap().is_ok() {
+            succeeded += 1;
+        }
+    }
+
+    assert_eq!(succeeded, 3);
+    assert_eq!(parent.cost_spent(), Money::from_dollars(3));
+    assert_eq!(parent.calls_used(), 3);
+    assert_eq!(first.calls_used() + second.calls_used(), 3);
 }

@@ -64,7 +64,7 @@ struct GrantState {
 #[derive(Clone)]
 pub struct Grant {
     id: GrantId,
-    parent: Option<GrantId>,
+    parent: Option<Arc<Grant>>,
     principal: PrincipalId,
     rights: Rights,
     limits: GrantLimits,
@@ -79,7 +79,7 @@ impl std::fmt::Debug for Grant {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Grant")
             .field("id", &self.id)
-            .field("parent", &self.parent)
+            .field("parent", &self.parent())
             .field("principal", &self.principal)
             .field("rights", &self.rights)
             .field("depth", &self.depth)
@@ -144,7 +144,16 @@ impl Grant {
         self.id
     }
     pub fn parent(&self) -> Option<GrantId> {
-        self.parent
+        self.parent.as_ref().map(|parent| parent.id())
+    }
+    pub fn grant_chain(&self) -> Vec<GrantId> {
+        let mut chain = vec![self.id];
+        let mut current = self;
+        while let Some(parent) = &current.parent {
+            chain.push(parent.id);
+            current = parent;
+        }
+        chain
     }
     pub fn principal(&self) -> PrincipalId {
         self.principal
@@ -206,21 +215,37 @@ impl Grant {
         Ok(())
     }
 
-    /// Atomically reserve a call plus an estimated cost. The returned
-    /// `Reservation` must be settled (charge actual) or released (refund
-    /// estimate). Dropping it without settling leaves the estimate charged
-    /// (fail-closed).
+    /// Reserve a call and estimated cost at this grant and every ancestor.
+    /// Ancestors are reserved root first, and a local failure releases the
+    /// ancestor estimates. Dropping the reservation leaves estimates charged.
     pub fn reserve(&self, estimated_cost: Money) -> Result<Reservation, GrantCheckError> {
         self.check_invoke()?;
+        let parent = match &self.parent {
+            Some(parent) => Some(Box::new(parent.reserve(estimated_cost)?)),
+            None => None,
+        };
+        match self.reserve_local(estimated_cost) {
+            Ok(()) => Ok(Reservation {
+                grant: self.clone(),
+                estimated: estimated_cost,
+                parent,
+            }),
+            Err(error) => {
+                if let Some(parent) = parent {
+                    parent.release();
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn reserve_local(&self, estimated_cost: Money) -> Result<(), GrantCheckError> {
         let _guard = self
             .state
             .budget_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        // Re-check under the lock: a concurrent reservation may have spent it.
-        if self.remaining_calls() == Some(0) {
-            return Err(GrantCheckError::CallsExhausted);
-        }
+        self.check_invoke()?;
         if let Some(remaining) = self.remaining_cost()
             && estimated_cost.micros > remaining.micros
         {
@@ -230,16 +255,13 @@ impl Grant {
         self.state
             .cost_spent_micros
             .fetch_add(estimated_cost.micros, Ordering::AcqRel);
-        Ok(Reservation {
-            grant: self.clone(),
-            estimated: estimated_cost,
-        })
+        Ok(())
     }
 
     /// Derive a strictly-narrower child grant. Enforces every attenuation
     /// rule in DESIGN.md section 4.
     pub fn delegate(
-        &self,
+        self: &Arc<Self>,
         id: GrantId,
         req: DelegationRequest,
     ) -> Result<Arc<Grant>, AttenuationError> {
@@ -294,7 +316,7 @@ impl Grant {
 
         let child = Arc::new(Grant {
             id,
-            parent: Some(self.id),
+            parent: Some(self.clone()),
             principal: req.principal,
             rights: req.rights,
             limits: GrantLimits {
@@ -347,12 +369,13 @@ impl Grant {
     }
 }
 
-/// A budget reservation. `settle` charges the actual cost (refunding the
-/// unused estimate); `release` refunds the full estimate on failure. The
-/// call count is never refunded — a consumed attempt stays consumed.
+/// A budget reservation spanning a grant and its ancestors. `settle` applies
+/// actual cost at every level; `release` refunds every estimate. Consumed
+/// call attempts are never refunded.
 pub struct Reservation {
     grant: Grant,
     estimated: Money,
+    parent: Option<Box<Reservation>>,
 }
 
 impl Reservation {
@@ -361,37 +384,44 @@ impl Reservation {
     }
 
     pub fn settle(self, actual: Money) {
-        let grant = &self.grant;
-        let _guard = grant
-            .state
-            .budget_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        // spent currently includes `estimated`; move it to `actual`.
-        // If actual exceeded the estimate, the overage is charged on top
-        // (the broker surfaces this in the invocation record).
-        grant
-            .state
-            .cost_spent_micros
-            .fetch_sub(self.estimated.micros, Ordering::AcqRel);
-        grant
-            .state
-            .cost_spent_micros
-            .fetch_add(actual.micros, Ordering::AcqRel);
+        let Reservation {
+            grant,
+            estimated,
+            parent,
+        } = self;
+        adjust_cost(&grant, estimated, actual);
+        if let Some(parent) = parent {
+            parent.settle(actual);
+        }
     }
 
     pub fn release(self) {
-        let grant = &self.grant;
-        let _guard = grant
-            .state
-            .budget_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        grant
-            .state
-            .cost_spent_micros
-            .fetch_sub(self.estimated.micros, Ordering::AcqRel);
+        let Reservation {
+            grant,
+            estimated,
+            parent,
+        } = self;
+        adjust_cost(&grant, estimated, Money::ZERO);
+        if let Some(parent) = parent {
+            parent.release();
+        }
     }
+}
+
+fn adjust_cost(grant: &Grant, estimated: Money, actual: Money) {
+    let _guard = grant
+        .state
+        .budget_lock
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    grant
+        .state
+        .cost_spent_micros
+        .fetch_sub(estimated.micros, Ordering::AcqRel);
+    grant
+        .state
+        .cost_spent_micros
+        .fetch_add(actual.micros, Ordering::AcqRel);
 }
 
 /// Conservative argument-schema narrowing check:
@@ -796,6 +826,60 @@ mod tests {
         }
         let ok = results.lock().unwrap().iter().filter(|ok| **ok).count();
         assert_eq!(ok, 5, "exactly 5 of 10 concurrent $1 reservations succeed");
+    }
+
+    #[test]
+    fn child_reservation_settles_at_every_ancestor() {
+        let parent = root(Rights::INVOKE | Rights::DELEGATE);
+        let mut request = req(Rights::INVOKE);
+        request.max_cost = Some(Money::from_dollars(2));
+        let child = parent.delegate(GrantId::new(2), request).unwrap();
+
+        let reservation = child.reserve(Money::from_dollars(1)).unwrap();
+        assert_eq!(parent.cost_spent(), Money::from_dollars(1));
+        assert_eq!(child.cost_spent(), Money::from_dollars(1));
+        reservation.settle(Money { micros: 500_000 });
+        assert_eq!(parent.cost_spent(), Money { micros: 500_000 });
+        assert_eq!(child.cost_spent(), Money { micros: 500_000 });
+    }
+
+    #[test]
+    fn concurrent_siblings_cannot_overspend_parent() {
+        let parent = Grant::issue(
+            GrantId::new(1),
+            PrincipalId::new(1),
+            Rights::INVOKE | Rights::DELEGATE,
+            limits(Some(100), Some(Money::from_dollars(3)), 3),
+        );
+        let mut first_request = req(Rights::INVOKE);
+        first_request.max_cost = Some(Money::from_dollars(3));
+        let first = parent.delegate(GrantId::new(2), first_request).unwrap();
+        let mut second_request = req(Rights::INVOKE);
+        second_request.max_cost = Some(Money::from_dollars(3));
+        let second = parent.delegate(GrantId::new(3), second_request).unwrap();
+
+        let reservations = Arc::new(Mutex::new(Vec::new()));
+        let handles: Vec<_> = (0..10)
+            .map(|index| {
+                let child = if index % 2 == 0 {
+                    first.clone()
+                } else {
+                    second.clone()
+                };
+                let reservations = reservations.clone();
+                std::thread::spawn(move || {
+                    if let Ok(reservation) = child.reserve(Money::from_dollars(1)) {
+                        reservations.lock().unwrap().push(reservation);
+                    }
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        assert_eq!(reservations.lock().unwrap().len(), 3);
+        assert_eq!(parent.cost_spent(), Money::from_dollars(3));
     }
 
     #[test]
