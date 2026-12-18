@@ -53,6 +53,7 @@ struct GrantState {
     revoked: AtomicBool,
     calls_used: AtomicU64,
     cost_spent_micros: AtomicU64,
+    cost_overflowed: AtomicBool,
     /// Serializes budget reservation so two concurrent calls cannot both
     /// pass a remaining-budget check and overspend (DESIGN.md section 5).
     budget_lock: Mutex<()>,
@@ -133,6 +134,7 @@ impl Grant {
                 revoked: AtomicBool::new(false),
                 calls_used: AtomicU64::new(0),
                 cost_spent_micros: AtomicU64::new(0),
+                cost_overflowed: AtomicBool::new(false),
                 budget_lock: Mutex::new(()),
                 cancel: CancellationToken::new(),
             }),
@@ -335,6 +337,7 @@ impl Grant {
                 revoked: AtomicBool::new(false),
                 calls_used: AtomicU64::new(0),
                 cost_spent_micros: AtomicU64::new(0),
+                cost_overflowed: AtomicBool::new(false),
                 budget_lock: Mutex::new(()),
                 cancel: CancellationToken::new(),
             }),
@@ -422,20 +425,23 @@ fn adjust_cost(grant: &Grant, estimated: Money, actual: Money) {
         .budget_lock
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    grant
-        .state
-        .cost_spent_micros
-        .try_update(Ordering::AcqRel, Ordering::Acquire, |spent| {
-            Some(spent.saturating_sub(estimated.micros))
-        })
-        .expect("estimate settlement always supplies a value");
-    grant
-        .state
-        .cost_spent_micros
-        .try_update(Ordering::AcqRel, Ordering::Acquire, |spent| {
-            Some(spent.saturating_add(actual.micros))
-        })
-        .expect("actual settlement always supplies a value");
+    if grant.state.cost_overflowed.load(Ordering::Acquire) {
+        return;
+    }
+    let spent = grant.state.cost_spent_micros.load(Ordering::Acquire);
+    let unreserved = spent.saturating_sub(estimated.micros);
+    if let Some(total) = unreserved.checked_add(actual.micros) {
+        grant
+            .state
+            .cost_spent_micros
+            .store(total, Ordering::Release);
+    } else {
+        grant
+            .state
+            .cost_spent_micros
+            .store(u64::MAX, Ordering::Release);
+        grant.state.cost_overflowed.store(true, Ordering::Release);
+    }
 }
 
 /// Conservative argument-schema narrowing check:
@@ -934,6 +940,27 @@ mod tests {
         let reservation = grant.reserve(Money { micros: 1 }).unwrap();
         reservation.settle(Money { micros: u64::MAX });
         assert_eq!(grant.cost_spent().micros, u64::MAX);
+    }
+
+    #[test]
+    fn release_after_saturation_cannot_reopen_budget() {
+        let grant = Grant::issue(
+            GrantId::new(1),
+            PrincipalId::new(1),
+            Rights::INVOKE,
+            limits(Some(10), Some(Money { micros: u64::MAX }), 0),
+        );
+        let first = grant.reserve(Money { micros: 1 }).unwrap();
+        let second = grant.reserve(Money { micros: 1 }).unwrap();
+        first.settle(Money { micros: u64::MAX });
+        second.release();
+
+        assert_eq!(grant.cost_spent().micros, u64::MAX);
+        assert_eq!(grant.remaining_cost(), Some(Money::ZERO));
+        assert!(matches!(
+            grant.reserve(Money { micros: 1 }),
+            Err(GrantCheckError::CostExhausted)
+        ));
     }
 
     #[test]
