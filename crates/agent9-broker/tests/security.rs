@@ -120,6 +120,9 @@ struct CountingProvider {
     descriptor: Arc<agent9_types::Descriptor>,
     calls: Arc<std::sync::atomic::AtomicUsize>,
     output: &'static str,
+    error: Option<CallError>,
+    started: Option<Arc<tokio::sync::Notify>>,
+    release: Option<Arc<tokio::sync::Notify>>,
 }
 
 impl CountingProvider {
@@ -142,7 +145,37 @@ impl CountingProvider {
             }),
             calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             output,
+            error: None,
+            started: None,
+            release: None,
         }
+    }
+
+    fn unknown(id: agent9_types::CapabilityId) -> Self {
+        let mut provider = Self::new(
+            id,
+            "unknown",
+            agent9_types::ApprovalRequirement::Never,
+            agent9_types::IdempotencySemantics::KeyRequired,
+        );
+        provider.error = Some(CallError::Unknown("ambiguous commit".into()));
+        provider
+    }
+
+    fn blocking(
+        id: agent9_types::CapabilityId,
+    ) -> (Self, Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let mut provider = Self::new(
+            id,
+            "blocking",
+            agent9_types::ApprovalRequirement::Never,
+            agent9_types::IdempotencySemantics::KeyRequired,
+        );
+        provider.started = Some(started.clone());
+        provider.release = Some(release.clone());
+        (provider, started, release)
     }
 }
 
@@ -158,6 +191,15 @@ impl agent9_capability::Capability for CountingProvider {
         _cx: agent9_capability::CallContext,
     ) -> Result<agent9_capability::Output, agent9_capability::CallError> {
         let calls = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        if let Some(error) = &self.error {
+            return Err(error.clone());
+        }
+        if let Some(started) = &self.started {
+            started.notify_one();
+        }
+        if let Some(release) = &self.release {
+            release.notified().await;
+        }
         Ok(agent9_capability::Output {
             value: serde_json::json!({"source": self.output, "calls": calls}),
             artifacts: vec![],
@@ -630,6 +672,109 @@ async fn idempotency_key_replays_outcome() {
     // Same key, same grant: replay, no second execution.
     let second = b.invoke(cap.token_bytes(), task, args).await.unwrap();
     assert_eq!(first.value, second.value);
+}
+
+#[tokio::test]
+async fn idempotency_replays_structured_unknown() {
+    let b = broker();
+    let cp = ControlPlane::new(&b);
+    let provider = Arc::new(CountingProvider::unknown(b.ids().capability()));
+    let calls = provider.calls.clone();
+    let target = b.register(provider);
+    let grant = root_grant(&b, Rights::INVOKE);
+    let cap = cp.issue_cap(target, grant, TaskId::new(1));
+    let args = serde_json::json!({
+        "request": "original",
+        "idempotency_key": "unknown-key",
+    });
+    let expected = BrokerError::Provider(CallError::Unknown("ambiguous commit".into()));
+
+    let first = b
+        .invoke(cap.token_bytes(), TaskId::new(1), args.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(first, expected);
+    let replay = b
+        .invoke(cap.token_bytes(), TaskId::new(1), args)
+        .await
+        .unwrap_err();
+    assert_eq!(replay, expected);
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn idempotency_in_flight_and_conflict_preserve_record_and_audit() {
+    let b = broker();
+    let cp = ControlPlane::new(&b);
+    let capability = b.ids().capability();
+    let (provider, started, release) = CountingProvider::blocking(capability);
+    let provider = Arc::new(provider);
+    let calls = provider.calls.clone();
+    let target = b.register(provider);
+    let grant = root_grant(&b, Rights::INVOKE);
+    let cap = cp.issue_cap(target, grant, TaskId::new(1));
+    let token = *cap.token_bytes();
+    let args = serde_json::json!({
+        "request": "original",
+        "idempotency_key": "concurrent-key",
+    });
+    let matching_digest = Broker::request_digest(capability, "0.1.0", &args);
+
+    let original = {
+        let b = b.clone();
+        let args = args.clone();
+        tokio::spawn(async move { b.invoke(&token, TaskId::new(1), args).await })
+    };
+    started.notified().await;
+    let event_start = b.events().len();
+
+    let in_flight = b
+        .invoke(&token, TaskId::new(1), args.clone())
+        .await
+        .unwrap_err();
+    assert!(matches!(in_flight, BrokerError::IdempotencyInFlight));
+
+    let altered = serde_json::json!({
+        "request": "altered",
+        "idempotency_key": "concurrent-key",
+    });
+    let altered_digest = Broker::request_digest(capability, "0.1.0", &altered);
+    let conflict = b.invoke(&token, TaskId::new(1), altered).await.unwrap_err();
+    assert!(matches!(conflict, BrokerError::IdempotencyConflict));
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    let entries = b.events().entries();
+    let audit_events = &entries[event_start..];
+    let assert_denied = |digest: &str, expected_reason: &str| {
+        let requested = audit_events
+            .iter()
+            .find_map(|entry| match &entry.event {
+                Event::CapabilityRequested {
+                    invocation,
+                    request_digest,
+                    ..
+                } if request_digest.as_str() == digest => Some(*invocation),
+                _ => None,
+            })
+            .expect("idempotency rejection has a request event");
+        assert!(
+            audit_events.iter().any(|entry| matches!(
+                &entry.event,
+                Event::InvocationDenied { invocation, reason }
+                    if *invocation == requested && reason.contains(expected_reason)
+            )),
+            "request {requested:?} has no matching denial"
+        );
+    };
+    assert_denied(&matching_digest, "in flight");
+    assert_denied(&altered_digest, "conflicts");
+
+    release.notify_one();
+    let original = original.await.unwrap().unwrap();
+    assert_eq!(original.value["source"], "blocking");
+    let replay = b.invoke(&token, TaskId::new(1), args).await.unwrap();
+    assert_eq!(replay.value, original.value);
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
