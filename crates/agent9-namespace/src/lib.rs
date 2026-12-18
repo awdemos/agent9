@@ -37,7 +37,7 @@ impl Cap {
         self.target
     }
 
-    pub fn grant(&self) -> &Grant {
+    pub fn grant(&self) -> &Arc<Grant> {
         &self.grant
     }
 

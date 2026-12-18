@@ -6,13 +6,15 @@
 //! - concurrent calls cannot overspend
 //! - provider crashes produce Unknown, not false failure
 
-use agent9_broker::{Broker, BrokerError, ControlPlane};
+use agent9_broker::{Broker, BrokerError, ChildMount, ControlPlane, DeriveNamespaceError};
 use agent9_capability::CallError;
 use agent9_event::{ArtifactStore, Event, EventLog};
 use agent9_grant::{DelegationRequest, in_seconds};
-use agent9_namespace::{Cap, NamespaceBuilder};
+use agent9_namespace::{Cap, Mount, NamespaceBuilder};
 use agent9_provider::{boom, deploy, echo, slow};
-use agent9_types::{AgentPath, GrantLimits, Money, PrincipalId, ResourceId, Rights, TaskId};
+use agent9_types::{
+    AgentPath, GrantId, GrantLimits, Money, PrincipalId, ResourceId, Rights, TaskId,
+};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -562,4 +564,165 @@ async fn parent_approval_does_not_authorize_child() {
         Event::GrantDelegated { grant, parent: parent_id }
             if *grant == child.id() && *parent_id == parent.id()
     )));
+}
+
+fn parent_with_tools(
+    b: &Broker,
+) -> (
+    Arc<agent9_grant::Grant>,
+    Arc<agent9_namespace::NamespaceSnapshot>,
+) {
+    let editor = b.register(echo(b.ids().capability()));
+    let deploy = b.register(deploy(b.ids().capability()));
+    let parent = root_grant(b, Rights::INVOKE | Rights::MOUNT | Rights::DELEGATE);
+    let cp = ControlPlane::new(b);
+    let namespace = NamespaceBuilder::new(TaskId::new(1), None)
+        .mount_capability("/task/tools/editor", cp.issue_cap(editor, parent.clone()))
+        .unwrap()
+        .mount_capability("/task/tools/deploy", cp.issue_cap(deploy, parent.clone()))
+        .unwrap()
+        .build();
+    (parent, namespace)
+}
+
+fn selected(path: &str, rights: Rights) -> ChildMount {
+    ChildMount {
+        path: AgentPath::parse(path).unwrap(),
+        delegation: DelegationRequest {
+            principal: PrincipalId::new(2),
+            rights,
+            expires_at: in_seconds(60),
+            max_calls: Some(1),
+            max_cost: Some(Money::from_dollars(1)),
+            argument_schema: None,
+            scopes: vec![],
+        },
+    }
+}
+
+#[tokio::test]
+async fn derived_namespace_limits_child_authority() {
+    let b = broker();
+    let cp = ControlPlane::new(&b);
+    let (parent, parent_ns) = parent_with_tools(&b);
+    let editor_path = AgentPath::parse("/task/tools/editor").unwrap();
+    let deploy_path = AgentPath::parse("/task/tools/deploy").unwrap();
+    let child_ns = cp
+        .derive_namespace(
+            &parent_ns,
+            TaskId::new(2),
+            &[selected("/task/tools/editor", Rights::INVOKE)],
+        )
+        .unwrap();
+
+    assert_eq!(child_ns.generation(), 1);
+    assert!(child_ns.resolve(&editor_path).is_some());
+    assert!(child_ns.resolve(&deploy_path).is_none());
+    assert!(parent_ns.resolve(&editor_path).is_some());
+    assert!(parent_ns.resolve(&deploy_path).is_some());
+    let child_token = match child_ns.resolve(&editor_path) {
+        Some(Mount::Capability(cap)) => *cap.token_bytes(),
+        _ => panic!("child editor not mounted"),
+    };
+
+    let first = b
+        .invoke(
+            &child_token,
+            TaskId::new(2),
+            serde_json::json!({"message": "one"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(first.value["echoed"], "one");
+    let second = b
+        .invoke(
+            &child_token,
+            TaskId::new(2),
+            serde_json::json!({"message": "two"}),
+        )
+        .await;
+    assert!(matches!(second, Err(BrokerError::Denied(_))));
+
+    cp.revoke(&parent);
+    let revoked = b
+        .invoke(
+            &child_token,
+            TaskId::new(2),
+            serde_json::json!({"message": "three"}),
+        )
+        .await;
+    assert!(matches!(revoked, Err(BrokerError::Denied(_))));
+    assert!(b.events().entries().iter().any(|entry| matches!(
+        &entry.event,
+        Event::NamespaceConstructed { task, generation: 1 } if *task == TaskId::new(2)
+    )));
+}
+
+#[test]
+fn derivation_rejects_missing_and_duplicate_paths() {
+    let b = broker();
+    let cp = ControlPlane::new(&b);
+    let (_parent, parent_ns) = parent_with_tools(&b);
+    let missing = cp
+        .derive_namespace(
+            &parent_ns,
+            TaskId::new(2),
+            &[selected("/task/tools/missing", Rights::INVOKE)],
+        )
+        .unwrap_err();
+    assert!(matches!(missing, DeriveNamespaceError::MissingMount(_)));
+
+    let duplicate = cp
+        .derive_namespace(
+            &parent_ns,
+            TaskId::new(2),
+            &[
+                selected("/task/tools/editor", Rights::INVOKE),
+                selected("/task/tools/editor", Rights::INVOKE),
+            ],
+        )
+        .unwrap_err();
+    assert!(matches!(
+        duplicate,
+        DeriveNamespaceError::Namespace(agent9_namespace::NamespaceError::Duplicate(_))
+    ));
+}
+
+#[test]
+fn failed_derivation_revokes_grants_already_created() {
+    let b = broker();
+    let cp = ControlPlane::new(&b);
+    let (_parent, parent_ns) = parent_with_tools(&b);
+    let event_start = b.events().len();
+    let err = cp
+        .derive_namespace(
+            &parent_ns,
+            TaskId::new(2),
+            &[
+                selected("/task/tools/editor", Rights::INVOKE),
+                selected("/task/tools/deploy", Rights::INVOKE | Rights::WRITE),
+            ],
+        )
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        DeriveNamespaceError::Attenuation(agent9_grant::AttenuationError::RightsEscalation)
+    ));
+
+    let events = b.events().entries();
+    let new_events = &events[event_start..];
+    let delegated: Vec<GrantId> = new_events
+        .iter()
+        .filter_map(|entry| match &entry.event {
+            Event::GrantDelegated { grant, .. } => Some(*grant),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(delegated.len(), 1);
+    for grant in delegated {
+        assert!(new_events.iter().any(|entry| matches!(
+            &entry.event,
+            Event::GrantRevoked { grant: revoked } if *revoked == grant
+        )));
+    }
 }
