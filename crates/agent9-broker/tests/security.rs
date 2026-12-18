@@ -42,45 +42,37 @@ fn root_grant(b: &Broker, rights: Rights) -> Arc<agent9_grant::Grant> {
     )
 }
 
-struct DollarProvider {
-    descriptor: Arc<agent9_types::Descriptor>,
-}
+struct DollarProvider;
 
-impl DollarProvider {
-    fn new(id: agent9_types::CapabilityId) -> Self {
-        let input_schema = serde_json::from_value(serde_json::json!({})).unwrap();
-        let output_schema = serde_json::from_value(serde_json::json!({})).unwrap();
-        Self {
-            descriptor: Arc::new(agent9_types::Descriptor {
-                id,
-                version: "0.1.0".into(),
-                input_schema,
-                output_schema,
-                effects: Default::default(),
-                approval: agent9_types::ApprovalRequirement::Never,
-                idempotency: agent9_types::IdempotencySemantics::None,
-                declared_cost: Money::from_dollars(1),
-            }),
-        }
-    }
+#[derive(schemars::JsonSchema, serde::Deserialize)]
+struct DollarInput {}
+
+#[derive(schemars::JsonSchema, serde::Serialize)]
+struct DollarOutput {
+    ok: bool,
 }
 
 #[async_trait::async_trait]
-impl agent9_capability::Capability for DollarProvider {
-    fn descriptor(&self) -> Arc<agent9_types::Descriptor> {
-        self.descriptor.clone()
+impl agent9_capability::TypedCapability for DollarProvider {
+    type Input = DollarInput;
+    type Output = DollarOutput;
+
+    fn metadata() -> agent9_capability::CapabilityMetadata {
+        agent9_capability::CapabilityMetadata {
+            version: "0.1.0".into(),
+            effects: Default::default(),
+            approval: agent9_types::ApprovalRequirement::Never,
+            idempotency: agent9_types::IdempotencySemantics::None,
+            declared_cost: Money::from_dollars(1),
+        }
     }
 
-    async fn invoke(
+    async fn call(
         &self,
-        _args: serde_json::Value,
-        _cx: agent9_capability::CallContext,
-    ) -> Result<agent9_capability::Output, agent9_capability::CallError> {
-        Ok(agent9_capability::Output {
-            value: serde_json::json!({"ok": true}),
-            artifacts: vec![],
-            cost: Money::from_dollars(1),
-        })
+        _input: DollarInput,
+        _cx: &agent9_capability::CallContext,
+    ) -> Result<DollarOutput, agent9_capability::CallError> {
+        Ok(DollarOutput { ok: true })
     }
 }
 
@@ -437,7 +429,10 @@ async fn idempotency_key_replays_outcome() {
 #[tokio::test]
 async fn concurrent_sibling_invocations_cannot_overspend_parent() {
     let b = broker();
-    let target = b.register(Arc::new(DollarProvider::new(b.ids().capability())));
+    let target = b.register(Arc::new(agent9_capability::TypedAdapter::new(
+        b.ids().capability(),
+        DollarProvider,
+    )));
     let cp = ControlPlane::new(&b);
     let parent = cp.issue_grant(
         PrincipalId::new(1),
