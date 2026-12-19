@@ -5,7 +5,7 @@ use agent9_broker::{
 use agent9_capability::{CallContext, CallError, Capability, Output};
 use agent9_event::{Event, EventError};
 use agent9_grant::{DelegationRequest, Grant, in_seconds};
-use agent9_namespace::{CapSnapshot, NamespaceBuilder};
+use agent9_namespace::NamespaceBuilder;
 use agent9_store::{Namespace, SqliteStore, Store, StoreError, WriteBatch};
 use agent9_types::{
     AgentPath, ApprovalRequirement, CapabilityId, Descriptor, GrantId, GrantLimits, IdAllocator,
@@ -406,37 +406,34 @@ impl DerivationFixture {
             &self.mounts,
         )
     }
-
-    fn issued_grants(&self) -> Vec<GrantId> {
-        self.broker
-            .events()
-            .entries()
-            .iter()
-            .filter_map(|entry| match entry.event {
-                Event::GrantDelegated { grant, .. } => Some(grant),
-                _ => None,
-            })
-            .collect()
-    }
-
-    fn child_token(&self, grant: GrantId) -> [u8; 32] {
-        self.store
-            .entries(Namespace::Capabilities)
-            .unwrap()
-            .into_iter()
-            .map(|(_, value)| serde_json::from_slice::<CapSnapshot>(&value).unwrap())
-            .find(|snapshot| snapshot.grant == grant)
-            .expect("persisted child capability")
-            .token
-    }
 }
 
-fn assert_grants_unrevoked(broker: &Broker, issued: &[GrantId]) {
-    for id in issued {
-        let grant = broker.grant(*id).unwrap();
-        assert!(!grant.is_revoked());
-        assert!(!grant.cancellation().is_cancelled());
-    }
+fn assert_no_derived_authority(broker: &Broker, store: &dyn Store) {
+    assert_eq!(store.entries(Namespace::Grants).unwrap().len(), 1);
+    assert_eq!(store.entries(Namespace::Capabilities).unwrap().len(), 2);
+    assert_eq!(broker.capability_count(), 2);
+    let entries = broker.events().entries();
+    assert!(!entries.iter().any(|entry| matches!(
+        entry.event,
+        Event::GrantDelegated { .. } | Event::GrantRevoked { .. }
+    )));
+    assert!(!entries.iter().any(|entry| matches!(
+        entry.event,
+        Event::NamespaceConstructed { task, .. } | Event::NamespaceDerived { task, .. }
+            if task == TaskId::new(2)
+    )));
+    let parent = entries
+        .iter()
+        .find_map(|entry| match entry.event {
+            Event::GrantIssued {
+                grant,
+                parent: None,
+                ..
+            } => broker.grant(grant),
+            _ => None,
+        })
+        .expect("parent grant");
+    assert_eq!(parent.child_link_count(), 0);
 }
 
 fn assert_rollback_error(error: &DeriveNamespaceError, rollback_diagnostic: &str) {
@@ -1229,8 +1226,8 @@ fn failed_delegation_commit_leaves_no_child_state_and_allows_retry() {
     remove_database(&path);
 }
 
-#[tokio::test]
-async fn derivation_success_event_failure_rolls_back_everything() {
+#[test]
+fn derivation_success_event_failure_publishes_no_partial_authority() {
     let (path, fixture) = DerivationFixture::new("derivation-success-event-failure");
     fixture.store.fail_derivation_success_event();
 
@@ -1241,13 +1238,7 @@ async fn derivation_success_event_failure_rolls_back_everything() {
         DeriveNamespaceError::Event(EventError::Storage(StoreError::InvalidRecord(ref message)))
             if message.contains("injected success event")
     ));
-    let issued = fixture.issued_grants();
-    assert_eq!(issued.len(), 2);
-    for id in &issued {
-        let grant = fixture.broker.grant(*id).unwrap();
-        assert!(grant.is_revoked());
-        assert!(grant.cancellation().is_cancelled());
-    }
+    assert_no_derived_authority(&fixture.broker, fixture.store.as_ref());
     let entries = fixture.broker.events().entries();
     let history: Vec<_> = entries
         .iter()
@@ -1265,7 +1256,7 @@ async fn derivation_success_event_failure_rolls_back_everything() {
         } if *task == TaskId::new(2)
             && *parent_task == TaskId::new(1)
             && *parent_generation == 1
-            && grants == &issued
+            && grants.is_empty()
             && error.contains("injected success event")
     ));
     assert!(!entries.iter().any(|entry| matches!(
@@ -1274,17 +1265,6 @@ async fn derivation_success_event_failure_rolls_back_everything() {
             if task == TaskId::new(2)
     )));
 
-    let token = fixture.child_token(issued[0]);
-    let error = fixture
-        .broker
-        .invoke(
-            &token,
-            TaskId::new(2),
-            serde_json::json!({"message": "must not execute"}),
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(error, BrokerError::Denied("grant is revoked".into()));
     assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
     drop(fixture.broker);
     drop(fixture.store);
@@ -1300,9 +1280,7 @@ fn derivation_rollback_batch_failure_is_composite_and_atomic() {
     let error = fixture.derive().unwrap_err();
 
     assert_rollback_error(&error, "injected");
-    let issued = fixture.issued_grants();
-    assert_eq!(issued.len(), 2);
-    assert_grants_unrevoked(&fixture.broker, &issued);
+    assert_no_derived_authority(&fixture.broker, fixture.store.as_ref());
     let entries = fixture.broker.events().entries();
     assert!(!entries.iter().any(|entry| matches!(
         entry.event,
@@ -1318,7 +1296,7 @@ fn derivation_rollback_batch_failure_is_composite_and_atomic() {
 
     let store = SqliteStore::open(&path).unwrap();
     let recovered = Broker::recover(store.clone()).unwrap();
-    assert_grants_unrevoked(&recovered, &issued);
+    assert_no_derived_authority(&recovered, store.as_ref());
     assert!(!recovered.events().entries().iter().any(|entry| matches!(
         entry.event,
         Event::GrantRevoked { .. } | Event::NamespaceDerivationFailed { .. }
@@ -1337,9 +1315,7 @@ fn derivation_history_failure_is_composite_and_atomic() {
     let error = fixture.derive().unwrap_err();
 
     assert_rollback_error(&error, "injected history event");
-    let issued = fixture.issued_grants();
-    assert_eq!(issued.len(), 2);
-    assert_grants_unrevoked(&fixture.broker, &issued);
+    assert_no_derived_authority(&fixture.broker, fixture.store.as_ref());
     let entries = fixture.broker.events().entries();
     assert!(!entries.iter().any(|entry| matches!(
         entry.event,
@@ -1355,7 +1331,7 @@ fn derivation_history_failure_is_composite_and_atomic() {
 
     let store = SqliteStore::open(&path).unwrap();
     let recovered = Broker::recover(store.clone()).unwrap();
-    assert_grants_unrevoked(&recovered, &issued);
+    assert_no_derived_authority(&recovered, store.as_ref());
     assert!(!recovered.events().entries().iter().any(|entry| matches!(
         entry.event,
         Event::GrantRevoked { .. } | Event::NamespaceDerivationFailed { .. }

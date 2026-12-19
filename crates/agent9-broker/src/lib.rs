@@ -723,6 +723,7 @@ impl Broker {
                             IdempotencyOutcome::Completed {
                                 result: Ok(value),
                                 terminal,
+                                artifacts,
                             } => {
                                 replay_terminal = Some(*terminal);
                                 replay_event = Some(Event::InvocationSucceeded {
@@ -731,13 +732,14 @@ impl Broker {
                                 });
                                 Ok(Output {
                                     value: value.clone(),
-                                    artifacts: vec![],
+                                    artifacts: artifacts.clone(),
                                     cost: Money::ZERO,
                                 })
                             }
                             IdempotencyOutcome::Completed {
                                 result: Err(error),
                                 terminal,
+                                ..
                             } => {
                                 replay_terminal = Some(*terminal);
                                 replay_event = Some(Event::InvocationFailed {
@@ -1008,7 +1010,6 @@ impl Broker {
             .lock()
             .expect("in-flight poisoned")
             .remove(&invocation);
-        drop(cx);
         let _ = progress_shutdown_tx.send(());
         let mut audit_error = match progress_task.await {
             Ok(Ok(())) => None,
@@ -1017,6 +1018,16 @@ impl Broker {
         };
 
         let outcome = outcome.and_then(|output| {
+            let written = cx.artifacts.written();
+            if let Some(artifact) = output
+                .artifacts
+                .iter()
+                .find(|artifact| !written.contains(artifact))
+            {
+                return Err(CallError::Unknown(format!(
+                    "provider returned an artifact outside its invocation: {artifact}"
+                )));
+            }
             let validator = match jsonschema::validator_for(descriptor.output_schema.as_value()) {
                 Ok(validator) => validator,
                 Err(error) => {
@@ -1068,7 +1079,18 @@ impl Broker {
         {
             hook(self.as_ref());
         }
-        let terminal_event = match &result {
+        let mut terminal_events = match &result {
+            Ok(output) => output
+                .artifacts
+                .iter()
+                .map(|artifact| Event::ArtifactCommitted {
+                    invocation,
+                    artifact: *artifact,
+                })
+                .collect(),
+            Err(_) => Vec::new(),
+        };
+        terminal_events.push(match &result {
             Ok(_) => Event::InvocationSucceeded {
                 invocation,
                 terminal,
@@ -1078,7 +1100,7 @@ impl Broker {
                 terminal,
                 error: error.to_string(),
             },
-        };
+        });
         invocation_record.stage = InvocationStage::Completed;
         invocation_record.terminal = Some(terminal);
         let completed = cache_key.as_ref().map(|_| IdempotencyRecord {
@@ -1093,6 +1115,10 @@ impl Broker {
                     Err(error) => Err(error.clone()),
                 },
                 terminal,
+                artifacts: match &result {
+                    Ok(output) => output.artifacts.clone(),
+                    Err(_) => vec![],
+                },
             },
         });
         let mut terminal_event_error = None;
@@ -1107,7 +1133,7 @@ impl Broker {
                     persistence::put_idempotency(&mut batch, completed)?;
                 }
             }
-            if let Err(error) = self.events.append_with(terminal_event, batch) {
+            if let Err(error) = self.events.append_many_with(terminal_events, batch) {
                 terminal_event_error = Some(error.to_string());
                 return Err(StoreError::InvalidRecord(
                     "terminal event commit failed".into(),
@@ -1145,12 +1171,17 @@ impl Broker {
                         outcome: IdempotencyOutcome::Completed {
                             result: recorded_result,
                             terminal,
+                            artifacts: match &result {
+                                Ok(output) => output.artifacts.clone(),
+                                Err(_) => vec![],
+                            },
                         },
                     },
                 );
             }
         }
 
+        cx.artifacts.close();
         result.map_err(BrokerError::Provider)
     }
 
@@ -1711,22 +1742,29 @@ impl<'a> ControlPlane<'a> {
     /// # Errors
     ///
     /// Returns mount, capability, attenuation, namespace, ID, event, or storage
-    /// errors. Grants committed before a later failure are revoked and recorded
-    /// as derivation rollback history in one atomic batch. If that batch fails,
-    /// `Rollback` preserves the original error as its source and includes the
-    /// rollback diagnostics without publishing partial revocation or history.
+    /// errors. One final batch commits every selected grant, capability, and
+    /// success event before any child becomes live. Validation and commit
+    /// failures record derivation history without publishing partial authority.
+    /// If that history commit fails, `Rollback` preserves the original error as
+    /// its source and includes the rollback diagnostics.
     pub fn derive_namespace(
         &self,
         parent: &agent9_namespace::NamespaceSnapshot,
         task: TaskId,
         mounts: &[ChildMount],
     ) -> Result<Arc<agent9_namespace::NamespaceSnapshot>, DeriveNamespaceError> {
+        let _guard = self.broker.control.lock().expect("control poisoned");
         let parent_task = parent.task();
         let parent_generation = parent.generation();
         let mut issued = Vec::new();
         let result: Result<Arc<agent9_namespace::NamespaceSnapshot>, DeriveNamespaceError> =
             (|| {
                 let mut builder = agent9_namespace::NamespaceBuilder::new(task, None);
+                let mut prepared_grants = Vec::new();
+                let mut grant_ids = Vec::new();
+                let mut capabilities = Vec::new();
+                let mut events = Vec::new();
+                let mut batch = WriteBatch::new();
                 for selected in mounts {
                     let mount = parent
                         .resolve(&selected.path)
@@ -1752,39 +1790,89 @@ impl<'a> ControlPlane<'a> {
                                     selected.path.clone(),
                                 ));
                             }
-                            let grant =
-                                self.delegate(parent_cap.grant(), selected.delegation.clone())?;
-                            issued.push(grant.clone());
-                            let cap = self.issue_cap(parent_cap.target(), grant, task)?;
+                            self.broker.require_owned_grant(parent_cap.grant())?;
+                            let id = self.broker.ids.grant()?;
+                            let pending = parent_cap
+                                .grant()
+                                .prepare_delegate(id, selected.delegation.clone())?;
+                            if self.broker.store.is_some() {
+                                persistence::put_grant(&mut batch, &pending.snapshot())?;
+                            }
+                            events.push(Event::GrantDelegated {
+                                grant: id,
+                                parent: parent_cap.grant_id(),
+                            });
+                            grant_ids.push(id);
+                            let cap = Cap::new(target, pending.grant().clone(), task);
+                            if self.broker.registry.resolve(cap.token_bytes()).is_some() {
+                                return Err(agent9_namespace::NamespaceError::DuplicateToken.into());
+                            }
+                            if let Some(store) = &self.broker.store
+                                && store
+                                    .read(agent9_store::Namespace::Capabilities, cap.token_bytes())?
+                                    .is_some()
+                            {
+                                return Err(agent9_namespace::NamespaceError::DuplicateToken.into());
+                            }
+                            if self.broker.store.is_some() {
+                                persistence::put_capability(&mut batch, &cap.snapshot())?;
+                            }
+                            events.push(Event::CapabilityIssued {
+                                target,
+                                grant: id,
+                                task,
+                            });
+                            capabilities.push(cap.clone());
+                            prepared_grants.push(pending);
                             builder.mount_capability(selected.path.as_str(), cap)?
                         }
                         agent9_namespace::Mount::Resource {
                             resource,
                             grant: parent_grant,
                         } => {
-                            let grant = self.delegate(parent_grant, selected.delegation.clone())?;
-                            issued.push(grant.clone());
+                            self.broker.require_owned_grant(parent_grant)?;
+                            let id = self.broker.ids.grant()?;
+                            let pending =
+                                parent_grant.prepare_delegate(id, selected.delegation.clone())?;
+                            if self.broker.store.is_some() {
+                                persistence::put_grant(&mut batch, &pending.snapshot())?;
+                            }
+                            events.push(Event::GrantDelegated {
+                                grant: id,
+                                parent: parent_grant.id(),
+                            });
+                            grant_ids.push(id);
+                            let grant = pending.grant().clone();
+                            prepared_grants.push(pending);
                             builder.mount_resource(selected.path.as_str(), *resource, grant)?
                         }
                     };
                 }
                 let snapshot = builder.build();
-                self.broker.events.append_many_with(
-                    vec![
-                        Event::NamespaceConstructed {
-                            task,
-                            generation: snapshot.generation(),
-                        },
-                        Event::NamespaceDerived {
-                            task,
-                            generation: snapshot.generation(),
-                            parent_task,
-                            parent_generation,
-                            grants: issued.iter().map(|grant| grant.id()).collect(),
-                        },
-                    ],
-                    WriteBatch::new(),
-                )?;
+                events.push(Event::NamespaceConstructed {
+                    task,
+                    generation: snapshot.generation(),
+                });
+                events.push(Event::NamespaceDerived {
+                    task,
+                    generation: snapshot.generation(),
+                    parent_task,
+                    parent_generation,
+                    grants: grant_ids,
+                });
+                crash_after("derivation-before-commit");
+                self.broker.events.append_many_with(events, batch)?;
+                crash_after("derivation-after-commit");
+                let mut grants = self.broker.grants.lock().expect("grants poisoned");
+                for pending in prepared_grants {
+                    let grant = pending.commit();
+                    grants.insert(grant.id(), grant.clone());
+                    issued.push(grant);
+                }
+                drop(grants);
+                for capability in capabilities {
+                    self.broker.registry.register(capability)?;
+                }
                 Ok(snapshot)
             })();
         match result {
@@ -2091,6 +2179,7 @@ mod tests {
                 IdempotencyOutcome::Completed {
                     result: Err(CallError::Unknown(_)),
                     terminal: TerminalState::Unknown,
+                    ..
                 }
             ));
         }
