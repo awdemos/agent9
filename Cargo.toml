@@ -20,6 +20,7 @@ async-trait = "0.1"
 bitflags = { version = "2.13", features = ["serde"] }
 blake3 = "1.8"
 jsonschema = { version = "0.66", default-features = false }
+proptest = "1.12"
 rand = "0.10"
 rusqlite = { version = "0.43", features = ["bundled"] }
 schemars = "1.2"
