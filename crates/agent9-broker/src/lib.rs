@@ -30,6 +30,8 @@ pub enum BrokerError {
     Denied(String),
     #[error("invalid grant schema: {0}")]
     InvalidGrantSchema(String),
+    #[error("invocation timeout exceeds the supported deadline")]
+    InvalidTimeout,
     #[error("approval required (id {0:?})")]
     ApprovalRequired(ApprovalId),
     #[error("idempotency key conflicts with a different request")]
@@ -60,7 +62,10 @@ pub struct Approval {
 #[derive(Clone, Debug)]
 enum IdempotencyOutcome {
     InFlight,
-    Completed(Result<Value, CallError>),
+    Completed {
+        result: Result<Value, CallError>,
+        terminal: TerminalState,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -325,6 +330,18 @@ impl Broker {
             }
         }
 
+        let deadline = match tokio::time::Instant::now().checked_add(self.default_timeout) {
+            Some(deadline) => deadline,
+            None => {
+                let error = BrokerError::InvalidTimeout;
+                self.events.append(Event::InvocationDenied {
+                    invocation,
+                    reason: error.to_string(),
+                });
+                return Err(error);
+            }
+        };
+
         // 4. Idempotency: reserve the key atomically.
         let idem_key = match descriptor.idempotency {
             agent9_types::IdempotencySemantics::KeyRequired => {
@@ -334,6 +351,7 @@ impl Broker {
                     .ok_or_else(|| self.deny(invocation, "missing idempotency_key"))?;
                 let mut table = self.idempotency.lock().expect("idempotency poisoned");
                 let cache_key = (grant.id(), descriptor.id, key.to_string());
+                let mut replay_event = None;
                 let replay = if let Some(record) = table.get(&cache_key) {
                     if record.request_digest != digest {
                         Some(Err(BrokerError::IdempotencyConflict))
@@ -341,13 +359,30 @@ impl Broker {
                         // Replay: return the recorded outcome, never re-execute.
                         Some(match &record.outcome {
                             IdempotencyOutcome::InFlight => Err(BrokerError::IdempotencyInFlight),
-                            IdempotencyOutcome::Completed(Ok(v)) => Ok(Output {
-                                value: v.clone(),
-                                artifacts: vec![],
-                                cost: Money::ZERO,
-                            }),
-                            IdempotencyOutcome::Completed(Err(e)) => {
-                                Err(BrokerError::Provider(e.clone()))
+                            IdempotencyOutcome::Completed {
+                                result: Ok(value),
+                                terminal,
+                            } => {
+                                replay_event = Some(Event::InvocationSucceeded {
+                                    invocation,
+                                    terminal: *terminal,
+                                });
+                                Ok(Output {
+                                    value: value.clone(),
+                                    artifacts: vec![],
+                                    cost: Money::ZERO,
+                                })
+                            }
+                            IdempotencyOutcome::Completed {
+                                result: Err(error),
+                                terminal,
+                            } => {
+                                replay_event = Some(Event::InvocationFailed {
+                                    invocation,
+                                    terminal: *terminal,
+                                    error: error.to_string(),
+                                });
+                                Err(BrokerError::Provider(error.clone()))
                             }
                         })
                     }
@@ -356,6 +391,9 @@ impl Broker {
                 };
                 if let Some(result) = replay {
                     drop(table);
+                    if let Some(event) = replay_event {
+                        self.events.append(event);
+                    }
                     if let Err(error) = &result
                         && matches!(
                             error,
@@ -404,12 +442,12 @@ impl Broker {
             .append(Event::InvocationAuthorized { invocation });
 
         // 6. Execute with deadline + cancellation.
-        let cancel = grant.cancellation();
+        let cancel = grant.cancellation().child_token();
         let (progress_tx, mut progress_rx) = tokio::sync::mpsc::unbounded_channel();
         let cx = CallContext {
             task_id,
             invocation_id: invocation,
-            deadline: tokio::time::Instant::now() + self.default_timeout,
+            deadline,
             cancellation: cancel.clone(),
             artifacts: ScopedArtifactWriter::new(self.artifacts.clone(), invocation),
             progress: progress_tx,
@@ -425,12 +463,31 @@ impl Broker {
 
         // Drain provider progress notes into the event log.
         let events_for_progress = self.events.clone();
+        let (progress_shutdown_tx, progress_shutdown_rx) = tokio::sync::oneshot::channel();
         let progress_task = tokio::spawn(async move {
-            while let Some(note) = progress_rx.recv().await {
+            let mut shutdown = progress_shutdown_rx;
+            let record = |note: agent9_capability::ProgressNote| {
                 events_for_progress.append(Event::InvocationProgress {
                     invocation: note.invocation,
                     note: note.note,
                 });
+            };
+            loop {
+                tokio::select! {
+                    note = progress_rx.recv() => {
+                        match note {
+                            Some(note) => record(note),
+                            None => break,
+                        }
+                    }
+                    _ = &mut shutdown => {
+                        progress_rx.close();
+                        while let Some(note) = progress_rx.recv().await {
+                            record(note);
+                        }
+                        break;
+                    }
+                }
             }
         });
 
@@ -440,56 +497,30 @@ impl Broker {
         let provider_for_task = provider.clone();
         let cx_for_task = cx.clone();
         let (args_tx, args_rx) = tokio::sync::oneshot::channel();
-        let handle = tokio::spawn(async move {
+        let mut handle = tokio::spawn(async move {
             let args = args_rx.await.expect("broker sends args");
             provider_for_task.invoke(args, cx_for_task).await
         });
         let _ = args_tx.send(args);
-        // AbortHandle is Clone; the JoinHandle itself is moved into the
-        // forwarder so `select!` never borrows it.
         let abort = handle.abort_handle();
-        let (res_tx, res_rx) = tokio::sync::oneshot::channel();
-        tokio::spawn(async move {
-            let _ = res_tx.send(handle.await);
-        });
         let outcome = tokio::select! {
             biased;
+            joined = &mut handle => provider_join_result(joined, None),
             _ = cancel.cancelled() => {
                 abort.abort();
-                Err(CallError::Cancelled)
+                provider_join_result(handle.await, Some(CallError::Cancelled))
             }
-            r = tokio::time::timeout(cx.deadline.saturating_duration_since(tokio::time::Instant::now()), res_rx) => {
-                match r {
-                    Err(_) => {
-                        abort.abort();
-                        Err(CallError::Deadline)
-                    }
-                    Ok(Err(_recv)) => Err(CallError::Unknown("result channel closed".into())),
-                    Ok(Ok(joined)) => match joined {
-                        Ok(inner) => inner,
-                        Err(join_err) if join_err.is_panic() => {
-                            let panic = join_err.into_panic();
-                            let msg = panic
-                                .downcast_ref::<String>()
-                                .cloned()
-                                .or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string()))
-                                .unwrap_or_default();
-                            Err(CallError::Unknown(format!("provider panicked: {msg}")))
-                        }
-                        Err(join_err) => {
-                            Err(CallError::Unknown(format!("provider task failed: {join_err}")))
-                        }
-                    },
-                }
+            _ = tokio::time::sleep_until(cx.deadline) => {
+                abort.abort();
+                provider_join_result(handle.await, Some(CallError::Deadline))
             }
         };
         self.in_flight
             .lock()
             .expect("in-flight poisoned")
             .remove(&invocation);
-        // The provider task held the only clone that matters; drop our copy
-        // so the progress channel closes and the drain task can finish.
         drop(cx);
+        let _ = progress_shutdown_tx.send(());
         let _ = progress_task.await;
 
         // 7. Settle budget, log terminal outcome, record idempotency result.
@@ -518,38 +549,69 @@ impl Broker {
 
         match &result {
             Ok(output) => {
-                self.events.append(Event::InvocationSucceeded {
-                    invocation,
-                    terminal,
-                });
                 if let Some(key) = &idem_key {
+                    let cache_key = (grant.id(), descriptor.id, key.clone());
                     let mut table = self.idempotency.lock().expect("idempotency poisoned");
-                    table.insert(
-                        (grant.id(), descriptor.id, key.clone()),
-                        IdempotencyRecord {
-                            invocation,
-                            request_digest: digest.clone(),
-                            outcome: IdempotencyOutcome::Completed(Ok(output.value.clone())),
-                        },
-                    );
+                    self.events.append(Event::InvocationSucceeded {
+                        invocation,
+                        terminal,
+                    });
+                    let replace = table.get(&cache_key).is_some_and(|record| {
+                        record.invocation == invocation
+                            && matches!(record.outcome, IdempotencyOutcome::InFlight)
+                    });
+                    if replace {
+                        table.insert(
+                            cache_key,
+                            IdempotencyRecord {
+                                invocation,
+                                request_digest: digest.clone(),
+                                outcome: IdempotencyOutcome::Completed {
+                                    result: Ok(output.value.clone()),
+                                    terminal,
+                                },
+                            },
+                        );
+                    }
+                } else {
+                    self.events.append(Event::InvocationSucceeded {
+                        invocation,
+                        terminal,
+                    });
                 }
             }
             Err(e) => {
-                self.events.append(Event::InvocationFailed {
-                    invocation,
-                    terminal,
-                    error: e.to_string(),
-                });
                 if let Some(key) = &idem_key {
+                    let cache_key = (grant.id(), descriptor.id, key.clone());
                     let mut table = self.idempotency.lock().expect("idempotency poisoned");
-                    table.insert(
-                        (grant.id(), descriptor.id, key.clone()),
-                        IdempotencyRecord {
-                            invocation,
-                            request_digest: digest.clone(),
-                            outcome: IdempotencyOutcome::Completed(Err(e.clone())),
-                        },
-                    );
+                    self.events.append(Event::InvocationFailed {
+                        invocation,
+                        terminal,
+                        error: e.to_string(),
+                    });
+                    let replace = table.get(&cache_key).is_some_and(|record| {
+                        record.invocation == invocation
+                            && matches!(record.outcome, IdempotencyOutcome::InFlight)
+                    });
+                    if replace {
+                        table.insert(
+                            cache_key,
+                            IdempotencyRecord {
+                                invocation,
+                                request_digest: digest.clone(),
+                                outcome: IdempotencyOutcome::Completed {
+                                    result: Err(e.clone()),
+                                    terminal,
+                                },
+                            },
+                        );
+                    }
+                } else {
+                    self.events.append(Event::InvocationFailed {
+                        invocation,
+                        terminal,
+                        error: e.to_string(),
+                    });
                 }
             }
         }
@@ -578,6 +640,29 @@ impl Broker {
             reason: reason.to_string(),
         });
         BrokerError::Denied(reason.to_string())
+    }
+}
+
+fn provider_join_result(
+    joined: Result<Result<Output, CallError>, tokio::task::JoinError>,
+    aborted: Option<CallError>,
+) -> Result<Output, CallError> {
+    match joined {
+        Ok(result) => result,
+        Err(error) if error.is_panic() => {
+            let panic = error.into_panic();
+            let message = panic
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string()))
+                .unwrap_or_default();
+            Err(CallError::Unknown(format!("provider panicked: {message}")))
+        }
+        Err(error) if error.is_cancelled() => {
+            Err(aborted
+                .unwrap_or_else(|| CallError::Unknown(format!("provider task failed: {error}"))))
+        }
+        Err(error) => Err(CallError::Unknown(format!("provider task failed: {error}"))),
     }
 }
 
@@ -757,6 +842,109 @@ impl<'a> ControlPlane<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct BlockingProvider {
+        descriptor: Arc<agent9_types::Descriptor>,
+        started: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl Capability for BlockingProvider {
+        fn descriptor(&self) -> Arc<agent9_types::Descriptor> {
+            self.descriptor.clone()
+        }
+
+        async fn invoke(&self, _args: Value, _cx: CallContext) -> Result<Output, CallError> {
+            self.started.notify_one();
+            self.release.notified().await;
+            Ok(Output {
+                value: serde_json::json!({"source": "blocking"}),
+                artifacts: vec![],
+                cost: Money::ZERO,
+            })
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn terminal_visible_replay_is_finalized() {
+        let b = Arc::new(Broker::new(EventLog::new(), ArtifactStore::new()));
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let provider = BlockingProvider {
+            descriptor: Arc::new(agent9_types::Descriptor {
+                id: b.ids().capability(),
+                version: "0.1.0".into(),
+                input_schema: serde_json::from_value(serde_json::json!({})).unwrap(),
+                output_schema: serde_json::from_value(serde_json::json!({})).unwrap(),
+                effects: Default::default(),
+                approval: ApprovalRequirement::Never,
+                idempotency: agent9_types::IdempotencySemantics::KeyRequired,
+                declared_cost: Money::ZERO,
+            }),
+            started: started.clone(),
+            release: release.clone(),
+        };
+        let target = b.register(Arc::new(provider));
+        let grant = ControlPlane::new(&b).issue_grant(
+            PrincipalId::new(1),
+            agent9_types::Rights::INVOKE,
+            agent9_types::GrantLimits {
+                expires_at: SystemTime::now() + Duration::from_secs(60),
+                max_calls: Some(10),
+                max_cost: Some(Money::from_dollars(1)),
+                max_delegation_depth: 0,
+                argument_schema: None,
+                scopes: vec![],
+            },
+        );
+        let token = *ControlPlane::new(&b)
+            .issue_cap(target, grant, TaskId::new(1))
+            .token_bytes();
+        let args = serde_json::json!({"idempotency_key": "terminal-lock"});
+        let original = {
+            let b = b.clone();
+            let args = args.clone();
+            tokio::spawn(async move { b.invoke(&token, TaskId::new(1), args).await })
+        };
+        started.notified().await;
+
+        let (locked_tx, locked_rx) = tokio::sync::oneshot::channel();
+        let (unlock_tx, unlock_rx) = std::sync::mpsc::channel();
+        let blocker = {
+            let b = b.clone();
+            tokio::task::spawn_blocking(move || {
+                let _guard = b.idempotency.lock().expect("idempotency poisoned");
+                let _ = locked_tx.send(());
+                let _ = unlock_rx.recv();
+            })
+        };
+        locked_rx.await.unwrap();
+        release.notify_one();
+        let terminal_while_locked = tokio::time::timeout(Duration::from_millis(100), async {
+            loop {
+                if b.events()
+                    .entries()
+                    .iter()
+                    .any(|entry| matches!(entry.event, Event::InvocationSucceeded { .. }))
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert!(
+            terminal_while_locked.is_err(),
+            "terminal event published while idempotency finalization was locked"
+        );
+
+        unlock_tx.send(()).unwrap();
+        blocker.await.unwrap();
+        original.await.unwrap().unwrap();
+        let replay = b.invoke(&token, TaskId::new(1), args).await.unwrap();
+        assert_eq!(replay.value["source"], "blocking");
+    }
 
     #[test]
     fn digest_is_stable_across_key_order() {
