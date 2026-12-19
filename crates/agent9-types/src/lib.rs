@@ -8,8 +8,8 @@ mod path;
 mod pattern;
 
 pub use ids::{
-    ApprovalId, ArtifactId, CapabilityId, GrantId, IdGen, InvocationId, PrincipalId, ResourceId,
-    TargetId, TaskId,
+    ApprovalId, ArtifactId, CapabilityId, GrantId, IdAllocator, IdGen, IdGenError, InvocationId,
+    PrincipalId, ResourceId, TargetId, TaskId,
 };
 pub use path::{AgentPath, PathError};
 pub use pattern::ResourcePattern;
@@ -74,7 +74,7 @@ impl fmt::Display for Money {
 
 /// Limits attached to a grant. All fields can only ever narrow what the
 /// parent granted; delegation enforces this (DESIGN.md section 4).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct GrantLimits {
     pub expires_at: SystemTime,
     pub max_calls: Option<u64>,
@@ -108,7 +108,7 @@ pub enum IdempotencySemantics {
 
 /// Policy metadata describing what a capability does. This is NOT proof the
 /// provider is safe; isolation is enforced at execution time (section 6).
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct EffectSpec {
     pub mutates_state: bool,
     pub external_side_effects: bool,
@@ -118,7 +118,7 @@ pub struct EffectSpec {
     pub compensation: Option<CapabilityId>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Descriptor {
     pub id: CapabilityId,
     pub version: String,

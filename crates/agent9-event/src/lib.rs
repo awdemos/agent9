@@ -1,23 +1,39 @@
-//! Append-only, hash-chained event log and content-addressed artifact store
-//! (DESIGN.md section 7).
+//! Persistent or in-memory hash-chained events and content-addressed artifacts.
 //!
-//! The hash chain gives tamper *evidence* within one process's log; it does
-//! not replace access control or trustworthy storage. Large or sensitive
-//! payloads belong in the artifact store referenced by id, never inlined
-//! into events.
+//! A shared [`agent9_store::WriteBatch`] can commit events with their broker
+//! state transition. Durable appends and artifact writes update caches only
+//! after commit and return storage or serialization errors. Recovery validates
+//! the complete event chain and artifact identities and digests. The hash chain
+//! gives tamper evidence; it does not replace access control or trustworthy
+//! storage. Large or sensitive payloads belong in the artifact store referenced
+//! by ID, never inlined into events.
 
+use agent9_store::{Namespace, Store, StoreError, WriteBatch};
 use agent9_types::{
-    ArtifactId, CapabilityId, GrantId, InvocationId, PrincipalId, TaskId, TerminalState,
+    ArtifactId, CapabilityId, GrantId, InvocationId, PrincipalId, TargetId, TaskId, TerminalState,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 pub type Hash32 = [u8; 32];
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum Event {
+    ProviderRegistered {
+        target: TargetId,
+        capability: CapabilityId,
+        version: String,
+    },
+    CapabilityIssued {
+        target: TargetId,
+        grant: GrantId,
+        task: TaskId,
+    },
+    ApprovalIssued {
+        approval: agent9_types::ApprovalId,
+    },
     NamespaceConstructed {
         task: TaskId,
         generation: u64,
@@ -101,14 +117,23 @@ pub struct LoggedEvent {
     pub hash: Hash32,
 }
 
-/// In-memory append-only log. Each entry's hash chains the previous hash
-/// with its sequence number and serialized event.
-#[derive(Default)]
-pub struct EventLog {
-    inner: Mutex<LogInner>,
+#[derive(Debug, thiserror::Error)]
+pub enum EventError {
+    #[error(transparent)]
+    Storage(#[from] StoreError),
+    #[error(transparent)]
+    Serialization(#[from] serde_json::Error),
 }
 
-#[derive(Default)]
+/// Append-only log. Each entry's hash chains the previous hash with its
+/// sequence number and serialized event.
+#[derive(Debug, Default)]
+pub struct EventLog {
+    inner: Mutex<LogInner>,
+    store: Option<Arc<dyn Store>>,
+}
+
+#[derive(Debug, Default)]
 struct LogInner {
     entries: Vec<LoggedEvent>,
     head: Hash32,
@@ -119,24 +144,91 @@ impl EventLog {
         Arc::new(EventLog::default())
     }
 
-    pub fn append(&self, event: Event) -> LoggedEvent {
+    /// Recovers and verifies the complete persisted event chain.
+    ///
+    /// # Errors
+    ///
+    /// Returns storage, serialization, sequence-key, or chain-validation errors.
+    pub fn recover(store: Arc<dyn Store>) -> Result<Arc<EventLog>, EventError> {
+        let mut entries = store
+            .entries(Namespace::Events)?
+            .into_iter()
+            .map(|(key, value)| -> Result<LoggedEvent, EventError> {
+                let entry = serde_json::from_slice::<LoggedEvent>(&value)?;
+                if key != entry.seq.to_be_bytes() {
+                    return Err(
+                        StoreError::InvalidRecord("event sequence key mismatch".into()).into(),
+                    );
+                }
+                Ok(entry)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        entries.sort_by_key(|entry| entry.seq);
+        let head = entries.last().map_or([0; 32], |entry| entry.hash);
+        let log = Arc::new(EventLog {
+            inner: Mutex::new(LogInner { entries, head }),
+            store: Some(store),
+        });
+        log.verify().map_err(StoreError::EventChain)?;
+        Ok(log)
+    }
+
+    /// Appends an event, updating the in-memory chain only after any commit.
+    ///
+    /// # Errors
+    ///
+    /// Returns serialization or durable-storage errors without caching the event.
+    pub fn append(&self, event: Event) -> Result<LoggedEvent, EventError> {
+        self.append_with(event, WriteBatch::new())
+    }
+
+    pub fn append_with(&self, event: Event, batch: WriteBatch) -> Result<LoggedEvent, EventError> {
+        let mut entries = self.append_many_with(vec![event], batch)?;
+        Ok(entries.pop().expect("one event produces one entry"))
+    }
+
+    pub fn append_many_with(
+        &self,
+        events: Vec<Event>,
+        mut batch: WriteBatch,
+    ) -> Result<Vec<LoggedEvent>, EventError> {
         let mut inner = self.inner.lock().expect("event log poisoned");
-        let seq = inner.entries.len() as u64;
-        let payload = serde_json::to_vec(&event).expect("event serializes");
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(&inner.head);
-        hasher.update(&seq.to_le_bytes());
-        hasher.update(&payload);
-        let hash = *hasher.finalize().as_bytes();
-        let entry = LoggedEvent {
-            seq,
-            event,
-            prev_hash: inner.head,
-            hash,
-        };
-        inner.head = hash;
-        inner.entries.push(entry.clone());
-        entry
+        let mut head = inner.head;
+        let mut entries = Vec::with_capacity(events.len());
+        for event in events {
+            let seq = inner.entries.len() as u64 + entries.len() as u64;
+            let payload = serde_json::to_vec(&event)?;
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(&head);
+            hasher.update(&seq.to_le_bytes());
+            hasher.update(&payload);
+            let hash = *hasher.finalize().as_bytes();
+            let entry = LoggedEvent {
+                seq,
+                event,
+                prev_hash: head,
+                hash,
+            };
+            if self.store.is_some() {
+                batch.put(
+                    Namespace::Events,
+                    seq.to_be_bytes().to_vec(),
+                    serde_json::to_vec(&entry)?,
+                );
+            }
+            head = hash;
+            entries.push(entry);
+        }
+        if let Some(store) = &self.store {
+            store.commit(batch)?;
+        } else if !batch.operations.is_empty() {
+            return Err(
+                StoreError::InvalidRecord("event batch requires a durable store".into()).into(),
+            );
+        }
+        inner.head = head;
+        inner.entries.extend(entries.iter().cloned());
+        Ok(entries)
     }
 
     pub fn entries(&self) -> Vec<LoggedEvent> {
@@ -178,12 +270,20 @@ impl EventLog {
     }
 }
 
-/// Content-addressed, in-memory artifact store. Keys are blake3 digests of
-/// the bytes; ids are derived deterministically so re-writes dedupe.
-#[derive(Default)]
+/// Content-addressed artifact store. IDs are assigned by first-write order
+/// and the BLAKE3 digest is the durable identity.
+#[derive(Debug, Default)]
 pub struct ArtifactStore {
     inner: Mutex<BTreeMap<ArtifactId, Vec<u8>>>,
-    digest_index: OnceLock<Mutex<BTreeMap<String, ArtifactId>>>,
+    digest_index: Mutex<BTreeMap<String, ArtifactId>>,
+    store: Option<Arc<dyn Store>>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ArtifactRecord {
+    id: ArtifactId,
+    digest: String,
+    bytes: Vec<u8>,
 }
 
 impl ArtifactStore {
@@ -191,27 +291,70 @@ impl ArtifactStore {
         Arc::new(ArtifactStore::default())
     }
 
-    fn index(&self) -> &Mutex<BTreeMap<String, ArtifactId>> {
-        self.digest_index
-            .get_or_init(|| Mutex::new(BTreeMap::new()))
+    /// Recovers artifacts after validating IDs, unique digests, and contents.
+    ///
+    /// # Errors
+    ///
+    /// Returns storage, serialization, or invalid-artifact errors.
+    pub fn recover(store: Arc<dyn Store>) -> Result<Arc<ArtifactStore>, ArtifactError> {
+        let records = store.entries(Namespace::Artifacts)?;
+        let mut inner = BTreeMap::new();
+        let mut digest_index = BTreeMap::new();
+        for (key, value) in records {
+            let record: ArtifactRecord = serde_json::from_slice(&value)?;
+            let expected_id = ArtifactId::new(inner.len() as u64);
+            if key != record.id.get().to_be_bytes() || record.id != expected_id {
+                return Err(StoreError::InvalidRecord("inconsistent artifact ID".into()).into());
+            }
+            let digest = blake3::hash(&record.bytes).to_hex().to_string();
+            if record.digest != digest {
+                return Err(StoreError::InvalidRecord("artifact digest mismatch".into()).into());
+            }
+            if digest_index.contains_key(&record.digest) {
+                return Err(StoreError::InvalidRecord("duplicate artifact digest".into()).into());
+            }
+            digest_index.insert(record.digest, record.id);
+            inner.insert(record.id, record.bytes);
+        }
+        Ok(Arc::new(ArtifactStore {
+            inner: Mutex::new(inner),
+            digest_index: Mutex::new(digest_index),
+            store: Some(store),
+        }))
     }
 
-    /// Store bytes; returns the id of the content-addressed artifact.
-    /// Ids are assigned by first-write order (stable within a process);
-    /// the blake3 digest is the durable identity.
+    /// Stores bytes and returns the stable content-addressed artifact ID.
+    ///
+    /// # Errors
+    ///
+    /// Returns serialization or storage errors without updating either cache.
     pub fn put(&self, bytes: Vec<u8>) -> ArtifactResult<ArtifactId> {
         let digest = blake3::hash(&bytes).to_hex().to_string();
-        let mut index = self.index().lock().expect("artifact index poisoned");
+        let mut index = self.digest_index.lock().expect("artifact index poisoned");
         if let Some(id) = index.get(&digest) {
             return Ok(*id);
         }
-        let id = ArtifactId::new(index.len() as u64);
-        index.insert(digest, id);
+        let record = ArtifactRecord {
+            id: ArtifactId::new(index.len() as u64),
+            digest,
+            bytes,
+        };
+        if let Some(store) = &self.store {
+            let mut batch = WriteBatch::new();
+            batch.put(
+                Namespace::Artifacts,
+                record.id.get().to_be_bytes().to_vec(),
+                serde_json::to_vec(&record)?,
+            );
+            store.commit(batch)?;
+        }
+        let id = record.id;
+        index.insert(record.digest, id);
         drop(index);
         self.inner
             .lock()
             .expect("artifact store poisoned")
-            .insert(id, bytes);
+            .insert(id, record.bytes);
         Ok(id)
     }
 
@@ -233,10 +376,14 @@ impl ArtifactStore {
 
 pub type ArtifactResult<T> = Result<T, ArtifactError>;
 
-#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+#[derive(Debug, thiserror::Error)]
 pub enum ArtifactError {
     #[error("artifact not found: {0}")]
     NotFound(ArtifactId),
+    #[error(transparent)]
+    Storage(#[from] StoreError),
+    #[error(transparent)]
+    Serialization(#[from] serde_json::Error),
 }
 
 #[cfg(test)]
@@ -249,14 +396,16 @@ mod tests {
         let log = EventLog::new();
         let ids = IdGen::new();
         log.append(Event::NamespaceConstructed {
-            task: ids.task(),
+            task: ids.task().unwrap(),
             generation: 1,
-        });
+        })
+        .unwrap();
         log.append(Event::GrantIssued {
-            grant: ids.grant(),
-            principal: ids.principal(),
+            grant: ids.grant().unwrap(),
+            principal: ids.principal().unwrap(),
             parent: None,
-        });
+        })
+        .unwrap();
         assert_eq!(log.len(), 2);
         assert!(log.verify().is_ok());
 
