@@ -635,6 +635,10 @@ impl Broker {
             }
         };
 
+        if let Some(audit_error) = audit_error.take() {
+            apply_audit_failure(&mut terminal, &mut result, audit_error);
+        }
+
         let cache_key = idem_key
             .as_ref()
             .map(|key| (grant.id(), descriptor.id, key.clone()));
@@ -659,20 +663,7 @@ impl Broker {
             },
         };
         if let Err(error) = self.events.append(terminal_event) {
-            match &mut audit_error {
-                Some(message) => message.push_str(&format!("; {error}")),
-                None => audit_error = Some(error.to_string()),
-            }
-        }
-        if let Some(audit_error) = audit_error {
-            let error = match &result {
-                Err(CallError::Unknown(message)) => {
-                    format!("{message}; invocation audit incomplete: {audit_error}")
-                }
-                _ => format!("invocation audit incomplete: {audit_error}"),
-            };
-            result = Err(CallError::Unknown(error));
-            terminal = TerminalState::Unknown;
+            apply_audit_failure(&mut terminal, &mut result, error.to_string());
         }
         if let (Some(cache_key), Some(table)) = (cache_key, table.as_mut()) {
             let replace = table.get(&cache_key).is_some_and(|record| {
@@ -761,6 +752,19 @@ impl Broker {
         }
         BrokerError::Denied(reason.to_string())
     }
+}
+
+fn apply_audit_failure(
+    terminal: &mut TerminalState,
+    result: &mut Result<Output, CallError>,
+    audit_error: String,
+) {
+    let error = match &result {
+        Ok(_) => format!("invocation audit incomplete: {audit_error}"),
+        Err(error) => format!("{error}; invocation audit incomplete: {audit_error}"),
+    };
+    *result = Err(CallError::Unknown(error));
+    *terminal = TerminalState::Unknown;
 }
 
 fn provider_join_result(
@@ -1076,7 +1080,7 @@ mod tests {
         descriptor: Arc<agent9_types::Descriptor>,
         calls: Arc<std::sync::atomic::AtomicUsize>,
         progress: bool,
-        unknown: bool,
+        provider_error: Option<CallError>,
     }
 
     #[async_trait::async_trait]
@@ -1090,8 +1094,8 @@ mod tests {
             if self.progress {
                 cx.note("audit progress");
             }
-            if self.unknown {
-                return Err(CallError::Unknown("provider commit uncertain".into()));
+            if let Some(error) = &self.provider_error {
+                return Err(error.clone());
             }
             Ok(Output {
                 value: serde_json::json!({"source": "audit"}),
@@ -1114,14 +1118,24 @@ mod tests {
 
     impl AuditFixture {
         fn new(progress: bool) -> Self {
-            Self::with_outcome(progress, false)
+            Self::with_outcome(progress, None)
         }
 
         fn with_unknown() -> Self {
-            Self::with_outcome(false, true)
+            Self::with_outcome(
+                false,
+                Some(CallError::Unknown("provider commit uncertain".into())),
+            )
         }
 
-        fn with_outcome(progress: bool, unknown: bool) -> Self {
+        fn with_provider_error() -> Self {
+            Self::with_outcome(
+                true,
+                Some(CallError::Provider("provider diagnostic".into())),
+            )
+        }
+
+        fn with_outcome(progress: bool, provider_error: Option<CallError>) -> Self {
             let store = Arc::new(FailSelectedCommit::default());
             let events = EventLog::recover(store.clone()).unwrap();
             let broker = Arc::new(Broker::new(events, ArtifactStore::new()));
@@ -1140,7 +1154,7 @@ mod tests {
                 }),
                 calls: calls.clone(),
                 progress,
-                unknown,
+                provider_error,
             };
             let target = broker.register(Arc::new(provider)).unwrap();
             let grant = ControlPlane::new(&broker)
@@ -1192,6 +1206,43 @@ mod tests {
                     terminal: TerminalState::Unknown,
                 }
             ));
+        }
+
+        fn assert_original_terminal_is_aligned_unknown(&self) {
+            let finalized = {
+                let table = self.broker.idempotency.lock().unwrap();
+                let record = table.get(&self.cache_key()).expect("finalized record");
+                match &record.outcome {
+                    IdempotencyOutcome::Completed { terminal, .. } => *terminal,
+                    IdempotencyOutcome::InFlight => panic!("invocation is still in flight"),
+                }
+            };
+            let entries = self.broker.events.entries();
+            let invocation = entries
+                .iter()
+                .find_map(|entry| match &entry.event {
+                    Event::CapabilityRequested { invocation, .. } => Some(*invocation),
+                    _ => None,
+                })
+                .expect("original invocation request");
+            let logged = entries
+                .iter()
+                .rev()
+                .find_map(|entry| match &entry.event {
+                    Event::InvocationSucceeded {
+                        invocation: logged,
+                        terminal,
+                    }
+                    | Event::InvocationFailed {
+                        invocation: logged,
+                        terminal,
+                        ..
+                    } if *logged == invocation => Some(*terminal),
+                    _ => None,
+                })
+                .expect("original invocation terminal event");
+            assert_eq!(logged, finalized);
+            assert_eq!(logged, TerminalState::Unknown);
         }
     }
 
@@ -1268,6 +1319,7 @@ mod tests {
         assert_eq!(fixture.grant.calls_used(), 1);
         assert!(fixture.broker.in_flight.lock().unwrap().is_empty());
         fixture.assert_unknown_finalized();
+        fixture.assert_original_terminal_is_aligned_unknown();
         let replay = fixture
             .broker
             .invoke(&fixture.token, TaskId::new(1), fixture.args.clone())
@@ -1278,6 +1330,28 @@ mod tests {
             BrokerError::Provider(CallError::Unknown(_))
         ));
         assert_eq!(fixture.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn provider_error_and_audit_failure_preserves_diagnostic() {
+        let fixture = AuditFixture::with_provider_error();
+        fixture.store.fail_after(3);
+
+        let error = fixture
+            .broker
+            .invoke(&fixture.token, TaskId::new(1), fixture.args.clone())
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(&error, BrokerError::Provider(CallError::Unknown(message)) if message.contains("provider diagnostic") && message.contains("audit")),
+            "unexpected error: {error:?}"
+        );
+        assert_eq!(fixture.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(fixture.grant.cost_spent(), Money::ZERO);
+        assert_eq!(fixture.grant.calls_used(), 1);
+        fixture.assert_unknown_finalized();
+        fixture.assert_original_terminal_is_aligned_unknown();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
