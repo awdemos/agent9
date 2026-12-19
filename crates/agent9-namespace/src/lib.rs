@@ -163,9 +163,11 @@ pub struct NamespaceBuilder {
 }
 
 impl NamespaceBuilder {
+    /// Creates a root builder for `task`, or preserves the base snapshot's
+    /// task while constructing its next generation.
     pub fn new(task: agent9_types::TaskId, base: Option<&NamespaceSnapshot>) -> NamespaceBuilder {
         NamespaceBuilder {
-            task,
+            task: base.map_or(task, |b| b.task),
             generation: base.map_or(1, |b| b.generation + 1),
             mounts: base.map(|b| (*b.mounts).clone()).unwrap_or_default(),
         }
@@ -311,6 +313,33 @@ mod tests {
             v2.resolve(&AgentPath::parse("/task/goal").unwrap())
                 .is_some()
         );
+    }
+
+    #[test]
+    fn next_generation_preserves_base_task_and_capabilities() {
+        let task = agent9_types::TaskId::new(1);
+        let g = grant(Rights::INVOKE);
+        let first = Cap::new(TargetId::new(1), g.clone(), task);
+        let base = NamespaceBuilder::new(task, None)
+            .mount_capability("/task/tools/first", first)
+            .unwrap()
+            .build();
+        let second = Cap::new(TargetId::new(2), g, task);
+
+        let builder = NamespaceBuilder::new(agent9_types::TaskId::new(2), Some(&base));
+        assert_eq!(builder.task(), task);
+        let next = builder
+            .mount_capability("/task/tools/second", second)
+            .unwrap()
+            .build();
+        assert_eq!(next.task(), task);
+        assert_eq!(next.generation(), 2);
+        for path in ["/task/tools/first", "/task/tools/second"] {
+            assert!(matches!(
+                next.resolve(&AgentPath::parse(path).unwrap()),
+                Some(Mount::Capability(cap)) if cap.task() == task
+            ));
+        }
     }
 
     #[test]
