@@ -51,6 +51,13 @@ impl ResourcePattern {
     pub fn covers(&self, other: &ResourcePattern) -> bool {
         let p: Vec<&str> = self.0.split('/').skip(1).collect();
         let o: Vec<&str> = other.0.split('/').skip(1).collect();
+        if p != o
+            && o.iter()
+                .enumerate()
+                .any(|(index, segment)| *segment == "**" && index + 1 < o.len())
+        {
+            return false;
+        }
         seg_covers(&p, &o)
     }
 }
@@ -159,6 +166,23 @@ mod tests {
             ),
             (true, true)
         );
+    }
+
+    #[test]
+    fn nonterminal_recursive_wildcard_does_not_cover_sibling_branch() {
+        let parent = p("/repo/**/admin/**");
+        let child = p("/repo/**/settings/**");
+        assert_eq!(
+            (
+                child.matches("/repo/settings"),
+                parent.matches("/repo/settings"),
+                parent.covers(&child)
+            ),
+            (true, false, false)
+        );
+        assert!(!p("/repo/**").covers(&p("/repo/**/settings/**")));
+        assert!(child.covers(&child));
+        assert!(p("/repo/**").covers(&p("/repo/agent9/**")));
     }
 
     #[test]

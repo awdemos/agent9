@@ -524,6 +524,7 @@ fn narrowing_ok(parent: &serde_json::Value, child: &serde_json::Value) -> bool {
         return false;
     }
     const REQUIRES_EQUALITY: &[&str] = &[
+        "$ref",
         "unevaluatedProperties",
         "unevaluatedItems",
         "$dynamicRef",
@@ -795,6 +796,34 @@ mod tests {
         let mut good = req(Rights::INVOKE);
         good.scopes = vec![ResourcePattern::parse("/repo/agent9").unwrap()];
         assert!(parent.delegate(GrantId::new(2), good).is_ok());
+    }
+
+    #[test]
+    fn nonterminal_recursive_scope_escalation_is_rejected() {
+        let cases = [
+            ("/repo/**/admin/**", "/repo/**/settings/**"),
+            ("/repo/**", "/repo/**/settings/**"),
+        ];
+        for (index, (parent_scope, child_scope)) in cases.into_iter().enumerate() {
+            let parent = Grant::issue(
+                GrantId::new(1),
+                PrincipalId::new(1),
+                Rights::INVOKE | Rights::DELEGATE,
+                GrantLimits {
+                    scopes: vec![ResourcePattern::parse(parent_scope).unwrap()],
+                    ..limits(Some(10), None, 3)
+                },
+            );
+            let mut request = req(Rights::INVOKE);
+            request.scopes = vec![ResourcePattern::parse(child_scope).unwrap()];
+            assert!(
+                matches!(
+                    parent.delegate(GrantId::new(index as u64 + 2), request),
+                    Err(AttenuationError::ScopeEscalation)
+                ),
+                "{parent_scope} delegated {child_scope}"
+            );
+        }
     }
 
     #[test]
@@ -1434,6 +1463,80 @@ mod tests {
 
         let mut unexpected_delegation_results = Vec::new();
         for (index, (name, parent, child, witness)) in cases.into_iter().enumerate() {
+            let parent_validator = jsonschema::validator_for(&parent).unwrap();
+            let child_validator = jsonschema::validator_for(&child).unwrap();
+            assert!(
+                !parent_validator.is_valid(&witness),
+                "parent unexpectedly accepted witness for {name}"
+            );
+            assert!(
+                child_validator.is_valid(&witness),
+                "child unexpectedly rejected witness for {name}: {:?}",
+                child_validator.iter_errors(&witness).collect::<Vec<_>>()
+            );
+
+            let parent = schema_parent(serde_json::from_value(parent).unwrap());
+            let mut request = req(Rights::INVOKE);
+            request.argument_schema = Some(serde_json::from_value(child).unwrap());
+            let result = parent.delegate(GrantId::new(index as u64 + 2), request);
+            if !matches!(result, Err(AttenuationError::ArgumentSchemaEscalation)) {
+                unexpected_delegation_results.push(format!("{name}: {result:?}"));
+            }
+        }
+        assert!(
+            unexpected_delegation_results.is_empty(),
+            "unexpected delegation results: {unexpected_delegation_results:#?}"
+        );
+    }
+
+    #[test]
+    fn duplicate_reference_targets_are_rejected() {
+        let cases = [
+            (
+                "duplicate anchor",
+                serde_json::json!({
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "$defs": {
+                        "strict": {"$anchor": "A", "type": "string"}
+                    },
+                    "$ref": "#A"
+                }),
+                serde_json::json!({
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "$defs": {
+                        "strict": {"$anchor": "A", "type": "string"}
+                    },
+                    "$ref": "#A",
+                    "properties": {
+                        "shadow": {"$anchor": "A", "type": "number"}
+                    }
+                }),
+            ),
+            (
+                "duplicate ID",
+                serde_json::json!({
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "$defs": {
+                        "strict": {"$id": "https://example.com/strict", "type": "string"}
+                    },
+                    "$ref": "https://example.com/strict"
+                }),
+                serde_json::json!({
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "$defs": {
+                        "strict": {"$id": "https://example.com/strict", "type": "string"}
+                    },
+                    "$ref": "https://example.com/strict",
+                    "properties": {
+                        "shadow": {"$id": "https://example.com/strict", "type": "number"}
+                    }
+                }),
+            ),
+        ];
+
+        let mut unexpected_delegation_results = Vec::new();
+        for (index, (name, parent, child)) in cases.into_iter().enumerate() {
+            let witness = serde_json::json!(42);
             let parent_validator = jsonschema::validator_for(&parent).unwrap();
             let child_validator = jsonschema::validator_for(&child).unwrap();
             assert!(
