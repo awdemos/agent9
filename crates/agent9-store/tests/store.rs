@@ -3,6 +3,7 @@ use rusqlite::{Connection, params};
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 struct TestDatabase {
     path: PathBuf,
@@ -65,6 +66,25 @@ fn commit_is_atomic_and_records_survive_reopen() {
     let reopened = SqliteStore::open(database.path()).unwrap();
     assert_eq!(
         reopened.read(Namespace::Meta, b"first").unwrap(),
+        Some(b"committed".to_vec())
+    );
+}
+
+#[test]
+fn open_returns_shared_store() {
+    let database = TestDatabase::new("shared-store");
+    let store: Arc<SqliteStore> = SqliteStore::open(database.path()).unwrap();
+    let writer = Arc::clone(&store);
+
+    let mut batch = WriteBatch::new();
+    batch.put(Namespace::Meta, b"shared".to_vec(), b"committed".to_vec());
+    writer.commit(batch).unwrap();
+
+    drop(writer);
+    drop(store);
+    let reopened = SqliteStore::open(database.path()).unwrap();
+    assert_eq!(
+        reopened.read(Namespace::Meta, b"shared").unwrap(),
         Some(b"committed".to_vec())
     );
 }
