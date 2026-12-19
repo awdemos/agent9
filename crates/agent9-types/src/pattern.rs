@@ -165,6 +165,27 @@ mod tests {
     }
 
     #[test]
+    fn embedded_glob_coverage_preserves_path_implication() {
+        let parent = p("/repo/a*");
+        let child = p("/repo/ab");
+        let path = "/repo/ab";
+        assert!(parent.covers(&child));
+        assert!(child.matches(path));
+        assert!(parent.matches(path));
+        assert!(!child.matches(path) || parent.matches(path));
+    }
+
+    #[test]
+    fn literal_parent_mismatch_rejects_coverage() {
+        let parent = p("/repo/ac");
+        let child = p("/repo/a*");
+        let path = "/repo/ab";
+        assert!(child.matches(path));
+        assert!(!parent.matches(path));
+        assert!(!parent.covers(&child));
+    }
+
+    #[test]
     fn covers_rejects_escalation() {
         assert!(p("/repo/*").covers(&p("/repo/agent9")));
         assert!(!p("/repo/agent9").covers(&p("/repo/*")));
