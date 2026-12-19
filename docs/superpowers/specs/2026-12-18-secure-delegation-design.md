@@ -60,7 +60,7 @@ path and a `DelegationRequest`.
 For each selected path, the control plane:
 
 1. Resolves the exact mount in the parent snapshot.
-2. For a capability, authenticates the parent capability against the broker registry, including its target and grant identity, and confirms that its provider remains registered.
+2. For a capability, rejects task identity inconsistent with the parent snapshot, then authenticates the parent capability against the broker registry, including its target and grant identity, and confirms that its provider remains registered.
 3. Delegates the grant attached to that mount.
 4. Mints a capability with the same provider target, child grant, and child task for a capability mount, or reuses the resource ID with the child grant for a resource mount.
 5. Inserts the mount at the same path in a new child snapshot, with normal mount validation.
@@ -68,7 +68,9 @@ For each selected path, the control plane:
 Paths absent from the selection are absent from the child. Requests for paths
 absent from the parent fail. Missing and duplicate paths are rejected. The
 child snapshot has its own task identity and starts at generation one. Existing
-parent snapshots remain immutable.
+parent snapshots remain immutable. A namespace builder with a base snapshot
+preserves the base task across generations; the task argument is used only when
+no base is supplied.
 
 Successful derivation emits `NamespaceConstructed` and `NamespaceDerived`.
 The latter records the child task and generation, parent task and generation,
@@ -88,7 +90,9 @@ Optional child limits inherit the parent's remaining limit when omitted. When
 supplied, they must fit within the parent's remaining limit. An unlimited
 parent permits either a limited or unlimited child. Empty child scope
 selections inherit the parent's scopes; explicit child scopes must be covered
-by a parent scope.
+by a parent scope. Containment conservatively rejects a non-identical child
+pattern containing a nonterminal `**`. Identical patterns and terminal
+recursive children such as `/repo/agent9/**` retain prior behavior.
 
 Budget reservation walks the grant chain from root to leaf. Each invocation
 reserves its call and estimated cost at every ancestor. Failure at a descendant
@@ -101,7 +105,11 @@ Argument-schema narrowing remains conservative. The implementation supports
 the existing object, property, type, constant, enumeration, required-field, and
 additional-property shapes. Removing a parent constraint is rejected.
 Unsupported parent constraint keywords must remain unchanged in the child
-schema rather than being silently dropped.
+schema rather than being silently dropped. A parent schema tree containing
+plain `$ref` requires exact inheritance, preventing duplicate anchors or
+resource IDs from rebinding references. The same equality safeguard covers
+`$dynamicRef`, `$recursiveRef`, `unevaluatedProperties`, and `unevaluatedItems`
+in parent schema trees.
 
 `ControlPlane::revoke` captures the live grant tree, revokes each grant and
 cancels its cancellation token, then emits `GrantRevoked` for every grant in
@@ -110,12 +118,18 @@ including descendants whose capabilities were already resolved.
 
 ### Approval, digest, and idempotency binding
 
+`Broker::grant_approval` returns `Result<ApprovalId, BrokerError>`. If the TTL
+cannot be added to the current system time, it returns
+`BrokerError::InvalidApprovalExpiry` without inserting an approval.
+
 The canonical request digest covers capability ID, capability version, and
 canonical arguments. Approval matching compares the principal, complete grant
 chain ordered from grant to root, capability ID, capability version, request
 digest, and expiry. An approval issued for a parent does not authorize a child
 merely because they share an ancestor, and an approval for one capability does
-not authorize another.
+not authorize another. An approval-gated invocation that reaches authorization
+emits one `ApprovalGranted` with the selected approval ID immediately before
+`InvocationAuthorized`.
 
 Idempotency records are keyed by grant ID, capability ID, and caller-supplied
 key. The record also retains the request digest. Reusing a key with a different
@@ -194,6 +208,9 @@ Security and unit tests cover:
 - Dropped argument constraints are rejected, while staging-only narrowing is accepted.
 - Capability identity separates approvals, request digests, and idempotency records.
 - Exact grant-chain approvals prevent parent approval reuse by children.
+- Excessive approval TTL does not insert an approval, and an authorized call records its selected approval ID once before authorization.
+- Base generations preserve snapshot task identity, and derivation rejects inconsistent parent capability tasks.
+- Plain-reference parent schema trees require exact inheritance, and non-identical child scopes with nonterminal recursive wildcards are rejected.
 - Malformed grant schemas and invalid timeouts return structured errors without budget consumption.
 - Caller abandonment still settles actual cost and records one terminal outcome.
 - Progress retention cannot block settlement, and completed outcomes win cancellation and deadline races.
