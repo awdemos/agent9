@@ -1,0 +1,169 @@
+use crate::{Namespace, Operation, Store, StoreError, WriteBatch};
+use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, params};
+use std::fmt;
+use std::fs;
+use std::path::Path;
+use std::sync::Mutex;
+
+const SCHEMA_VERSION: u64 = 1;
+const SCHEMA_VERSION_KEY: &[u8] = b"schema_version";
+
+pub struct SqliteStore {
+    connection: Mutex<Connection>,
+}
+
+impl SqliteStore {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        let path = path.as_ref();
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+
+        let connection = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
+        )
+        .map_err(map_open_error)?;
+        connection
+            .execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 PRAGMA synchronous = NORMAL;
+                 PRAGMA foreign_keys = ON;
+                 PRAGMA locking_mode = EXCLUSIVE;
+                 CREATE TABLE IF NOT EXISTS records (
+                     namespace INTEGER NOT NULL,
+                     key BLOB NOT NULL,
+                     value BLOB NOT NULL,
+                     PRIMARY KEY (namespace, key)
+                 );",
+            )
+            .map_err(map_open_error)?;
+        initialize_schema(&connection).map_err(map_store_open_error)?;
+
+        Ok(Self {
+            connection: Mutex::new(connection),
+        })
+    }
+}
+
+impl fmt::Debug for SqliteStore {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("SqliteStore")
+            .finish_non_exhaustive()
+    }
+}
+
+impl Store for SqliteStore {
+    fn read(&self, namespace: Namespace, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        let connection = self.connection.lock().expect("store lock poisoned");
+        connection
+            .query_row(
+                "SELECT value FROM records WHERE namespace = ?1 AND key = ?2",
+                params![namespace as i64, key],
+                |row| row.get::<_, Vec<u8>>(0),
+            )
+            .optional()
+            .map_err(StoreError::from)
+    }
+
+    fn entries(&self, namespace: Namespace) -> Result<Vec<(Vec<u8>, Vec<u8>)>, StoreError> {
+        let connection = self.connection.lock().expect("store lock poisoned");
+        let mut statement = connection
+            .prepare("SELECT key, value FROM records WHERE namespace = ?1 ORDER BY key")?;
+        let entries = statement.query_map([namespace as i64], |row| {
+            Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
+        })?;
+        entries.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    fn commit(&self, batch: WriteBatch) -> Result<(), StoreError> {
+        let mut connection = self.connection.lock().expect("store lock poisoned");
+        let transaction = connection.transaction()?;
+        for operation in batch.operations {
+            match operation {
+                Operation::Put {
+                    namespace,
+                    key,
+                    value,
+                } => {
+                    reject_empty_key(&key)?;
+                    transaction.execute(
+                        "INSERT INTO records (namespace, key, value) VALUES (?1, ?2, ?3)
+                         ON CONFLICT (namespace, key) DO UPDATE SET value = excluded.value",
+                        params![namespace as i64, key, value],
+                    )?;
+                }
+                Operation::Delete { namespace, key } => {
+                    reject_empty_key(&key)?;
+                    transaction.execute(
+                        "DELETE FROM records WHERE namespace = ?1 AND key = ?2",
+                        params![namespace as i64, key],
+                    )?;
+                }
+            }
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+}
+
+fn initialize_schema(connection: &Connection) -> Result<(), StoreError> {
+    let stored = connection
+        .query_row(
+            "SELECT value FROM records WHERE namespace = ?1 AND key = ?2",
+            params![Namespace::Meta as i64, SCHEMA_VERSION_KEY],
+            |row| row.get::<_, Vec<u8>>(0),
+        )
+        .optional()?;
+
+    if let Some(stored) = stored {
+        let bytes: [u8; 8] = stored
+            .try_into()
+            .map_err(|_| StoreError::InvalidRecord("invalid schema version".into()))?;
+        let version = u64::from_be_bytes(bytes);
+        if version > SCHEMA_VERSION {
+            return Err(StoreError::SchemaVersion(version));
+        }
+    } else {
+        connection.execute(
+            "INSERT INTO records (namespace, key, value) VALUES (?1, ?2, ?3)",
+            params![
+                Namespace::Meta as i64,
+                SCHEMA_VERSION_KEY,
+                SCHEMA_VERSION.to_be_bytes().as_slice()
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+fn reject_empty_key(key: &[u8]) -> Result<(), StoreError> {
+    if key.is_empty() {
+        return Err(StoreError::InvalidRecord("empty key".into()));
+    }
+    Ok(())
+}
+
+fn map_store_open_error(error: StoreError) -> StoreError {
+    match error {
+        StoreError::Sqlite(error) => map_open_error(error),
+        error => error,
+    }
+}
+
+fn map_open_error(error: rusqlite::Error) -> StoreError {
+    match error {
+        rusqlite::Error::SqliteFailure(code, _)
+            if matches!(
+                code.code,
+                ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked
+            ) =>
+        {
+            StoreError::WriterLocked
+        }
+        error => StoreError::Sqlite(error),
+    }
+}
