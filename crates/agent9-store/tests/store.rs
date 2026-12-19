@@ -1,4 +1,5 @@
 use agent9_store::{Namespace, SqliteStore, Store, StoreError, WriteBatch};
+use agent9_types::IdGen;
 use rusqlite::{Connection, params};
 use std::ffi::OsString;
 use std::fs;
@@ -103,6 +104,103 @@ fn second_live_writer_is_rejected() {
     drop(first);
     let reopened = SqliteStore::open(database.path()).unwrap();
     drop(reopened);
+}
+
+#[test]
+fn missing_next_id_on_reopen_is_rejected_without_reinitialization() {
+    let database = TestDatabase::new("missing-next-id-reopen");
+    let store = SqliteStore::open(database.path()).unwrap();
+    let ids = IdGen::persistent(store.clone());
+    assert_eq!(ids.capability().unwrap().get(), 0);
+    let mut batch = WriteBatch::new();
+    batch.put(Namespace::Meta, b"existing".to_vec(), b"intact".to_vec());
+    batch.delete(Namespace::Meta, b"next_id".to_vec());
+    store.commit(batch).unwrap();
+    drop(ids);
+    drop(store);
+
+    let error = SqliteStore::open(database.path()).unwrap_err();
+
+    assert!(
+        matches!(&error, StoreError::InvalidRecord(message) if message == "missing next_id metadata"),
+        "unexpected error: {error:?}"
+    );
+    let connection = Connection::open(database.path()).unwrap();
+    let existing: Vec<u8> = connection
+        .query_row(
+            "SELECT value FROM records WHERE namespace = ?1 AND key = ?2",
+            params![Namespace::Meta as i64, b"existing".as_slice()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(existing, b"intact");
+    let next_id_records: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM records WHERE namespace = ?1 AND key = ?2",
+            params![Namespace::Meta as i64, b"next_id".as_slice()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(next_id_records, 0, "reopen must not recreate next_id");
+}
+
+#[test]
+fn missing_schema_version_with_records_is_rejected_without_reinitialization() {
+    let database = TestDatabase::new("missing-schema-version");
+    let store = SqliteStore::open(database.path()).unwrap();
+    let mut batch = WriteBatch::new();
+    batch.put(Namespace::Meta, b"existing".to_vec(), b"intact".to_vec());
+    batch.delete(Namespace::Meta, b"schema_version".to_vec());
+    store.commit(batch).unwrap();
+    drop(store);
+
+    let error = SqliteStore::open(database.path()).unwrap_err();
+
+    assert!(
+        matches!(&error, StoreError::InvalidRecord(message) if message == "missing schema version metadata"),
+        "unexpected error: {error:?}"
+    );
+    let connection = Connection::open(database.path()).unwrap();
+    let existing: Vec<u8> = connection
+        .query_row(
+            "SELECT value FROM records WHERE namespace = ?1 AND key = ?2",
+            params![Namespace::Meta as i64, b"existing".as_slice()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(existing, b"intact");
+    let schema_records: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM records WHERE namespace = ?1 AND key = ?2",
+            params![Namespace::Meta as i64, b"schema_version".as_slice()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(schema_records, 0, "reopen must not recreate schema_version");
+}
+
+#[test]
+fn schema_version_zero_is_rejected() {
+    let database = TestDatabase::new("schema-version-zero");
+    let store = SqliteStore::open(database.path()).unwrap();
+    drop(store);
+
+    let connection = Connection::open(database.path()).unwrap();
+    let version = 0_u64.to_be_bytes();
+    let updated = connection
+        .execute(
+            "UPDATE records SET value = ?1 WHERE namespace = ?2 AND key = ?3",
+            params![version.as_slice(), 0_i64, b"schema_version".as_slice()],
+        )
+        .unwrap();
+    assert_eq!(updated, 1);
+    drop(connection);
+
+    let error = SqliteStore::open(database.path()).unwrap_err();
+    assert!(
+        matches!(error, StoreError::SchemaVersion(0)),
+        "unexpected error: {error:?}"
+    );
 }
 
 #[test]

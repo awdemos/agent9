@@ -676,14 +676,7 @@ impl Broker {
 
         if let Err(error) = grant.check_invoke() {
             let denial = self.deny(invocation_record, &error.to_string());
-            if matches!(denial, BrokerError::Denied(_)) {
-                self.remove_new_idempotency(
-                    invocation,
-                    grant.id(),
-                    descriptor.id,
-                    idem_key.as_deref(),
-                );
-            }
+            self.remove_new_idempotency(invocation, grant.id(), descriptor.id, idem_key.as_deref());
             return Err(denial);
         }
 
@@ -731,14 +724,12 @@ impl Broker {
             Ok(reservation) => reservation,
             Err(agent9_grant::GrantTransactionError::Check(error)) => {
                 let denial = self.deny(invocation_record, &error.to_string());
-                if matches!(denial, BrokerError::Denied(_)) {
-                    self.remove_new_idempotency(
-                        invocation,
-                        grant.id(),
-                        descriptor.id,
-                        idem_key.as_deref(),
-                    );
-                }
+                self.remove_new_idempotency(
+                    invocation,
+                    grant.id(),
+                    descriptor.id,
+                    idem_key.as_deref(),
+                );
                 return Err(denial);
             }
             Err(agent9_grant::GrantTransactionError::Store(error)) => {
@@ -746,13 +737,14 @@ impl Broker {
                     Some(event_error) => BrokerError::Event(event_error),
                     None => BrokerError::Storage(error),
                 };
-                self.persist_denial(invocation_record, &original.to_string())?;
+                let denial = self.persist_denial(invocation_record, &original.to_string());
                 self.remove_new_idempotency(
                     invocation,
                     grant.id(),
                     descriptor.id,
                     idem_key.as_deref(),
                 );
+                denial?;
                 return Err(original);
             }
         };
@@ -1591,15 +1583,17 @@ mod tests {
 
     #[derive(Debug, Default)]
     struct FailSelectedCommit {
-        successful_before_failure: Mutex<Option<usize>>,
+        failure_plan: Mutex<Option<(usize, usize)>>,
     }
 
     impl FailSelectedCommit {
         fn fail_after(&self, successful: usize) {
-            *self
-                .successful_before_failure
-                .lock()
-                .expect("failure injector poisoned") = Some(successful);
+            self.fail_after_with_failures(successful, 1);
+        }
+
+        fn fail_after_with_failures(&self, successful: usize, failures: usize) {
+            *self.failure_plan.lock().expect("failure injector poisoned") =
+                Some((successful, failures));
         }
     }
 
@@ -1620,16 +1614,16 @@ mod tests {
         }
 
         fn commit(&self, _batch: agent9_store::WriteBatch) -> Result<(), agent9_store::StoreError> {
-            let mut remaining = self
-                .successful_before_failure
-                .lock()
-                .expect("failure injector poisoned");
-            if let Some(successful) = *remaining {
-                if successful == 0 {
-                    *remaining = None;
+            let mut plan = self.failure_plan.lock().expect("failure injector poisoned");
+            if let Some((successful, failures)) = *plan {
+                if successful > 0 {
+                    *plan = Some((successful - 1, failures));
+                    return Ok(());
+                }
+                if failures > 0 {
+                    *plan = (failures > 1).then_some((0, failures - 1));
                     return Err(agent9_store::StoreError::InvalidRecord("injected".into()));
                 }
-                *remaining = Some(successful - 1);
             }
             Ok(())
         }
@@ -1840,6 +1834,30 @@ mod tests {
         assert_eq!(fixture.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(fixture.grant.cost_spent(), Money::from_dollars(1));
         assert_eq!(fixture.grant.calls_used(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn authorization_and_denial_failures_do_not_poison_idempotency_key() {
+        let fixture = AuditFixture::new(false);
+        fixture.store.fail_after_with_failures(1, 2);
+
+        let error = fixture
+            .broker
+            .invoke(&fixture.token, TaskId::new(1), fixture.args.clone())
+            .await
+            .unwrap_err();
+
+        assert!(matches!(error, BrokerError::Event(_)));
+        fixture.assert_no_in_flight_entry();
+        assert_eq!(fixture.grant.cost_spent(), Money::ZERO);
+        assert_eq!(fixture.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        fixture
+            .broker
+            .invoke(&fixture.token, TaskId::new(1), fixture.args.clone())
+            .await
+            .unwrap();
+        assert_eq!(fixture.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(fixture.grant.cost_spent(), Money::from_dollars(1));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
