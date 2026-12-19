@@ -582,8 +582,9 @@ impl Grant {
     /// Commits deterministic snapshots for multiple live grant trees before
     /// publishing revocation and cancellation across every tree.
     ///
-    /// Trees are locked once and all budget locks follow depth and grant ID
-    /// order. A failed commit leaves every grant unchanged.
+    /// Tree locks are deduplicated and acquired in tree-identity order, while
+    /// snapshots and budget locks follow depth and grant ID order. A failed
+    /// commit leaves every grant unchanged.
     ///
     /// # Errors
     ///
@@ -595,18 +596,13 @@ impl Grant {
     ) -> Result<(), agent9_store::StoreError> {
         let mut roots = grants.to_vec();
         roots.sort_by_key(|grant| (grant.depth, grant.id));
-        let mut locked_trees = std::collections::HashSet::new();
-        let mut tree_guards = Vec::new();
-        for grant in &roots {
-            if locked_trees.insert(Arc::as_ptr(&grant.tree_lock)) {
-                tree_guards.push(
-                    grant
-                        .tree_lock
-                        .lock()
-                        .unwrap_or_else(|error| error.into_inner()),
-                );
-            }
-        }
+        let mut tree_locks: Vec<_> = roots.iter().map(|grant| grant.tree_lock.clone()).collect();
+        tree_locks.sort_by_key(Arc::as_ptr);
+        tree_locks.dedup_by(|left, right| Arc::ptr_eq(left, right));
+        let tree_guards: Vec<_> = tree_locks
+            .iter()
+            .map(|tree_lock| tree_lock.lock().unwrap_or_else(|error| error.into_inner()))
+            .collect();
 
         let mut tree = Vec::new();
         let mut visited = VisitedGrants::default();
@@ -1565,6 +1561,58 @@ mod tests {
         for grant in [&first, &child, &second] {
             assert!(grant.is_revoked());
             assert!(grant.cancellation().is_cancelled());
+        }
+    }
+
+    #[test]
+    fn opposing_tree_representatives_complete_without_deadlock() {
+        for iteration in 0..500 {
+            let a_root = root(Rights::INVOKE | Rights::DELEGATE);
+            let a_child = a_root
+                .delegate(GrantId::new(2), req(Rights::INVOKE))
+                .unwrap();
+            let b_root = Grant::issue(
+                GrantId::new(10),
+                PrincipalId::new(2),
+                Rights::INVOKE | Rights::DELEGATE,
+                limits(None, None, 2),
+            );
+            let b_child = b_root
+                .delegate(GrantId::new(11), req(Rights::INVOKE))
+                .unwrap();
+            let barrier = Arc::new(std::sync::Barrier::new(3));
+            let (result_tx, result_rx) = std::sync::mpsc::channel();
+            let first = {
+                let grants = vec![a_root.clone(), b_child.clone()];
+                let barrier = barrier.clone();
+                let result_tx = result_tx.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    let result = Grant::revoke_many_with(&grants, |_| Ok(()));
+                    result_tx.send(result).unwrap();
+                })
+            };
+            let second = {
+                let grants = vec![b_root.clone(), a_child.clone()];
+                let barrier = barrier.clone();
+                let result_tx = result_tx.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    let result = Grant::revoke_many_with(&grants, |_| Ok(()));
+                    result_tx.send(result).unwrap();
+                })
+            };
+            barrier.wait();
+            for _ in 0..2 {
+                result_rx
+                    .recv_timeout(Duration::from_millis(100))
+                    .unwrap_or_else(|_| {
+                        panic!("opposing tree representatives deadlocked at iteration {iteration}")
+                    })
+                    .unwrap();
+            }
+            first.join().unwrap();
+            second.join().unwrap();
         }
     }
 
