@@ -3,6 +3,9 @@ name = "agent9-broker"
 version.workspace = true
 edition.workspace = true
 
+[features]
+test-util = []
+
 [dependencies]
 agent9-capability = { workspace = true }
 agent9-event = { workspace = true }

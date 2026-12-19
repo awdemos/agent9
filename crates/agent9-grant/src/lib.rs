@@ -53,6 +53,14 @@ pub enum GrantCheckError {
     MissingRight,
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum GrantTransactionError {
+    #[error(transparent)]
+    Check(#[from] GrantCheckError),
+    #[error(transparent)]
+    Store(#[from] agent9_store::StoreError),
+}
+
 struct GrantState {
     revoked: AtomicBool,
     calls_used: AtomicU64,
@@ -270,48 +278,83 @@ impl Grant {
     }
 
     /// Reserve a call and estimated cost at this grant and every ancestor.
-    /// Ancestors are reserved root first, and a local failure releases the
-    /// ancestor estimates. Dropping the reservation leaves estimates charged.
+    /// Dropping the reservation leaves estimates charged.
     pub fn reserve(&self, estimated_cost: Money) -> Result<Reservation, GrantCheckError> {
-        self.check_invoke()?;
-        let parent = match &self.parent {
-            Some(parent) => Some(Box::new(parent.reserve(estimated_cost)?)),
-            None => None,
-        };
-        match self.reserve_local(estimated_cost) {
-            Ok(()) => Ok(Reservation {
-                grant: self.clone(),
-                estimated: estimated_cost,
-                parent,
-            }),
-            Err(error) => {
-                if let Some(parent) = parent {
-                    parent.release();
-                }
-                Err(error)
+        match self.reserve_with(estimated_cost, |_| Ok(())) {
+            Ok(reservation) => Ok(reservation),
+            Err(GrantTransactionError::Check(error)) => Err(error),
+            Err(GrantTransactionError::Store(error)) => {
+                panic!("in-memory reservation failed: {error}")
             }
         }
     }
 
-    fn reserve_local(&self, estimated_cost: Money) -> Result<(), GrantCheckError> {
-        let _guard = self
-            .state
-            .budget_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        self.check_invoke()?;
-        if let Some(remaining) = self.remaining_cost()
-            && estimated_cost.micros > remaining.micros
-        {
-            return Err(GrantCheckError::CostExhausted);
+    pub fn reserve_with(
+        &self,
+        estimated_cost: Money,
+        commit: impl FnOnce(&[GrantSnapshot]) -> Result<(), agent9_store::StoreError>,
+    ) -> Result<Reservation, GrantTransactionError> {
+        let chain = self.chain_root_to_leaf();
+        let mut guards = Vec::with_capacity(chain.len());
+        for grant in &chain {
+            guards.push(
+                grant
+                    .state
+                    .budget_lock
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner()),
+            );
         }
-        let spent = self.state.cost_spent_micros.load(Ordering::Acquire);
-        let Some(total) = spent.checked_add(estimated_cost.micros) else {
-            return Err(GrantCheckError::CostExhausted);
-        };
-        self.state.calls_used.fetch_add(1, Ordering::AcqRel);
-        self.state.cost_spent_micros.store(total, Ordering::Release);
-        Ok(())
+
+        let mut planned = Vec::with_capacity(chain.len());
+        for grant in &chain {
+            grant.check_invoke()?;
+            if let Some(remaining) = grant.remaining_cost()
+                && estimated_cost.micros > remaining.micros
+            {
+                return Err(GrantCheckError::CostExhausted.into());
+            }
+            let mut snapshot = grant.snapshot();
+            snapshot.calls_used = snapshot
+                .calls_used
+                .checked_add(1)
+                .ok_or(GrantCheckError::CallsExhausted)?;
+            snapshot.cost_spent.micros = snapshot
+                .cost_spent
+                .micros
+                .checked_add(estimated_cost.micros)
+                .ok_or(GrantCheckError::CostExhausted)?;
+            planned.push(snapshot);
+        }
+
+        commit(&planned)?;
+        for (grant, snapshot) in chain.iter().zip(&planned) {
+            grant
+                .state
+                .calls_used
+                .store(snapshot.calls_used, Ordering::Release);
+            grant
+                .state
+                .cost_spent_micros
+                .store(snapshot.cost_spent.micros, Ordering::Release);
+        }
+        drop(guards);
+
+        Ok(Reservation {
+            grants: chain,
+            estimated: estimated_cost,
+        })
+    }
+
+    fn chain_root_to_leaf(&self) -> Vec<Grant> {
+        let mut chain = vec![self.clone()];
+        let mut current = self;
+        while let Some(parent) = &current.parent {
+            chain.push((**parent).clone());
+            current = parent;
+        }
+        chain.reverse();
+        chain
     }
 
     /// Derive a strictly-narrower child grant. Enforces every attenuation
@@ -475,64 +518,88 @@ impl Grant {
 /// actual cost at every level; `release` refunds every estimate. Consumed
 /// call attempts are never refunded.
 pub struct Reservation {
-    grant: Grant,
+    grants: Vec<Grant>,
     estimated: Money,
-    parent: Option<Box<Reservation>>,
 }
 
 impl Reservation {
     pub fn grant(&self) -> &Grant {
-        &self.grant
+        self.grants.last().expect("reservation has a leaf grant")
     }
 
     pub fn settle(self, actual: Money) {
-        let Reservation {
-            grant,
-            estimated,
-            parent,
-        } = self;
-        adjust_cost(&grant, estimated, actual);
-        if let Some(parent) = parent {
-            parent.settle(actual);
+        match self.settle_with(actual, |_| Ok(())) {
+            Ok(()) => {}
+            Err(GrantTransactionError::Check(error)) => {
+                panic!("in-memory settlement failed: {error}")
+            }
+            Err(GrantTransactionError::Store(error)) => {
+                panic!("in-memory settlement failed: {error}")
+            }
         }
+    }
+
+    pub fn settle_with(
+        self,
+        actual: Money,
+        commit: impl FnOnce(&[GrantSnapshot]) -> Result<(), agent9_store::StoreError>,
+    ) -> Result<(), GrantTransactionError> {
+        let mut guards = Vec::with_capacity(self.grants.len());
+        for grant in &self.grants {
+            guards.push(
+                grant
+                    .state
+                    .budget_lock
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner()),
+            );
+        }
+        let planned: Vec<_> = self
+            .grants
+            .iter()
+            .map(|grant| adjusted_snapshot(grant, self.estimated, actual))
+            .collect();
+
+        commit(&planned)?;
+        for (grant, snapshot) in self.grants.iter().zip(&planned) {
+            grant
+                .state
+                .cost_spent_micros
+                .store(snapshot.cost_spent.micros, Ordering::Release);
+            grant
+                .state
+                .cost_overflowed
+                .store(snapshot.cost_overflowed, Ordering::Release);
+        }
+        drop(guards);
+        Ok(())
     }
 
     pub fn release(self) {
-        let Reservation {
-            grant,
-            estimated,
-            parent,
-        } = self;
-        adjust_cost(&grant, estimated, Money::ZERO);
-        if let Some(parent) = parent {
-            parent.release();
-        }
+        self.settle(Money::ZERO);
+    }
+
+    pub fn release_with(
+        self,
+        commit: impl FnOnce(&[GrantSnapshot]) -> Result<(), agent9_store::StoreError>,
+    ) -> Result<(), GrantTransactionError> {
+        self.settle_with(Money::ZERO, commit)
     }
 }
 
-fn adjust_cost(grant: &Grant, estimated: Money, actual: Money) {
-    let _guard = grant
-        .state
-        .budget_lock
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    if grant.state.cost_overflowed.load(Ordering::Acquire) {
-        return;
+fn adjusted_snapshot(grant: &Grant, estimated: Money, actual: Money) -> GrantSnapshot {
+    let mut snapshot = grant.snapshot();
+    if snapshot.cost_overflowed {
+        return snapshot;
     }
-    let spent = grant.state.cost_spent_micros.load(Ordering::Acquire);
-    let unreserved = spent.saturating_sub(estimated.micros);
+    let unreserved = snapshot.cost_spent.micros.saturating_sub(estimated.micros);
     if let Some(total) = unreserved.checked_add(actual.micros) {
-        grant
-            .state
-            .cost_spent_micros
-            .store(total, Ordering::Release);
+        snapshot.cost_spent.micros = total;
     } else {
-        grant
-            .state
-            .cost_spent_micros
-            .store(u64::MAX, Ordering::Release);
-        grant.state.cost_overflowed.store(true, Ordering::Release);
+        snapshot.cost_spent.micros = u64::MAX;
+        snapshot.cost_overflowed = true;
     }
+    snapshot
 }
 
 /// Conservative argument-schema narrowing check:
@@ -1244,6 +1311,135 @@ mod tests {
             ),
             "AttenuationError::ArgumentSchemaEscalation"
         );
+    }
+
+    #[test]
+    fn failed_reservation_commit_leaves_chain_untouched() {
+        let parent = root(Rights::INVOKE | Rights::DELEGATE);
+        let child = parent
+            .delegate(GrantId::new(2), req(Rights::INVOKE))
+            .unwrap();
+
+        let Err(error) = child.reserve_with(Money::from_dollars(1), |_| {
+            Err(agent9_store::StoreError::InvalidRecord("injected".into()))
+        }) else {
+            panic!("failed persistence must reject the reservation");
+        };
+
+        assert!(matches!(
+            error,
+            GrantTransactionError::Store(agent9_store::StoreError::InvalidRecord(_))
+        ));
+        for grant in [parent, child] {
+            assert_eq!(grant.calls_used(), 0);
+            assert_eq!(grant.cost_spent(), Money::ZERO);
+        }
+    }
+
+    #[test]
+    fn failed_settlement_commit_preserves_estimates() {
+        let parent = root(Rights::INVOKE | Rights::DELEGATE);
+        let child = parent
+            .delegate(GrantId::new(2), req(Rights::INVOKE))
+            .unwrap();
+        let reservation = child.reserve(Money::from_dollars(1)).unwrap();
+
+        let error = reservation
+            .settle_with(Money { micros: 250_000 }, |_| {
+                Err(agent9_store::StoreError::InvalidRecord("injected".into()))
+            })
+            .unwrap_err();
+
+        assert!(matches!(
+            error,
+            GrantTransactionError::Store(agent9_store::StoreError::InvalidRecord(_))
+        ));
+        for grant in [parent, child] {
+            assert_eq!(grant.calls_used(), 1);
+            assert_eq!(grant.cost_spent(), Money::from_dollars(1));
+        }
+    }
+
+    #[test]
+    fn failed_release_commit_preserves_estimates() {
+        let parent = root(Rights::INVOKE | Rights::DELEGATE);
+        let child = parent
+            .delegate(GrantId::new(2), req(Rights::INVOKE))
+            .unwrap();
+        let reservation = child.reserve(Money::from_dollars(1)).unwrap();
+
+        let error = reservation
+            .release_with(|_| Err(agent9_store::StoreError::InvalidRecord("injected".into())))
+            .unwrap_err();
+
+        assert!(matches!(
+            error,
+            GrantTransactionError::Store(agent9_store::StoreError::InvalidRecord(_))
+        ));
+        for grant in [parent, child] {
+            assert_eq!(grant.calls_used(), 1);
+            assert_eq!(grant.cost_spent(), Money::from_dollars(1));
+        }
+    }
+
+    #[test]
+    fn successful_transactions_persist_exact_ancestor_snapshots() {
+        let parent = root(Rights::INVOKE | Rights::DELEGATE);
+        let child = parent
+            .delegate(GrantId::new(2), req(Rights::INVOKE))
+            .unwrap();
+        let mut reserved = None;
+        let reservation = child
+            .reserve_with(Money::from_dollars(1), |snapshots| {
+                reserved = Some(snapshots.to_vec());
+                Ok(())
+            })
+            .unwrap();
+        let reserved = reserved.expect("reservation snapshots were committed");
+        assert_eq!(
+            reserved
+                .iter()
+                .map(|snapshot| snapshot.id)
+                .collect::<Vec<_>>(),
+            vec![parent.id(), child.id()]
+        );
+        for snapshot in &reserved {
+            assert_eq!(snapshot.calls_used, 1);
+            assert_eq!(snapshot.cost_spent, Money::from_dollars(1));
+        }
+
+        let mut settled = None;
+        reservation
+            .settle_with(Money { micros: 250_000 }, |snapshots| {
+                settled = Some(snapshots.to_vec());
+                Ok(())
+            })
+            .unwrap();
+        for snapshot in settled.expect("settlement snapshots were committed") {
+            assert_eq!(snapshot.calls_used, 1);
+            assert_eq!(snapshot.cost_spent, Money { micros: 250_000 });
+        }
+        for grant in [&parent, &child] {
+            assert_eq!(grant.calls_used(), 1);
+            assert_eq!(grant.cost_spent(), Money { micros: 250_000 });
+        }
+
+        let reservation = child.reserve(Money::from_dollars(1)).unwrap();
+        let mut released = None;
+        reservation
+            .release_with(|snapshots| {
+                released = Some(snapshots.to_vec());
+                Ok(())
+            })
+            .unwrap();
+        for snapshot in released.expect("release snapshots were committed") {
+            assert_eq!(snapshot.calls_used, 2);
+            assert_eq!(snapshot.cost_spent, Money { micros: 250_000 });
+        }
+        for grant in [parent, child] {
+            assert_eq!(grant.calls_used(), 2);
+            assert_eq!(grant.cost_spent(), Money { micros: 250_000 });
+        }
     }
 
     #[test]
