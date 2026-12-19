@@ -550,6 +550,56 @@ async fn revocation_cascades_and_beats_resolved_handles() {
     );
 }
 
+#[test]
+fn revocation_logs_complete_descendant_tree() {
+    let b = broker();
+    let cp = ControlPlane::new(&b);
+    let root = cp.issue_grant(
+        PrincipalId::new(1),
+        Rights::INVOKE | Rights::DELEGATE,
+        limits(Some(100), Some(Money::from_dollars(5)), 3),
+    );
+    let child = cp
+        .delegate(
+            &root,
+            DelegationRequest {
+                principal: PrincipalId::new(2),
+                rights: Rights::INVOKE | Rights::DELEGATE,
+                expires_at: in_seconds(60),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let grandchild = cp
+        .delegate(
+            &child,
+            DelegationRequest {
+                principal: PrincipalId::new(3),
+                rights: Rights::INVOKE,
+                expires_at: in_seconds(30),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let event_start = b.events().len();
+    cp.revoke(&root);
+
+    for grant in [&root, &child, &grandchild] {
+        assert!(grant.is_revoked());
+        assert!(grant.cancellation().is_cancelled());
+    }
+    let entries = b.events().entries();
+    let revoked: Vec<GrantId> = entries[event_start..]
+        .iter()
+        .filter_map(|entry| match &entry.event {
+            Event::GrantRevoked { grant } => Some(*grant),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(revoked, vec![root.id(), child.id(), grandchild.id()]);
+}
+
 /// 4. Approvals bind to principal + grant chain + capability identity and
 ///    version + canonical arguments + digest + expiry + nonce. Altered arguments
 ///    produce a different digest and the approval does not carry.
@@ -1984,9 +2034,19 @@ async fn derived_namespace_limits_child_authority() {
         .unwrap_err();
     assert_eq!(second, BrokerError::Denied("call budget exhausted".into()));
 
+    let revocation_start = b.events().len();
     cp.revoke(&parent);
     assert!(child_grant.is_revoked());
     assert!(child_grant.cancellation().is_cancelled());
+    let entries = b.events().entries();
+    let revoked_grants: Vec<GrantId> = entries[revocation_start..]
+        .iter()
+        .filter_map(|entry| match &entry.event {
+            Event::GrantRevoked { grant } => Some(*grant),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(revoked_grants, vec![parent.id(), child_grant.id()]);
     let revoked = b
         .invoke(
             &child_token,

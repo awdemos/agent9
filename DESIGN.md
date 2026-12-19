@@ -479,8 +479,9 @@ providers. Future provider types include:
 3. **Remote/MCP provider**  
    An adapter presents MCP resources as namespace resources and MCP tools as capabilities. The broker still owns grants, approval, budgets, provenance, and revocation. MCP credentials stay inside the provider boundary.
 
-The current demo inserts approvals through a trusted in-process API. Future
-human reviewers and approval services can implement the same provider
+The security tests insert approvals through `Broker::grant_approval`, a
+trusted in-process API. Future human reviewers and approval services can
+implement the same provider
 interface, but their responses must be authenticated machine-readable
 decisions, not merely text saying "approved."
 
