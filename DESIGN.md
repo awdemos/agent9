@@ -256,25 +256,25 @@ This preserves a common dynamic protocol while keeping compilers, deployment too
 A software-change environment might be assembled like this:
 
 ```rust
-let environment = NamespaceBuilder::new(task_id)
+let environment = NamespaceBuilder::new(task_id, None)
     .mount_resource("/task/goal", goal, read_only())?
     .mount_resource("/task/context", task_context, read_only())?
     .mount_resource("/task/repository", workspace, read_write_scoped())?
 
-    .mount_capability("/task/tools/editor", editor_grant)?
-    .mount_capability("/task/tools/compiler", compiler_grant)?
-    .mount_capability("/task/tools/tests", tests_grant)?
+    .mount_capability("/task/tools/editor", editor_cap)?
+    .mount_capability("/task/tools/compiler", compiler_cap)?
+    .mount_capability("/task/tools/tests", tests_cap)?
 
     .mount_capability(
         "/task/collaborators/reviewer",
-        reviewer_grant_expiring_in_20_minutes,
+        reviewer_cap_expiring_in_20_minutes,
     )?
 
     .mount_resource("/task/events", filtered_event_view, read_only())?
     .mount_resource("/task/artifacts", artifact_view, read_write_scoped())?
-    .mount_capability("/task/approvals/request", approval_request_grant)?
+    .mount_capability("/task/approvals/request", approval_request_cap)?
 
-    .build()?;
+    .build();
 ```
 
 There is deliberately no:
