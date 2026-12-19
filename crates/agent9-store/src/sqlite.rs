@@ -3,7 +3,8 @@ use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, params};
 use std::fmt;
 use std::fs;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 const SCHEMA_VERSION: u64 = 1;
 const SCHEMA_VERSION_KEY: &[u8] = b"schema_version";
@@ -13,7 +14,7 @@ pub struct SqliteStore {
 }
 
 impl SqliteStore {
-    pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+    pub fn open(path: impl AsRef<Path>) -> Result<Arc<Self>, StoreError> {
         let path = path.as_ref();
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
@@ -26,6 +27,7 @@ impl SqliteStore {
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
         )
         .map_err(map_open_error)?;
+        connection.busy_timeout(Duration::ZERO)?;
         connection
             .execute_batch(
                 "PRAGMA journal_mode = WAL;
@@ -42,9 +44,9 @@ impl SqliteStore {
             .map_err(map_open_error)?;
         initialize_schema(&connection).map_err(map_store_open_error)?;
 
-        Ok(Self {
+        Ok(Arc::new(Self {
             connection: Mutex::new(connection),
-        })
+        }))
     }
 }
 
@@ -165,5 +167,38 @@ fn map_open_error(error: rusqlite::Error) -> StoreError {
             StoreError::WriterLocked
         }
         error => StoreError::Sqlite(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn busy_timeout_is_zero() {
+        let path = std::env::temp_dir().join(format!(
+            "agent9-store-busy-timeout-{}.sqlite3",
+            std::process::id()
+        ));
+        let cleanup = || {
+            for suffix in ["", "-wal", "-shm"] {
+                let mut file = path.as_os_str().to_os_string();
+                file.push(suffix);
+                let _ = fs::remove_file(file);
+            }
+        };
+        cleanup();
+
+        let store = SqliteStore::open(&path).unwrap();
+        let timeout = store
+            .connection
+            .lock()
+            .expect("store lock poisoned")
+            .query_row("PRAGMA busy_timeout", [], |row| row.get::<_, i64>(0))
+            .unwrap();
+        drop(store);
+        cleanup();
+
+        assert_eq!(timeout, 0);
     }
 }
