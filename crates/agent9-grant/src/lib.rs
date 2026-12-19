@@ -950,6 +950,7 @@ mod tests {
         });
         prop::sample::select(vec![
             schema_pair(json!(true), json!(false)),
+            schema_pair(json!(false), json!(true)),
             schema_pair(
                 json!({
                     "type": "object",
@@ -969,7 +970,40 @@ mod tests {
                     "required": ["environment"]
                 }),
             ),
+            schema_pair(
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "environment": {"type": "string", "enum": ["staging"]}
+                    },
+                    "required": ["environment"]
+                }),
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "environment": {"type": "string", "const": "production"}
+                    },
+                    "required": ["environment"]
+                }),
+            ),
+            schema_pair(
+                exact_object.clone(),
+                json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "patternProperties": {".*": true}
+                }),
+            ),
             schema_pair(exact_object.clone(), exact_object),
+            schema_pair(
+                exact_array.clone(),
+                json!({
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "type": "array",
+                    "items": false,
+                    "prefixItems": [true]
+                }),
+            ),
             schema_pair(exact_array.clone(), exact_array),
             schema_pair(exact_local_reference.clone(), exact_local_reference),
         ])
@@ -982,6 +1016,7 @@ mod tests {
             json!(42),
             json!("staging"),
             json!(["safe", "unexpected"]),
+            json!([42]),
             json!({"environment": "staging"}),
             json!({"environment": "production"}),
             json!({"environment": "staging", "privileged": true}),
