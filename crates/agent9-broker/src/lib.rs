@@ -8,11 +8,11 @@
 //! deadline -> commit artifacts -> settle cost -> log terminal outcome.
 
 use agent9_capability::{CallContext, CallError, Capability, Output, ScopedArtifactWriter};
-use agent9_event::{ArtifactStore, Event, EventLog};
+use agent9_event::{ArtifactStore, Event, EventError, EventLog};
 use agent9_grant::GrantCheckError;
 use agent9_namespace::{Cap, CapRegistry};
 use agent9_types::{
-    ApprovalId, ApprovalRequirement, CapabilityId, GrantId, IdGen, InvocationId, Money,
+    ApprovalId, ApprovalRequirement, CapabilityId, GrantId, IdGen, IdGenError, InvocationId, Money,
     PrincipalId, TaskId, TerminalState,
 };
 use serde_json::Value;
@@ -42,6 +42,16 @@ pub enum BrokerError {
     IdempotencyInFlight,
     #[error("provider error: {0}")]
     Provider(#[from] CallError),
+    #[error(transparent)]
+    Id(#[from] IdGenError),
+    #[error("event append failed: {0}")]
+    Event(String),
+}
+
+impl From<EventError> for BrokerError {
+    fn from(error: EventError) -> Self {
+        Self::Event(error.to_string())
+    }
 }
 
 /// A bound approval. Bindings per DESIGN.md section 5: principal + grant
@@ -141,13 +151,16 @@ impl Broker {
     /// Register a provider implementation. Returns the private target id;
     /// the caller binds it into a `Cap` and mounts that. Agents never see
     /// the provider object.
-    pub fn register(&self, provider: Arc<dyn Capability>) -> agent9_types::TargetId {
-        let target = self.ids.target();
+    pub fn register(
+        &self,
+        provider: Arc<dyn Capability>,
+    ) -> Result<agent9_types::TargetId, BrokerError> {
+        let target = self.ids.target()?;
         self.providers
             .lock()
             .expect("providers poisoned")
             .insert(target, provider);
-        target
+        Ok(target)
     }
 
     fn provider(&self, target: agent9_types::TargetId) -> Option<Arc<dyn Capability>> {
@@ -185,7 +198,7 @@ impl Broker {
             .ok_or(BrokerError::InvalidApprovalExpiry)?;
         let mut nonce = [0u8; 16];
         rand_fill(&mut nonce);
-        let id = self.ids.approval();
+        let id = self.ids.approval()?;
         let approval = Approval {
             id,
             principal,
@@ -288,7 +301,7 @@ impl Broker {
             .registry
             .resolve(&token)
             .ok_or(BrokerError::UnknownHandle)?;
-        let invocation = self.ids.invocation();
+        let invocation = self.ids.invocation()?;
         let grant = cap.grant().clone();
         let provider = self.lookup(&cap)?;
         let descriptor = provider.descriptor();
@@ -303,7 +316,7 @@ impl Broker {
             principal: grant.principal(),
             grant: grant.id(),
             request_digest: digest.clone(),
-        });
+        })?;
 
         // 2. Revocation / deadline / rights / call budget + approval policy.
         grant
@@ -325,7 +338,7 @@ impl Broker {
                 self.events.append(Event::InvocationDenied {
                     invocation,
                     reason: error.to_string(),
-                });
+                })?;
                 return Err(error);
             }
         };
@@ -339,7 +352,7 @@ impl Broker {
                     self.events.append(Event::InvocationDenied {
                         invocation,
                         reason: error.to_string(),
-                    });
+                    })?;
                     return Err(error);
                 }
             };
@@ -355,7 +368,7 @@ impl Broker {
                 self.events.append(Event::InvocationDenied {
                     invocation,
                     reason: error.to_string(),
-                });
+                })?;
                 return Err(error);
             }
         };
@@ -410,7 +423,7 @@ impl Broker {
                 if let Some(result) = replay {
                     drop(table);
                     if let Some(event) = replay_event {
-                        self.events.append(event);
+                        self.events.append(event)?;
                     }
                     if let Err(error) = &result
                         && matches!(
@@ -421,7 +434,7 @@ impl Broker {
                         self.events.append(Event::InvocationDenied {
                             invocation,
                             reason: error.to_string(),
-                        });
+                        })?;
                     }
                     return result;
                 }
@@ -460,10 +473,10 @@ impl Broker {
             self.events.append(Event::ApprovalGranted {
                 invocation,
                 approval,
-            });
+            })?;
         }
         self.events
-            .append(Event::InvocationAuthorized { invocation });
+            .append(Event::InvocationAuthorized { invocation })?;
 
         // 6. Execute with deadline + cancellation.
         let cancel = grant.cancellation().child_token();
@@ -483,36 +496,39 @@ impl Broker {
                 grant_chain: grant.grant_chain(),
             },
         );
-        self.events.append(Event::InvocationStarted { invocation });
+        self.events
+            .append(Event::InvocationStarted { invocation })?;
 
         // Drain provider progress notes into the event log.
         let events_for_progress = self.events.clone();
         let (progress_shutdown_tx, progress_shutdown_rx) = tokio::sync::oneshot::channel();
         let progress_task = tokio::spawn(async move {
             let mut shutdown = progress_shutdown_rx;
-            let record = |note: agent9_capability::ProgressNote| {
+            let record = |note: agent9_capability::ProgressNote| -> Result<(), BrokerError> {
                 events_for_progress.append(Event::InvocationProgress {
                     invocation: note.invocation,
                     note: note.note,
-                });
+                })?;
+                Ok(())
             };
             loop {
                 tokio::select! {
                     note = progress_rx.recv() => {
                         match note {
-                            Some(note) => record(note),
+                            Some(note) => record(note)?,
                             None => break,
                         }
                     }
                     _ = &mut shutdown => {
                         progress_rx.close();
                         while let Some(note) = progress_rx.recv().await {
-                            record(note);
+                            record(note)?;
                         }
                         break;
                     }
                 }
             }
+            Ok::<(), BrokerError>(())
         });
 
         // Run the provider on its own task so a panic surfaces as
@@ -545,7 +561,9 @@ impl Broker {
             .remove(&invocation);
         drop(cx);
         let _ = progress_shutdown_tx.send(());
-        let _ = progress_task.await;
+        progress_task.await.map_err(|error| {
+            BrokerError::Provider(CallError::Unknown(format!("progress task failed: {error}")))
+        })??;
 
         // 7. Settle budget, log terminal outcome, record idempotency result.
         let (terminal, result) = match outcome {
@@ -583,7 +601,7 @@ impl Broker {
                     self.events.append(Event::InvocationSucceeded {
                         invocation,
                         terminal,
-                    });
+                    })?;
                     let replace = table.get(&cache_key).is_some_and(|record| {
                         record.invocation == invocation
                             && matches!(record.outcome, IdempotencyOutcome::InFlight)
@@ -605,7 +623,7 @@ impl Broker {
                     self.events.append(Event::InvocationSucceeded {
                         invocation,
                         terminal,
-                    });
+                    })?;
                 }
             }
             Err(e) => {
@@ -620,7 +638,7 @@ impl Broker {
                         invocation,
                         terminal,
                         error: e.to_string(),
-                    });
+                    })?;
                     let replace = table.get(&cache_key).is_some_and(|record| {
                         record.invocation == invocation
                             && matches!(record.outcome, IdempotencyOutcome::InFlight)
@@ -643,7 +661,7 @@ impl Broker {
                         invocation,
                         terminal,
                         error: e.to_string(),
-                    });
+                    })?;
                 }
             }
         }
@@ -667,10 +685,12 @@ impl Broker {
     }
 
     fn deny(&self, invocation: InvocationId, reason: &str) -> BrokerError {
-        self.events.append(Event::InvocationDenied {
+        if let Err(error) = self.events.append(Event::InvocationDenied {
             invocation,
             reason: reason.to_string(),
-        });
+        }) {
+            return error.into();
+        }
         BrokerError::Denied(reason.to_string())
     }
 }
@@ -719,6 +739,16 @@ pub enum DeriveNamespaceError {
     Attenuation(#[from] agent9_grant::AttenuationError),
     #[error(transparent)]
     Namespace(#[from] agent9_namespace::NamespaceError),
+    #[error(transparent)]
+    Id(#[from] IdGenError),
+    #[error("event append failed: {0}")]
+    Event(String),
+}
+
+impl From<EventError> for DeriveNamespaceError {
+    fn from(error: EventError) -> Self {
+        Self::Event(error.to_string())
+    }
 }
 
 fn validate_parent_capability_task(
@@ -762,29 +792,29 @@ impl<'a> ControlPlane<'a> {
         principal: PrincipalId,
         rights: agent9_types::Rights,
         limits: agent9_types::GrantLimits,
-    ) -> Arc<agent9_grant::Grant> {
-        let id = self.broker.ids.grant();
+    ) -> Result<Arc<agent9_grant::Grant>, DeriveNamespaceError> {
+        let id = self.broker.ids.grant()?;
         let grant = agent9_grant::Grant::issue(id, principal, rights, limits);
         self.broker.events.append(Event::GrantIssued {
             grant: id,
             principal,
             parent: None,
-        });
-        grant
+        })?;
+        Ok(grant)
     }
 
     pub fn delegate(
         &self,
         parent: &Arc<agent9_grant::Grant>,
         req: agent9_grant::DelegationRequest,
-    ) -> Result<Arc<agent9_grant::Grant>, agent9_grant::AttenuationError> {
+    ) -> Result<Arc<agent9_grant::Grant>, DeriveNamespaceError> {
         let _guard = self.broker.control.lock().expect("control poisoned");
-        let id = self.broker.ids.grant();
+        let id = self.broker.ids.grant()?;
         let child = parent.delegate(id, req)?;
         self.broker.events.append(Event::GrantDelegated {
             grant: id,
             parent: parent.id(),
-        });
+        })?;
         Ok(child)
     }
 
@@ -849,40 +879,43 @@ impl<'a> ControlPlane<'a> {
                 self.broker.events.append(Event::NamespaceConstructed {
                     task,
                     generation: snapshot.generation(),
-                });
+                })?;
                 self.broker.events.append(Event::NamespaceDerived {
                     task,
                     generation: snapshot.generation(),
                     parent_task,
                     parent_generation,
                     grants: issued.iter().map(|grant| grant.id()).collect(),
-                });
+                })?;
                 Ok(snapshot)
             }
             Err(error) => {
                 let grants: Vec<_> = issued.iter().map(|grant| grant.id()).collect();
                 for grant in &issued {
-                    self.revoke(grant);
+                    self.revoke(grant)?;
                 }
-                self.broker.events.append(Event::NamespaceDerivationFailed {
-                    task,
-                    parent_task,
-                    parent_generation,
-                    grants,
-                    error: error.to_string(),
-                });
+                self.broker
+                    .events
+                    .append(Event::NamespaceDerivationFailed {
+                        task,
+                        parent_task,
+                        parent_generation,
+                        grants,
+                        error: error.to_string(),
+                    })?;
                 Err(error)
             }
         }
     }
 
-    pub fn revoke(&self, grant: &Arc<agent9_grant::Grant>) {
+    pub fn revoke(&self, grant: &Arc<agent9_grant::Grant>) -> Result<(), DeriveNamespaceError> {
         let _guard = self.broker.control.lock().expect("control poisoned");
         let tree = grant.revocation_tree();
         grant.revoke();
         for grant in tree {
-            self.broker.events.append(Event::GrantRevoked { grant });
+            self.broker.events.append(Event::GrantRevoked { grant })?;
         }
+        Ok(())
     }
 }
 
@@ -938,7 +971,7 @@ mod tests {
         let release = Arc::new(tokio::sync::Notify::new());
         let provider = BlockingProvider {
             descriptor: Arc::new(agent9_types::Descriptor {
-                id: b.ids().capability(),
+                id: b.ids().capability().unwrap(),
                 version: "0.1.0".into(),
                 input_schema: serde_json::from_value(serde_json::json!({})).unwrap(),
                 output_schema: serde_json::from_value(serde_json::json!({})).unwrap(),
@@ -950,19 +983,21 @@ mod tests {
             started: started.clone(),
             release: release.clone(),
         };
-        let target = b.register(Arc::new(provider));
-        let grant = ControlPlane::new(&b).issue_grant(
-            PrincipalId::new(1),
-            agent9_types::Rights::INVOKE,
-            agent9_types::GrantLimits {
-                expires_at: SystemTime::now() + Duration::from_secs(60),
-                max_calls: Some(10),
-                max_cost: Some(Money::from_dollars(1)),
-                max_delegation_depth: 0,
-                argument_schema: None,
-                scopes: vec![],
-            },
-        );
+        let target = b.register(Arc::new(provider)).unwrap();
+        let grant = ControlPlane::new(&b)
+            .issue_grant(
+                PrincipalId::new(1),
+                agent9_types::Rights::INVOKE,
+                agent9_types::GrantLimits {
+                    expires_at: SystemTime::now() + Duration::from_secs(60),
+                    max_calls: Some(10),
+                    max_cost: Some(Money::from_dollars(1)),
+                    max_delegation_depth: 0,
+                    argument_schema: None,
+                    scopes: vec![],
+                },
+            )
+            .unwrap();
         let token = *ControlPlane::new(&b)
             .issue_cap(target, grant, TaskId::new(1))
             .token_bytes();
@@ -986,18 +1021,20 @@ mod tests {
     #[test]
     fn derivation_rejects_inconsistent_parent_capability() {
         let b = Broker::new(EventLog::new(), ArtifactStore::new());
-        let grant = ControlPlane::new(&b).issue_grant(
-            PrincipalId::new(1),
-            agent9_types::Rights::INVOKE,
-            agent9_types::GrantLimits {
-                expires_at: SystemTime::now() + Duration::from_secs(60),
-                max_calls: None,
-                max_cost: None,
-                max_delegation_depth: 0,
-                argument_schema: None,
-                scopes: vec![],
-            },
-        );
+        let grant = ControlPlane::new(&b)
+            .issue_grant(
+                PrincipalId::new(1),
+                agent9_types::Rights::INVOKE,
+                agent9_types::GrantLimits {
+                    expires_at: SystemTime::now() + Duration::from_secs(60),
+                    max_calls: None,
+                    max_cost: None,
+                    max_delegation_depth: 0,
+                    argument_schema: None,
+                    scopes: vec![],
+                },
+            )
+            .unwrap();
         let cap = Cap::new(agent9_types::TargetId::new(1), grant, TaskId::new(1));
 
         let error = validate_parent_capability_task(TaskId::new(2), &cap).unwrap_err();

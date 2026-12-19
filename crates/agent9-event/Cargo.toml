@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+agent9-store = { workspace = true }
 agent9-types = { workspace = true }
 blake3 = { workspace = true }
 serde = { workspace = true }

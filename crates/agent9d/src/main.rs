@@ -21,8 +21,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Broker::new(events.clone(), artifacts.clone()).with_timeout(Duration::from_secs(10)),
     );
     let cp = ControlPlane::new(&broker);
-    let editor_target = broker.register(echo(broker.ids().capability()));
-    let deploy_target = broker.register(deploy(broker.ids().capability()));
+    let editor_target = broker.register(echo(broker.ids().capability()?))?;
+    let deploy_target = broker.register(deploy(broker.ids().capability()?))?;
 
     let root = cp.issue_grant(
         PrincipalId::new(1),
@@ -35,7 +35,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             argument_schema: None,
             scopes: vec![],
         },
-    );
+    )?;
     let editor_path = AgentPath::parse("/task/tools/editor")?;
     let deploy_path = AgentPath::parse("/task/tools/deploy")?;
     let parent_ns = NamespaceBuilder::new(TaskId::new(1), None)
@@ -96,7 +96,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     assert!(child_ns.resolve(&deploy_path).is_none());
     println!("child deploy mount: absent");
 
-    cp.revoke(&root);
+    cp.revoke(&root)?;
     assert!(child_grant.is_revoked());
     assert!(child_grant.cancellation().is_cancelled());
     let after_revoke = broker

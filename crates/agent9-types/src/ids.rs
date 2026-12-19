@@ -1,11 +1,11 @@
-//! Typed identifier newtypes over `u64` plus a process-local allocator.
+//! Typed identifier newtypes over `u64` plus memory or durable allocation.
 //!
 //! Ids are opaque to agents; they carry no authority by themselves.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 macro_rules! define_id {
     ($(#[$doc:meta])* $name:ident) => {
@@ -78,11 +78,33 @@ define_id!(
     ApprovalId
 );
 
-/// Monotonic id allocator. Ids are unique within one allocator; in a
-/// multi-process deployment each process owns a disjoint range (future work).
-#[derive(Debug, Default)]
+pub trait IdAllocator: Send + Sync + std::fmt::Debug {
+    fn next_id(&self) -> Result<u64, IdGenError>;
+    fn reserve_next(&self, next: u64) -> Result<(), IdGenError>;
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum IdGenError {
+    #[error("persistent ID allocation failed: {0}")]
+    Storage(String),
+    #[error("ID space exhausted")]
+    Exhausted,
+}
+
+/// Monotonic ID allocator with optional durable high-water persistence.
+#[derive(Debug)]
 pub struct IdGen {
-    next: AtomicU64,
+    next: Mutex<Option<u64>>,
+    allocator: Option<Arc<dyn IdAllocator>>,
+}
+
+impl Default for IdGen {
+    fn default() -> Self {
+        Self {
+            next: Mutex::new(Some(0)),
+            allocator: None,
+        }
+    }
 }
 
 impl IdGen {
@@ -90,32 +112,61 @@ impl IdGen {
         IdGen::default()
     }
 
-    pub fn task(&self) -> TaskId {
-        TaskId::new(self.next.fetch_add(1, Ordering::Relaxed))
+    pub fn persistent(allocator: Arc<dyn IdAllocator>) -> IdGen {
+        IdGen {
+            next: Mutex::new(None),
+            allocator: Some(allocator),
+        }
     }
-    pub fn grant(&self) -> GrantId {
-        GrantId::new(self.next.fetch_add(1, Ordering::Relaxed))
+
+    fn next_id(&self) -> Result<u64, IdGenError> {
+        let mut next = self.next.lock().expect("ID generator poisoned");
+        let current = match *next {
+            Some(current) => current,
+            None => {
+                let current = self
+                    .allocator
+                    .as_ref()
+                    .expect("uninitialized generator has an allocator")
+                    .next_id()?;
+                *next = Some(current);
+                current
+            }
+        };
+        let reserved = current.checked_add(1).ok_or(IdGenError::Exhausted)?;
+        if let Some(allocator) = &self.allocator {
+            allocator.reserve_next(reserved)?;
+        }
+        *next = Some(reserved);
+        Ok(current)
     }
-    pub fn principal(&self) -> PrincipalId {
-        PrincipalId::new(self.next.fetch_add(1, Ordering::Relaxed))
+
+    pub fn task(&self) -> Result<TaskId, IdGenError> {
+        self.next_id().map(TaskId::new)
     }
-    pub fn capability(&self) -> CapabilityId {
-        CapabilityId::new(self.next.fetch_add(1, Ordering::Relaxed))
+    pub fn grant(&self) -> Result<GrantId, IdGenError> {
+        self.next_id().map(GrantId::new)
     }
-    pub fn target(&self) -> TargetId {
-        TargetId::new(self.next.fetch_add(1, Ordering::Relaxed))
+    pub fn principal(&self) -> Result<PrincipalId, IdGenError> {
+        self.next_id().map(PrincipalId::new)
     }
-    pub fn resource(&self) -> ResourceId {
-        ResourceId::new(self.next.fetch_add(1, Ordering::Relaxed))
+    pub fn capability(&self) -> Result<CapabilityId, IdGenError> {
+        self.next_id().map(CapabilityId::new)
     }
-    pub fn invocation(&self) -> InvocationId {
-        InvocationId::new(self.next.fetch_add(1, Ordering::Relaxed))
+    pub fn target(&self) -> Result<TargetId, IdGenError> {
+        self.next_id().map(TargetId::new)
     }
-    pub fn artifact(&self) -> ArtifactId {
-        ArtifactId::new(self.next.fetch_add(1, Ordering::Relaxed))
+    pub fn resource(&self) -> Result<ResourceId, IdGenError> {
+        self.next_id().map(ResourceId::new)
     }
-    pub fn approval(&self) -> ApprovalId {
-        ApprovalId::new(self.next.fetch_add(1, Ordering::Relaxed))
+    pub fn invocation(&self) -> Result<InvocationId, IdGenError> {
+        self.next_id().map(InvocationId::new)
+    }
+    pub fn artifact(&self) -> Result<ArtifactId, IdGenError> {
+        self.next_id().map(ArtifactId::new)
+    }
+    pub fn approval(&self) -> Result<ApprovalId, IdGenError> {
+        self.next_id().map(ApprovalId::new)
     }
 }
 
@@ -126,10 +177,65 @@ mod tests {
     #[test]
     fn ids_are_distinct_and_display() {
         let ids = IdGen::new();
-        let a = ids.grant();
-        let b = ids.grant();
+        let a = ids.grant().unwrap();
+        let b = ids.grant().unwrap();
         assert_ne!(a, b);
         assert_eq!(a.to_string(), a.get().to_string());
+    }
+
+    #[derive(Debug)]
+    struct FailingAllocator {
+        fail: std::sync::atomic::AtomicBool,
+    }
+
+    impl IdAllocator for FailingAllocator {
+        fn next_id(&self) -> Result<u64, IdGenError> {
+            Ok(0)
+        }
+
+        fn reserve_next(&self, _next: u64) -> Result<(), IdGenError> {
+            if self.fail.load(std::sync::atomic::Ordering::Relaxed) {
+                Err(IdGenError::Storage("injected".into()))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    #[test]
+    fn failed_id_reservation_does_not_advance_counter() {
+        let allocator = Arc::new(FailingAllocator {
+            fail: std::sync::atomic::AtomicBool::new(true),
+        });
+        let ids = IdGen::persistent(allocator.clone());
+
+        assert_eq!(
+            ids.capability().unwrap_err(),
+            IdGenError::Storage("injected".into())
+        );
+        allocator
+            .fail
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(ids.capability().unwrap(), CapabilityId::new(0));
+    }
+
+    #[derive(Debug)]
+    struct ExhaustedAllocator;
+
+    impl IdAllocator for ExhaustedAllocator {
+        fn next_id(&self) -> Result<u64, IdGenError> {
+            Ok(u64::MAX)
+        }
+
+        fn reserve_next(&self, _next: u64) -> Result<(), IdGenError> {
+            panic!("exhausted IDs must not reserve another value")
+        }
+    }
+
+    #[test]
+    fn exhausted_id_space_returns_error() {
+        let ids = IdGen::persistent(Arc::new(ExhaustedAllocator));
+        assert_eq!(ids.task().unwrap_err(), IdGenError::Exhausted);
     }
 
     #[test]
