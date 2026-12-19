@@ -24,7 +24,7 @@ impl SqliteStore {
     /// # Errors
     ///
     /// Returns I/O, SQLite, invalid-metadata, or unsupported-schema errors.
-    /// Newer schemas are rejected without migration.
+    /// Unsupported schema versions are rejected without migration.
     pub fn open(path: impl AsRef<Path>) -> Result<Arc<Self>, StoreError> {
         let path = path.as_ref();
         if let Some(parent) = path.parent()
@@ -166,15 +166,16 @@ fn initialize_schema(connection: &Connection) -> Result<(), StoreError> {
         )
         .optional()?;
 
-    if let Some(stored) = stored {
-        let bytes: [u8; 8] = stored
-            .try_into()
-            .map_err(|_| StoreError::InvalidRecord("invalid schema version".into()))?;
-        let version = u64::from_be_bytes(bytes);
-        if version > SCHEMA_VERSION {
-            return Err(StoreError::SchemaVersion(version));
+    let Some(stored) = stored else {
+        let records_exist =
+            connection.query_row("SELECT EXISTS(SELECT 1 FROM records LIMIT 1)", [], |row| {
+                row.get::<_, bool>(0)
+            })?;
+        if records_exist {
+            return Err(StoreError::InvalidRecord(
+                "missing schema version metadata".into(),
+            ));
         }
-    } else {
         connection.execute(
             "INSERT INTO records (namespace, key, value) VALUES (?1, ?2, ?3)",
             params![
@@ -183,15 +184,34 @@ fn initialize_schema(connection: &Connection) -> Result<(), StoreError> {
                 SCHEMA_VERSION.to_be_bytes().as_slice()
             ],
         )?;
+        connection.execute(
+            "INSERT INTO records (namespace, key, value) VALUES (?1, ?2, ?3)",
+            params![
+                Namespace::Meta as i64,
+                NEXT_ID_KEY,
+                0_u64.to_be_bytes().as_slice()
+            ],
+        )?;
+        return Ok(());
+    };
+
+    let bytes: [u8; 8] = stored
+        .try_into()
+        .map_err(|_| StoreError::InvalidRecord("invalid schema version".into()))?;
+    let version = u64::from_be_bytes(bytes);
+    if version != SCHEMA_VERSION {
+        return Err(StoreError::SchemaVersion(version));
     }
-    connection.execute(
-        "INSERT OR IGNORE INTO records (namespace, key, value) VALUES (?1, ?2, ?3)",
-        params![
-            Namespace::Meta as i64,
-            NEXT_ID_KEY,
-            0_u64.to_be_bytes().as_slice()
-        ],
-    )?;
+    let next_id = connection
+        .query_row(
+            "SELECT value FROM records WHERE namespace = ?1 AND key = ?2",
+            params![Namespace::Meta as i64, NEXT_ID_KEY],
+            |row| row.get::<_, Vec<u8>>(0),
+        )
+        .optional()?;
+    if next_id.is_none() {
+        return Err(StoreError::InvalidRecord("missing next_id metadata".into()));
+    }
     Ok(())
 }
 
