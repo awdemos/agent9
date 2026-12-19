@@ -57,6 +57,43 @@ fn persistent_ids_advance_across_reopen() {
 }
 
 #[test]
+fn interleaved_generators_claim_unique_monotonic_ids() {
+    let database = TestDatabase::new("interleaved-ids");
+    let store = SqliteStore::open(database.path()).unwrap();
+    let first_generator = IdGen::persistent(store.clone());
+    let second_generator = IdGen::persistent(store.clone());
+    let mut allocated = Vec::new();
+    let mut high_water = Vec::new();
+
+    allocated.push(first_generator.task().unwrap());
+    high_water.push(read_next_id(&store));
+    allocated.push(second_generator.task().unwrap());
+    high_water.push(read_next_id(&store));
+
+    allocated.push(first_generator.task().unwrap());
+    high_water.push(read_next_id(&store));
+    allocated.push(second_generator.task().unwrap());
+    high_water.push(read_next_id(&store));
+
+    assert_eq!(
+        allocated,
+        [0, 1, 2, 3].map(TaskId::new),
+        "interleaved generators must not reuse a stale high-water value"
+    );
+    assert_eq!(high_water, [1, 2, 3, 4]);
+}
+
+fn read_next_id(store: &SqliteStore) -> u64 {
+    let bytes: [u8; 8] = store
+        .read(Namespace::Meta, b"next_id")
+        .unwrap()
+        .unwrap()
+        .try_into()
+        .unwrap();
+    u64::from_be_bytes(bytes)
+}
+
+#[test]
 fn events_and_artifacts_survive_reopen() {
     let database = TestDatabase::new("events-artifacts");
     let store = SqliteStore::open(database.path()).unwrap();

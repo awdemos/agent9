@@ -73,15 +73,24 @@ impl IdAllocator for SqliteStore {
         })
     }
 
-    fn reserve_next(&self, next: u64) -> Result<(), IdGenError> {
-        let mut batch = WriteBatch::new();
-        batch.put(
-            Namespace::Meta,
-            NEXT_ID_KEY.to_vec(),
-            next.to_be_bytes().to_vec(),
-        );
-        self.commit(batch)
-            .map_err(|error| IdGenError::Storage(error.to_string()))
+    fn reserve_next(&self, expected: u64, next: u64) -> Result<(), IdGenError> {
+        let connection = self.connection.lock().expect("store lock poisoned");
+        let claimed = connection
+            .execute(
+                "UPDATE records SET value = ?4
+                 WHERE namespace = ?1 AND key = ?2 AND value = ?3",
+                params![
+                    Namespace::Meta as i64,
+                    NEXT_ID_KEY,
+                    expected.to_be_bytes().as_slice(),
+                    next.to_be_bytes().as_slice()
+                ],
+            )
+            .map_err(|error| IdGenError::Storage(error.to_string()))?;
+        if claimed == 0 {
+            return Err(IdGenError::Conflict);
+        }
+        Ok(())
     }
 }
 
@@ -166,6 +175,14 @@ fn initialize_schema(connection: &Connection) -> Result<(), StoreError> {
             ],
         )?;
     }
+    connection.execute(
+        "INSERT OR IGNORE INTO records (namespace, key, value) VALUES (?1, ?2, ?3)",
+        params![
+            Namespace::Meta as i64,
+            NEXT_ID_KEY,
+            0_u64.to_be_bytes().as_slice()
+        ],
+    )?;
     Ok(())
 }
 
