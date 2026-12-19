@@ -925,12 +925,14 @@ mod tests {
     struct SchemaPair {
         parent: schemars::Schema,
         child: schemars::Schema,
+        should_delegate: bool,
     }
 
-    fn schema_pair(parent: Value, child: Value) -> SchemaPair {
+    fn schema_pair(parent: Value, child: Value, should_delegate: bool) -> SchemaPair {
         SchemaPair {
             parent: serde_json::from_value(parent).unwrap(),
             child: serde_json::from_value(child).unwrap(),
+            should_delegate,
         }
     }
 
@@ -949,8 +951,8 @@ mod tests {
             "$ref": "#/$defs/text"
         });
         prop::sample::select(vec![
-            schema_pair(json!(true), json!(false)),
-            schema_pair(json!(false), json!(true)),
+            schema_pair(json!(true), json!(false), true),
+            schema_pair(json!(false), json!(true), false),
             schema_pair(
                 json!({
                     "type": "object",
@@ -969,6 +971,7 @@ mod tests {
                     },
                     "required": ["environment"]
                 }),
+                true,
             ),
             schema_pair(
                 json!({
@@ -985,6 +988,7 @@ mod tests {
                     },
                     "required": ["environment"]
                 }),
+                false,
             ),
             schema_pair(
                 exact_object.clone(),
@@ -993,8 +997,9 @@ mod tests {
                     "additionalProperties": false,
                     "patternProperties": {".*": true}
                 }),
+                false,
             ),
-            schema_pair(exact_object.clone(), exact_object),
+            schema_pair(exact_object.clone(), exact_object, true),
             schema_pair(
                 exact_array.clone(),
                 json!({
@@ -1003,9 +1008,10 @@ mod tests {
                     "items": false,
                     "prefixItems": [true]
                 }),
+                false,
             ),
-            schema_pair(exact_array.clone(), exact_array),
-            schema_pair(exact_local_reference.clone(), exact_local_reference),
+            schema_pair(exact_array.clone(), exact_array, true),
+            schema_pair(exact_local_reference.clone(), exact_local_reference, true),
         ])
     }
 
@@ -1047,7 +1053,21 @@ mod tests {
                 argument_schema: Some(pair.child.clone()),
                 ..Default::default()
             };
-            if parent.delegate(GrantId::new(2), child_request).is_ok() {
+            let delegation = parent.delegate(GrantId::new(2), child_request);
+            if pair.should_delegate {
+                prop_assert!(
+                    delegation.is_ok(),
+                    "expected schema delegation to succeed: {:?}",
+                    delegation.as_ref().err()
+                );
+            } else {
+                prop_assert!(
+                    matches!(&delegation, Err(AttenuationError::ArgumentSchemaEscalation)),
+                    "expected ArgumentSchemaEscalation, got {:?}",
+                    delegation
+                );
+            }
+            if delegation.is_ok() {
                 let parent_validator = jsonschema::validator_for(pair.parent.as_value()).unwrap();
                 let child_validator = jsonschema::validator_for(pair.child.as_value()).unwrap();
                 prop_assert!(!child_validator.is_valid(&instance) || parent_validator.is_valid(&instance));
