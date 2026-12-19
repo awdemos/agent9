@@ -15,6 +15,7 @@ use agent9_event::{ArtifactStore, Event, EventLog};
 use agent9_grant::{DelegationRequest, in_seconds};
 use agent9_namespace::{Cap, Mount, NamespaceBuilder};
 use agent9_provider::{boom, deploy, echo, slow};
+use agent9_store::Store;
 use agent9_types::{
     AgentPath, GrantId, GrantLimits, IdAllocator, IdGenError, InvocationId, Money, PrincipalId,
     ResourceId, Rights, TaskId,
@@ -409,6 +410,7 @@ struct ReservedCommitStore {
     inner: Arc<agent9_store::SqliteStore>,
     path: std::path::PathBuf,
     barrier: std::sync::Mutex<Option<ReservedCommitBarrier>>,
+    fail_cleanup: std::sync::atomic::AtomicBool,
 }
 
 struct ReservedCommitWitness {
@@ -431,6 +433,7 @@ impl ReservedCommitStore {
             inner,
             path,
             barrier: std::sync::Mutex::new(None),
+            fail_cleanup: std::sync::atomic::AtomicBool::new(false),
         });
         let broker = Arc::new(
             Broker::recover(store.clone())
@@ -451,6 +454,11 @@ impl ReservedCommitStore {
             entered: entered_rx,
             release: release_tx,
         }
+    }
+
+    fn fail_pre_start_cleanup(&self) {
+        self.fail_cleanup
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -513,6 +521,35 @@ impl agent9_store::Store for ReservedCommitStore {
     }
 
     fn commit(&self, batch: agent9_store::WriteBatch) -> Result<(), agent9_store::StoreError> {
+        let cleanup = batch.operations.iter().any(|operation| {
+            matches!(
+                operation,
+                agent9_store::Operation::Delete {
+                    namespace: agent9_store::Namespace::Idempotency,
+                    ..
+                }
+            )
+        }) && batch.operations.iter().any(|operation| {
+            let agent9_store::Operation::Put {
+                namespace: agent9_store::Namespace::Invocations,
+                value,
+                ..
+            } = operation
+            else {
+                return false;
+            };
+            serde_json::from_slice::<InvocationRecord>(value)
+                .is_ok_and(|record| record.stage == InvocationStage::Completed)
+        });
+        if cleanup
+            && self
+                .fail_cleanup
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(agent9_store::StoreError::InvalidRecord(
+                "injected pre-start cleanup failure".into(),
+            ));
+        }
         let reserved = batch.operations.iter().find_map(|operation| {
             let agent9_store::Operation::Put {
                 namespace: agent9_store::Namespace::Invocations,
@@ -1649,8 +1686,54 @@ async fn expired_deadline_prevents_provider_entry() {
         "expired invocation entered the provider: {error:?}"
     );
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(grant.calls_used(), 1);
     assert_eq!(grant.cost_spent(), Money::ZERO);
-    assert!(!b.events().entries().iter().any(|entry| matches!(
+    let stored = store
+        .read(
+            agent9_store::Namespace::Invocations,
+            &invocation.get().to_be_bytes(),
+        )
+        .unwrap()
+        .expect("expired invocation has a durable record");
+    let stored: InvocationRecord = serde_json::from_slice(&stored).unwrap();
+    assert_eq!(stored.stage, InvocationStage::Completed);
+    assert_eq!(
+        stored.terminal,
+        Some(agent9_types::TerminalState::Cancelled)
+    );
+    assert!(
+        store
+            .entries(agent9_store::Namespace::Idempotency)
+            .unwrap()
+            .is_empty()
+    );
+    let stored_grant = store
+        .read(
+            agent9_store::Namespace::Grants,
+            &grant.id().get().to_be_bytes(),
+        )
+        .unwrap()
+        .expect("cleanup commits the grant snapshot");
+    let stored_grant: agent9_grant::GrantSnapshot = serde_json::from_slice(&stored_grant).unwrap();
+    assert_eq!(stored_grant.calls_used, 1);
+    assert_eq!(stored_grant.cost_spent, Money::ZERO);
+    let entries = b.events().entries();
+    assert!(entries.iter().any(|entry| matches!(
+        &entry.event,
+        Event::InvocationFailed {
+            invocation: failed,
+            terminal: agent9_types::TerminalState::Cancelled,
+            error,
+        } if *failed == invocation && error.contains("deadline")
+    )));
+    assert!(!entries.iter().any(|entry| matches!(
+        &entry.event,
+        Event::InvocationDenied {
+            invocation: denied,
+            ..
+        } if *denied == invocation
+    )));
+    assert!(!entries.iter().any(|entry| matches!(
         &entry.event,
         Event::InvocationStarted {
             invocation: started,
@@ -1665,6 +1748,84 @@ async fn expired_deadline_prevents_provider_entry() {
     .await
     .expect("a valid deadline still permits provider execution");
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn expired_deadline_cleanup_failure_preserves_in_flight_state() {
+    let (b, store) = ReservedCommitStore::broker(Duration::from_millis(25));
+    let cp = ControlPlane::new(&b);
+    let provider = CountingProvider::new(
+        b.ids().capability().unwrap(),
+        "deadline-cleanup-failure",
+        agent9_types::ApprovalRequirement::Never,
+        agent9_types::IdempotencySemantics::KeyRequired,
+    )
+    .with_costs(Money::from_dollars(1), Money::from_dollars(1));
+    let calls = provider.calls.clone();
+    let target = b.register(Arc::new(provider)).unwrap();
+    let grant = root_grant(&b, Rights::INVOKE);
+    let token = *cp
+        .issue_cap(target, grant.clone(), TaskId::new(1))
+        .unwrap()
+        .token_bytes();
+    let args = serde_json::json!({"idempotency_key": "deadline-cleanup-failure-key"});
+    store.fail_pre_start_cleanup();
+
+    let reserved = store.arm();
+    let caller = {
+        let b = b.clone();
+        let args = args.clone();
+        tokio::spawn(async move { b.invoke(&token, TaskId::new(1), args).await })
+    };
+    let invocation = reserved.wait_for_reserved_commit();
+    tokio::time::sleep(Duration::from_millis(75)).await;
+    reserved.release();
+
+    let error = caller.await.unwrap().unwrap_err();
+    assert!(
+        matches!(error, BrokerError::Storage(_) | BrokerError::Event(_)),
+        "cleanup failure was discarded: {error:?}"
+    );
+    assert!(
+        error
+            .to_string()
+            .contains("injected pre-start cleanup failure")
+    );
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(grant.calls_used(), 1);
+    assert_eq!(grant.cost_spent(), Money::from_dollars(1));
+
+    let stored = store
+        .read(
+            agent9_store::Namespace::Invocations,
+            &invocation.get().to_be_bytes(),
+        )
+        .unwrap()
+        .expect("failed cleanup preserves the authorized record");
+    let stored: InvocationRecord = serde_json::from_slice(&stored).unwrap();
+    assert_eq!(stored.stage, InvocationStage::Reserved);
+    assert_eq!(stored.terminal, None);
+    let keys: Vec<_> = store
+        .entries(agent9_store::Namespace::Idempotency)
+        .unwrap()
+        .into_iter()
+        .filter_map(|(_, value)| {
+            let record: serde_json::Value = serde_json::from_slice(&value).unwrap();
+            (record["invocation"] == serde_json::to_value(invocation).unwrap()).then_some(record)
+        })
+        .collect();
+    assert_eq!(keys.len(), 1, "durable InFlight key must be retained");
+    assert_eq!(keys[0]["outcome"], "InFlight");
+
+    let replay = b.invoke(&token, TaskId::new(1), args).await.unwrap_err();
+    assert!(matches!(replay, BrokerError::IdempotencyInFlight));
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert!(!b.events().entries().iter().any(|entry| matches!(
+        &entry.event,
+        Event::InvocationStarted {
+            invocation: started,
+        } if *started == invocation
+    )));
 }
 
 #[derive(Clone, Copy)]
@@ -1709,8 +1870,12 @@ async fn assert_aborted_started_provider_is_unknown(trigger: AbortTrigger) {
         1
     );
 
-    if matches!(trigger, AbortTrigger::Cancellation) {
-        b.cancel_in_flight(grant.id());
+    match trigger {
+        AbortTrigger::Cancellation => b.cancel_in_flight(grant.id()),
+        AbortTrigger::Deadline => {
+            tokio::time::advance(Duration::from_millis(50)).await;
+            tokio::task::yield_now().await;
+        }
     }
     let error = tokio::time::timeout(Duration::from_secs(1), caller)
         .await
@@ -1748,7 +1913,7 @@ async fn aborted_started_provider_is_unknown() {
     assert_aborted_started_provider_is_unknown(AbortTrigger::Cancellation).await;
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn aborted_started_provider_is_unknown_on_deadline() {
     assert_aborted_started_provider_is_unknown(AbortTrigger::Deadline).await;
 }
