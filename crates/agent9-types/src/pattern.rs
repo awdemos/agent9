@@ -64,26 +64,44 @@ impl ResourcePattern {
 
 /// Wildcard match within a single segment (`*` = any run of chars).
 fn glob(pat: &str, val: &str) -> bool {
-    fn rec(p: &[char], v: &[char]) -> bool {
-        match p.first() {
-            None => v.is_empty(),
-            Some(&'*') => (0..=v.len()).any(|i| rec(&p[1..], &v[i..])),
-            Some(&c) => !v.is_empty() && v[0] == c && rec(&p[1..], &v[1..]),
+    let val: Vec<_> = val.chars().collect();
+    let mut reachable = vec![false; val.len() + 1];
+    reachable[0] = true;
+    for pattern in pat.chars() {
+        let mut next = vec![false; val.len() + 1];
+        if pattern == '*' {
+            next[0] = reachable[0];
+            for index in 1..=val.len() {
+                next[index] = reachable[index] || next[index - 1];
+            }
+        } else {
+            for index in 1..=val.len() {
+                next[index] = reachable[index - 1] && val[index - 1] == pattern;
+            }
         }
+        reachable = next;
     }
-    rec(
-        &pat.chars().collect::<Vec<_>>(),
-        &val.chars().collect::<Vec<_>>(),
-    )
+    reachable[val.len()]
 }
 
 fn seg_match(p: &[&str], r: &[&str]) -> bool {
-    match (p.first(), r.first()) {
-        (None, None) => true,
-        (Some(&"**"), _) => (0..=r.len()).any(|i| seg_match(&p[1..], &r[i..])),
-        (None, Some(_)) | (Some(_), None) => false,
-        (Some(&ps), Some(&rs)) => glob(ps, rs) && seg_match(&p[1..], &r[1..]),
+    let mut reachable = vec![false; r.len() + 1];
+    reachable[0] = true;
+    for pattern in p {
+        let mut next = vec![false; r.len() + 1];
+        if *pattern == "**" {
+            next[0] = reachable[0];
+            for index in 1..=r.len() {
+                next[index] = reachable[index] || next[index - 1];
+            }
+        } else {
+            for index in 1..=r.len() {
+                next[index] = reachable[index - 1] && glob(pattern, r[index - 1]);
+            }
+        }
+        reachable = next;
     }
+    reachable[r.len()]
 }
 
 fn seg_covers(p: &[&str], o: &[&str]) -> bool {
@@ -233,6 +251,32 @@ mod tests {
         assert!(!p("/repo/**").covers(&p("/repo/**/settings/**")));
         assert!(child.covers(&child));
         assert!(p("/repo/**").covers(&p("/repo/agent9/**")));
+    }
+
+    #[test]
+    fn adversarial_multiple_wildcard_nonmatches_finish_promptly() {
+        let assert_nonmatch_finishes = |pattern: &str, path: String| {
+            let label = pattern.to_string();
+            let pattern = p(pattern);
+            let (result_tx, result_rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let matched = pattern.matches(&path);
+                let _ = result_tx.send(matched);
+            });
+            let matched = result_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap_or_else(|_| panic!("wildcard nonmatch exceeded two seconds: {label}"));
+            assert!(!matched, "nonmatch unexpectedly matched: {label}");
+        };
+
+        assert_nonmatch_finishes(
+            "/repo/**/**/**/**/**/**/**/**/**/**/target",
+            format!("/repo{}/miss", "/a".repeat(28)),
+        );
+        assert_nonmatch_finishes(
+            "/repo/*a*a*a*a*a*a*a*a*a*a*b",
+            format!("/repo/{}c", "a".repeat(40)),
+        );
     }
 
     #[test]

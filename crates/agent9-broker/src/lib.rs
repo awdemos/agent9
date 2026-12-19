@@ -30,6 +30,9 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
+const MAX_RESOURCE_BINDINGS: usize = 128;
+const MAX_RESOURCE_BINDING_BYTES: usize = 4096;
+
 #[derive(Debug, thiserror::Error)]
 pub enum BrokerError {
     #[error("unknown capability token")]
@@ -522,7 +525,8 @@ impl Broker {
     /// A completed keyed replay returns its recorded outcome before the budget
     /// check, including structured `Unknown` after budget exhaustion. Scoped
     /// side-effecting calls must declare absolute concrete `resources` covered
-    /// by every scoped grant in the ancestor chain.
+    /// by every scoped grant in the ancestor chain. Supplied bindings are limited
+    /// to 128 entries of at most 4096 bytes each.
     ///
     /// # Errors
     ///
@@ -1182,6 +1186,11 @@ impl Broker {
         let bindings = bindings
             .as_array()
             .ok_or_else(|| "resource bindings must be an array".to_string())?;
+        if bindings.len() > MAX_RESOURCE_BINDINGS {
+            return Err(format!(
+                "too many resource bindings: maximum {MAX_RESOURCE_BINDINGS}"
+            ));
+        }
         if bindings.is_empty() {
             return Err("resource bindings must not be empty".into());
         }
@@ -1189,6 +1198,11 @@ impl Broker {
             let raw = binding
                 .as_str()
                 .ok_or_else(|| "resource binding must be a string".to_string())?;
+            if raw.len() > MAX_RESOURCE_BINDING_BYTES {
+                return Err(format!(
+                    "resource binding exceeds {MAX_RESOURCE_BINDING_BYTES} bytes"
+                ));
+            }
             if raw.contains('*') {
                 return Err(format!("resource binding contains a wildcard: {raw}"));
             }

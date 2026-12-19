@@ -1,4 +1,7 @@
-use agent9_broker::{Broker, BrokerError, ChildMount, ControlPlane, DeriveNamespaceError};
+use agent9_broker::{
+    Broker, BrokerError, ChildMount, ControlPlane, DeriveNamespaceError, InvocationRecord,
+    InvocationStage,
+};
 use agent9_capability::{CallContext, CallError, Capability, Output};
 use agent9_event::{Event, EventError};
 use agent9_grant::{DelegationRequest, Grant, in_seconds};
@@ -6,7 +9,7 @@ use agent9_namespace::{CapSnapshot, NamespaceBuilder};
 use agent9_store::{Namespace, SqliteStore, Store, StoreError, WriteBatch};
 use agent9_types::{
     AgentPath, ApprovalRequirement, CapabilityId, Descriptor, GrantId, GrantLimits, IdAllocator,
-    IdGenError, IdempotencySemantics, Money, PrincipalId, Rights, TargetId, TaskId,
+    IdGenError, IdempotencySemantics, InvocationId, Money, PrincipalId, Rights, TargetId, TaskId,
 };
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -686,7 +689,7 @@ async fn restart_restores_authority_and_idempotency() {
 fn duplicate_capability_identity_is_rejected() {
     let path = database_path("duplicate-provider-registration");
     let store = SqliteStore::open(&path).unwrap();
-    let broker = Broker::recover(store.clone()).unwrap();
+    let broker = Arc::new(Broker::recover(store.clone()).unwrap());
     let capability = broker.ids().capability().unwrap();
     let target = broker
         .register(Arc::new(
@@ -695,12 +698,20 @@ fn duplicate_capability_identity_is_rejected() {
         .unwrap();
     let events_before = broker.events().len();
 
-    let duplicate = broker.register(Arc::new(
-        TestProvider::new(capability, Arc::new(AtomicUsize::new(0))).without_approval(),
-    ));
+    let error = broker
+        .register(Arc::new(
+            TestProvider::new(capability, Arc::new(AtomicUsize::new(0))).without_approval(),
+        ))
+        .unwrap_err();
     assert!(
-        duplicate.is_err(),
-        "duplicate (CapabilityId, version) registered as {duplicate:?}"
+        matches!(
+            error,
+            BrokerError::DuplicateProviderIdentity {
+                capability: actual,
+                ref version,
+            } if actual == capability && version == "1.2.3"
+        ),
+        "unexpected duplicate registration error: {error}"
     );
     assert_eq!(store.entries(Namespace::Providers).unwrap().len(), 1);
     assert_eq!(broker.events().len(), events_before);
@@ -713,6 +724,55 @@ fn duplicate_capability_identity_is_rejected() {
         ))
         .expect("approval binding already distinguishes provider versions");
     assert_ne!(other_version, target);
+
+    let raced_capability = broker.ids().capability().unwrap();
+    let providers_before = store.entries(Namespace::Providers).unwrap().len();
+    let events_before = broker.events().len();
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let (first, second) = std::thread::scope(|scope| {
+        let first = {
+            let broker = broker.clone();
+            let barrier = barrier.clone();
+            scope.spawn(move || {
+                barrier.wait();
+                broker.register(Arc::new(
+                    TestProvider::new(raced_capability, Arc::new(AtomicUsize::new(0)))
+                        .without_approval(),
+                ))
+            })
+        };
+        let second = {
+            let broker = broker.clone();
+            let barrier = barrier.clone();
+            scope.spawn(move || {
+                barrier.wait();
+                broker.register(Arc::new(
+                    TestProvider::new(raced_capability, Arc::new(AtomicUsize::new(0)))
+                        .without_approval(),
+                ))
+            })
+        };
+        (first.join().unwrap(), second.join().unwrap())
+    });
+    let results = [first, second];
+    assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+    for error in results.iter().filter_map(|result| result.as_ref().err()) {
+        assert!(
+            matches!(
+                error,
+                BrokerError::DuplicateProviderIdentity {
+                    capability: actual,
+                    version,
+                } if *actual == raced_capability && version == "1.2.3"
+            ),
+            "unexpected concurrent duplicate error: {error}"
+        );
+    }
+    assert_eq!(
+        store.entries(Namespace::Providers).unwrap().len(),
+        providers_before + 1
+    );
+    assert_eq!(broker.events().len(), events_before + 1);
     drop(broker);
     drop(store);
     remove_database(&path);
@@ -748,6 +808,128 @@ fn duplicate_capability_identity_is_rejected() {
     );
     drop(store);
     remove_database(&path);
+}
+
+#[test]
+fn rebind_rejects_malformed_descriptor_schemas() {
+    let path = database_path("malformed-descriptor-rebind");
+    let store = SqliteStore::open(&path).unwrap();
+    let broker = Broker::recover(store.clone()).unwrap();
+    let capability = broker.ids().capability().unwrap();
+    let target = broker
+        .register(Arc::new(
+            TestProvider::new(capability, Arc::new(AtomicUsize::new(0))).without_approval(),
+        ))
+        .unwrap();
+    drop(broker);
+    drop(store);
+
+    let store = SqliteStore::open(&path).unwrap();
+    let broker = Broker::recover(store.clone()).unwrap();
+    for field in ["input", "output"] {
+        let mut provider =
+            TestProvider::new(capability, Arc::new(AtomicUsize::new(0))).without_approval();
+        let descriptor = Arc::get_mut(&mut provider.descriptor).expect("unique descriptor");
+        let schema = serde_json::from_value(serde_json::json!({"type": 42})).unwrap();
+        match field {
+            "input" => descriptor.input_schema = schema,
+            "output" => descriptor.output_schema = schema,
+            _ => unreachable!(),
+        }
+        let error = broker
+            .rebind_provider(target, Arc::new(provider))
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                BrokerError::InvalidProviderDescriptor(ref message)
+                    if message.contains(&format!("{field} schema"))
+            ),
+            "unexpected malformed {field} rebind error: {error}"
+        );
+    }
+
+    drop(broker);
+    drop(store);
+    remove_database(&path);
+}
+
+#[test]
+fn malformed_descriptor_recovery_does_not_reconcile_invocations() {
+    for field in ["input", "output"] {
+        let path = database_path(&format!("malformed-descriptor-{field}-recovery"));
+        let store = SqliteStore::open(&path).unwrap();
+        let capability = CapabilityId::new(41);
+        let mut descriptor = TestProvider::new(capability, Arc::new(AtomicUsize::new(0)))
+            .without_approval()
+            .descriptor
+            .as_ref()
+            .clone();
+        let schema = serde_json::from_value(serde_json::json!({"type": 42})).unwrap();
+        match field {
+            "input" => descriptor.input_schema = schema,
+            "output" => descriptor.output_schema = schema,
+            _ => unreachable!(),
+        }
+        let target = TargetId::new(1);
+        let provider_record = serde_json::json!({
+            "target": target,
+            "descriptor": descriptor,
+        });
+        let invocation = InvocationRecord {
+            invocation: InvocationId::new(1),
+            task: TaskId::new(2),
+            capability,
+            grant: GrantId::new(3),
+            principal: PrincipalId::new(4),
+            request_digest: "digest".into(),
+            declared_cost: Money::from_dollars(1),
+            idempotency_key: Some("key".into()),
+            stage: InvocationStage::Started,
+            terminal: None,
+        };
+        let mut batch = WriteBatch::new();
+        batch.put(
+            Namespace::Providers,
+            target.get().to_be_bytes().to_vec(),
+            serde_json::to_vec(&provider_record).unwrap(),
+        );
+        batch.put(
+            Namespace::Invocations,
+            invocation.invocation.get().to_be_bytes().to_vec(),
+            serde_json::to_vec(&invocation).unwrap(),
+        );
+        store.commit(batch).unwrap();
+
+        let error = match Broker::recover(store.clone()) {
+            Ok(_) => panic!("malformed {field} descriptor recovered"),
+            Err(error) => error,
+        };
+        assert!(
+            matches!(
+                error,
+                BrokerError::Storage(StoreError::InvalidRecord(ref message))
+                    if message.contains("invalid provider descriptor")
+                        && message.contains(&format!("{field} schema"))
+            ),
+            "unexpected malformed {field} recovery error: {error}"
+        );
+
+        let stored = store
+            .read(
+                Namespace::Invocations,
+                &invocation.invocation.get().to_be_bytes(),
+            )
+            .unwrap()
+            .expect("interrupted invocation remains stored");
+        let stored: InvocationRecord = serde_json::from_slice(&stored).unwrap();
+        assert_eq!(stored.stage, InvocationStage::Started);
+        assert_eq!(stored.terminal, None);
+        assert!(store.entries(Namespace::Events).unwrap().is_empty());
+        assert!(store.entries(Namespace::Idempotency).unwrap().is_empty());
+        drop(store);
+        remove_database(&path);
+    }
 }
 
 #[test]
