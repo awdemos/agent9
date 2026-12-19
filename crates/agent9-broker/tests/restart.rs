@@ -71,11 +71,16 @@ impl Store for FailingStore {
 
     fn commit(&self, batch: WriteBatch) -> Result<(), StoreError> {
         let success_event = batch.operations.iter().any(|operation| {
-            let agent9_store::Operation::Put {
+            let (agent9_store::Operation::Put {
                 namespace: Namespace::Events,
                 value,
                 ..
-            } = operation
+            }
+            | agent9_store::Operation::PutIfAbsent {
+                namespace: Namespace::Events,
+                value,
+                ..
+            }) = operation
             else {
                 return false;
             };
@@ -103,11 +108,16 @@ impl Store for FailingStore {
         }
         drop(fail_success);
         let history_event = batch.operations.iter().any(|operation| {
-            let agent9_store::Operation::Put {
+            let (agent9_store::Operation::Put {
                 namespace: Namespace::Events,
                 value,
                 ..
-            } = operation
+            }
+            | agent9_store::Operation::PutIfAbsent {
+                namespace: Namespace::Events,
+                value,
+                ..
+            }) = operation
             else {
                 return false;
             };

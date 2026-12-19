@@ -337,7 +337,9 @@ impl ArtifactStore {
     ///
     /// # Errors
     ///
-    /// Returns serialization or storage errors without updating either cache.
+    /// Returns serialization or storage errors without caching the uncommitted
+    /// candidate. Already-durable conflicting winners adopted during conflict
+    /// resolution remain available in both caches.
     pub fn put(&self, bytes: Vec<u8>) -> ArtifactResult<ArtifactId> {
         let digest = blake3::hash(&bytes).to_hex().to_string();
         let mut index = self.digest_index.lock().expect("artifact index poisoned");

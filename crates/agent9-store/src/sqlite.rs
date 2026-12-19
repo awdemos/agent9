@@ -162,12 +162,14 @@ impl Store for SqliteStore {
                     value,
                 } => {
                     reject_empty_key(&key)?;
-                    transaction
-                        .execute(
-                            "INSERT INTO records (namespace, key, value) VALUES (?1, ?2, ?3)",
-                            params![namespace as i64, &key, value],
-                        )
-                        .map_err(|error| map_put_if_absent_error(error, namespace, key))?;
+                    let inserted = transaction.execute(
+                        "INSERT INTO records (namespace, key, value) VALUES (?1, ?2, ?3)
+                         ON CONFLICT (namespace, key) DO NOTHING",
+                        params![namespace as i64, &key, value],
+                    )?;
+                    if inserted == 0 {
+                        return Err(StoreError::RecordExists { namespace, key });
+                    }
                 }
                 Operation::Delete { namespace, key } => {
                     reject_empty_key(&key)?;
@@ -250,19 +252,6 @@ fn reject_empty_key(key: &[u8]) -> Result<(), StoreError> {
         return Err(StoreError::InvalidRecord("empty key".into()));
     }
     Ok(())
-}
-
-fn map_put_if_absent_error(
-    error: rusqlite::Error,
-    namespace: Namespace,
-    key: Vec<u8>,
-) -> StoreError {
-    match error {
-        rusqlite::Error::SqliteFailure(code, _) if code.code == ErrorCode::ConstraintViolation => {
-            StoreError::RecordExists { namespace, key }
-        }
-        error => StoreError::Sqlite(error),
-    }
 }
 
 fn map_store_open_error(error: StoreError) -> StoreError {

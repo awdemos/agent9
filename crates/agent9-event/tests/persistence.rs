@@ -4,7 +4,7 @@ use agent9_types::{ArtifactId, IdAllocator, IdGen, IdGenError, TaskId};
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 struct TestDatabase {
     path: PathBuf,
@@ -472,6 +472,66 @@ fn artifact_recovery_rejects_duplicate_digests_without_overwriting_history() {
             .unwrap(),
         Some(duplicate_value)
     );
+}
+
+#[derive(Debug)]
+struct FailSecondCommitStore {
+    inner: Arc<SqliteStore>,
+    commits: Mutex<usize>,
+}
+
+impl Store for FailSecondCommitStore {
+    fn read(&self, namespace: Namespace, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        self.inner.read(namespace, key)
+    }
+
+    fn entries(&self, namespace: Namespace) -> Result<Vec<(Vec<u8>, Vec<u8>)>, StoreError> {
+        self.inner.entries(namespace)
+    }
+
+    fn commit(&self, batch: WriteBatch) -> Result<(), StoreError> {
+        let mut commits = self.commits.lock().expect("commit counter poisoned");
+        *commits += 1;
+        if *commits == 2 {
+            return Err(StoreError::InvalidRecord("injected retry failure".into()));
+        }
+        drop(commits);
+        self.inner.commit(batch)
+    }
+}
+
+impl IdAllocator for FailSecondCommitStore {
+    fn next_id(&self) -> Result<u64, IdGenError> {
+        self.inner.next_id()
+    }
+
+    fn reserve_next(&self, expected: u64, next: u64) -> Result<(), IdGenError> {
+        self.inner.reserve_next(expected, next)
+    }
+}
+
+#[test]
+fn failed_artifact_retry_preserves_only_adopted_winner() {
+    let database = TestDatabase::new("failed-artifact-retry");
+    let store = SqliteStore::open(database.path()).unwrap();
+    let failing = Arc::new(FailSecondCommitStore {
+        inner: store.clone(),
+        commits: Mutex::new(0),
+    });
+    let stale = ArtifactStore::recover(failing).unwrap();
+    let winner_store = ArtifactStore::recover(store).unwrap();
+    let winner = winner_store.put(b"winner".to_vec()).unwrap();
+
+    let error = stale.put(b"candidate".to_vec()).unwrap_err();
+
+    assert!(matches!(
+        error,
+        agent9_event::ArtifactError::Storage(StoreError::InvalidRecord(message))
+            if message == "injected retry failure"
+    ));
+    assert_eq!(stale.get(winner).unwrap(), b"winner");
+    assert_eq!(stale.get(ArtifactId::new(1)), None);
+    assert_eq!(stale.put(b"winner".to_vec()).unwrap(), winner);
 }
 
 #[derive(Debug)]
