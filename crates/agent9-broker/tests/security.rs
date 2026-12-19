@@ -1793,6 +1793,102 @@ async fn idempotency_replays_failed_terminal_audit() {
 }
 
 #[tokio::test]
+async fn successful_replay_allowed_after_call_and_cost_exhaustion() {
+    for exhausted in ["calls", "cost"] {
+        let b = broker();
+        let cp = ControlPlane::new(&b);
+        let provider = Arc::new(
+            CountingProvider::new(
+                b.ids().capability().unwrap(),
+                "exhausted-success",
+                agent9_types::ApprovalRequirement::Never,
+                agent9_types::IdempotencySemantics::KeyRequired,
+            )
+            .with_costs(Money::from_dollars(1), Money::from_dollars(1)),
+        );
+        let calls = provider.calls.clone();
+        let target = b.register(provider).unwrap();
+        let (max_calls, max_cost) = match exhausted {
+            "calls" => (Some(1), Some(Money::from_dollars(10))),
+            "cost" => (Some(10), Some(Money::from_dollars(1))),
+            _ => unreachable!(),
+        };
+        let grant = cp
+            .issue_grant(
+                PrincipalId::new(1),
+                Rights::INVOKE,
+                limits(max_calls, max_cost, 0),
+            )
+            .unwrap();
+        let token = *cp
+            .issue_cap(target, grant.clone(), TaskId::new(1))
+            .unwrap()
+            .token_bytes();
+        let args = serde_json::json!({"idempotency_key": exhausted});
+
+        let first = b
+            .invoke(&token, TaskId::new(1), args.clone())
+            .await
+            .unwrap();
+        assert_eq!(grant.calls_used(), 1);
+        assert_eq!(grant.cost_spent(), Money::from_dollars(1));
+        let replay = b
+            .invoke(&token, TaskId::new(1), args)
+            .await
+            .unwrap_or_else(|error| panic!("{exhausted} replay denied: {error:?}"));
+        assert_eq!(replay.value, first.value);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(grant.calls_used(), 1);
+        assert_eq!(grant.cost_spent(), Money::from_dollars(1));
+    }
+}
+
+#[tokio::test]
+async fn unknown_replay_allowed_after_call_and_cost_exhaustion() {
+    for exhausted in ["calls", "cost"] {
+        let b = broker();
+        let cp = ControlPlane::new(&b);
+        let provider = Arc::new(
+            CountingProvider::unknown(b.ids().capability().unwrap())
+                .with_costs(Money::from_dollars(1), Money::from_dollars(1)),
+        );
+        let calls = provider.calls.clone();
+        let target = b.register(provider).unwrap();
+        let (max_calls, max_cost) = match exhausted {
+            "calls" => (Some(1), Some(Money::from_dollars(10))),
+            "cost" => (Some(10), Some(Money::from_dollars(1))),
+            _ => unreachable!(),
+        };
+        let grant = cp
+            .issue_grant(
+                PrincipalId::new(1),
+                Rights::INVOKE,
+                limits(max_calls, max_cost, 0),
+            )
+            .unwrap();
+        let token = *cp
+            .issue_cap(target, grant.clone(), TaskId::new(1))
+            .unwrap()
+            .token_bytes();
+        let args = serde_json::json!({"idempotency_key": exhausted});
+        let expected = BrokerError::Provider(CallError::Unknown("ambiguous commit".into()));
+
+        let first = b
+            .invoke(&token, TaskId::new(1), args.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(first, expected);
+        assert_eq!(grant.calls_used(), 1);
+        assert_eq!(grant.cost_spent(), Money::from_dollars(1));
+        let replay = b.invoke(&token, TaskId::new(1), args).await.unwrap_err();
+        assert_eq!(replay, expected, "{exhausted} replay");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(grant.calls_used(), 1);
+        assert_eq!(grant.cost_spent(), Money::from_dollars(1));
+    }
+}
+
+#[tokio::test]
 async fn idempotency_in_flight_and_conflict_preserve_record_and_audit() {
     let b = broker();
     let cp = ControlPlane::new(&b);

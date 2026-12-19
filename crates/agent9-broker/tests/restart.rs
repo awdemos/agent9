@@ -137,6 +137,20 @@ impl TestProvider {
         descriptor.idempotency = IdempotencySemantics::None;
         self
     }
+
+    fn with_approval(mut self, approval: ApprovalRequirement) -> Self {
+        Arc::get_mut(&mut self.descriptor)
+            .expect("descriptor is uniquely owned")
+            .approval = approval;
+        self
+    }
+
+    fn with_idempotency(mut self, idempotency: IdempotencySemantics) -> Self {
+        Arc::get_mut(&mut self.descriptor)
+            .expect("descriptor is uniquely owned")
+            .idempotency = idempotency;
+        self
+    }
 }
 
 #[async_trait::async_trait]
@@ -874,6 +888,111 @@ async fn provider_rebind_requires_matching_descriptor() {
     assert!(recovered.events().verify().is_ok());
 
     drop(recovered);
+    drop(store);
+    remove_database(&path);
+}
+
+#[test]
+fn rebind_rejects_idempotency_and_approval_changes() {
+    let path = database_path("provider-semantics");
+    let store = SqliteStore::open(&path).unwrap();
+    let broker = Broker::recover(store.clone()).unwrap();
+    let capability = broker.ids().capability().unwrap();
+    let target = broker
+        .register(Arc::new(TestProvider::new(
+            capability,
+            Arc::new(AtomicUsize::new(0)),
+        )))
+        .unwrap();
+    let grant = ControlPlane::new(&broker)
+        .issue_grant(PrincipalId::new(1), Rights::INVOKE, limits(0))
+        .unwrap();
+    ControlPlane::new(&broker)
+        .issue_cap(target, grant, TaskId::new(1))
+        .unwrap();
+    drop(broker);
+    drop(store);
+
+    let store = SqliteStore::open(&path).unwrap();
+    let recovered = Broker::recover(store.clone()).unwrap();
+    let without_key = recovered.rebind_provider(
+        target,
+        Arc::new(
+            TestProvider::new(capability, Arc::new(AtomicUsize::new(0)))
+                .with_idempotency(IdempotencySemantics::None),
+        ),
+    );
+    assert_eq!(without_key, Err(BrokerError::ProviderBindingMismatch));
+    let weakened_approval = recovered.rebind_provider(
+        target,
+        Arc::new(
+            TestProvider::new(capability, Arc::new(AtomicUsize::new(0)))
+                .with_approval(ApprovalRequirement::Never),
+        ),
+    );
+    assert_eq!(weakened_approval, Err(BrokerError::ProviderBindingMismatch));
+    recovered
+        .rebind_provider(
+            target,
+            Arc::new(TestProvider::new(capability, Arc::new(AtomicUsize::new(0)))),
+        )
+        .unwrap();
+    drop(recovered);
+    drop(store);
+    remove_database(&path);
+}
+
+#[tokio::test]
+async fn cancellation_during_started_commit_prevents_provider_execution() {
+    let path = database_path("started-cancellation");
+    let sqlite = SqliteStore::open(&path).unwrap();
+    let store = Arc::new(HookStore {
+        inner: sqlite,
+        hook: Mutex::new(None),
+    });
+    let broker = Arc::new(Broker::recover(store.clone()).unwrap());
+    let capability = broker.ids().capability().unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let target = broker
+        .register(Arc::new(
+            TestProvider::new(capability, calls.clone()).without_approval(),
+        ))
+        .unwrap();
+    let grant = ControlPlane::new(&broker)
+        .issue_grant(PrincipalId::new(1), Rights::INVOKE, limits(0))
+        .unwrap();
+    let token = *ControlPlane::new(&broker)
+        .issue_cap(target, grant.clone(), TaskId::new(1))
+        .unwrap()
+        .token_bytes();
+
+    let first = store.clone();
+    let cancelling_broker = broker.clone();
+    let cancelling_grant = grant.clone();
+    store.on_next_commit(move || {
+        let second = first.clone();
+        first.on_next_commit(move || {
+            second.on_next_commit({
+                let broker = cancelling_broker.clone();
+                let grant = cancelling_grant.clone();
+                move || broker.cancel_in_flight(grant.id())
+            });
+        });
+    });
+    let result = broker
+        .invoke(
+            &token,
+            TaskId::new(1),
+            serde_json::json!({"message": "cancel during start"}),
+        )
+        .await;
+
+    assert!(
+        matches!(result, Err(BrokerError::Provider(CallError::Cancelled))),
+        "provider escaped Started cancellation: {result:?}"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    drop(broker);
     drop(store);
     remove_database(&path);
 }

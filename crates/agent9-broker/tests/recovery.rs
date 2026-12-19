@@ -266,11 +266,11 @@ fn grant_counters(recovered: &Recovered) -> (u64, Money) {
     (grant.calls_used(), grant.cost_spent())
 }
 
-async fn assert_interrupted(stage: &str, calls: u64, cost: Money) {
+async fn assert_interrupted(stage: &str, calls: u64, cost: Money, expected_effects: usize) {
     let paths = run_driver(stage);
-    let recovered = recover(&paths);
     let original_effects = side_effects(&paths.provider_output);
-    assert!(original_effects <= 1, "provider ran more than once");
+    assert_eq!(original_effects, expected_effects);
+    let recovered = recover(&paths);
     assert_eq!(grant_counters(&recovered), (calls, cost));
     assert_eq!(original_failures(&recovered), 1);
     let record = invocation_record(&recovered);
@@ -300,17 +300,22 @@ async fn assert_interrupted(stage: &str, calls: u64, cost: Money) {
 
 #[tokio::test]
 async fn requested_recovers_unknown_without_budget() {
-    assert_interrupted("requested", 0, Money::ZERO).await;
+    assert_interrupted("requested", 0, Money::ZERO, 0).await;
 }
 
 #[tokio::test]
 async fn reserved_recovers_unknown_with_estimate_once() {
-    assert_interrupted("reserved", 1, Money::from_dollars(1)).await;
+    assert_interrupted("reserved", 1, Money::from_dollars(1), 0).await;
 }
 
 #[tokio::test]
 async fn started_recovers_unknown_without_reexecution() {
-    assert_interrupted("started", 1, Money::from_dollars(1)).await;
+    assert_interrupted("started", 1, Money::from_dollars(1), 0).await;
+}
+
+#[tokio::test]
+async fn provider_effect_recovers_unknown_without_reexecution() {
+    assert_interrupted("provider", 1, Money::from_dollars(1), 1).await;
 }
 
 #[tokio::test]
@@ -481,4 +486,67 @@ async fn preexecution_failures_do_not_reconcile_over_completed_retry() {
         drop(store);
         paths.cleanup();
     }
+}
+
+#[tokio::test]
+async fn terminal_failure_immediate_replay_returns_unknown() {
+    let paths = Paths::new("terminal-failure-replay");
+    let sqlite = SqliteStore::open(&paths.database).unwrap();
+    let store = Arc::new(StageFailureStore {
+        inner: sqlite,
+        remaining: Mutex::new(None),
+    });
+    let broker = Arc::new(Broker::recover(store.clone()).unwrap());
+    let capability = broker.ids().capability().unwrap();
+    let target = broker
+        .register(Arc::new(ReplayProvider::new(
+            capability,
+            paths.provider_output.clone(),
+        )))
+        .unwrap();
+    let grant = ControlPlane::new(&broker)
+        .issue_grant(
+            PrincipalId::new(1),
+            Rights::INVOKE,
+            GrantLimits {
+                expires_at: in_seconds(3600),
+                max_calls: Some(10),
+                max_cost: Some(Money::from_dollars(10)),
+                max_delegation_depth: 0,
+                argument_schema: None,
+                scopes: vec![],
+            },
+        )
+        .unwrap();
+    let token = *ControlPlane::new(&broker)
+        .issue_cap(target, grant.clone(), TaskId::new(1))
+        .unwrap()
+        .token_bytes();
+    let arguments = args("completed");
+    store.fail_after(3);
+
+    let error = broker
+        .invoke(&token, TaskId::new(1), arguments.clone())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, BrokerError::Provider(CallError::Unknown(message)) if message.contains("audit")),
+        "unexpected terminal error: {error:?}"
+    );
+    assert_eq!(side_effects(&paths.provider_output), 1);
+    assert_eq!(grant.cost_spent(), Money::from_dollars(1));
+
+    let replay = broker
+        .invoke(&token, TaskId::new(1), arguments)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&replay, BrokerError::Provider(CallError::Unknown(message)) if message.contains("audit")),
+        "terminal failure left the key in flight: {replay:?}"
+    );
+    assert_eq!(side_effects(&paths.provider_output), 1);
+    assert_eq!(grant.cost_spent(), Money::from_dollars(1));
+    drop(broker);
+    drop(store);
+    paths.cleanup();
 }

@@ -103,6 +103,7 @@ pub struct Grant {
     /// Strong-enough links for cascading revocation. Weak so the tree does
     /// not leak children that were dropped. Arc so `Grant` stays Clone.
     children: Arc<Mutex<Vec<Weak<Grant>>>>,
+    tree_lock: Arc<Mutex<()>>,
 }
 
 #[derive(Debug)]
@@ -121,12 +122,20 @@ impl PendingGrant {
     /// child. An expired parent still links the child, whose attenuated expiry
     /// rejects later invocation.
     pub fn commit(self) -> Arc<Grant> {
-        self.parent
-            .children
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .push(Arc::downgrade(&self.grant));
-        if self.parent.is_revoked() {
+        let revoked = {
+            let _guard = self
+                .parent
+                .tree_lock
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            self.parent
+                .children
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .push(Arc::downgrade(&self.grant));
+            self.parent.is_revoked()
+        };
+        if revoked {
             self.grant.revoke();
         }
         self.grant
@@ -196,6 +205,7 @@ impl Grant {
                 cancel: CancellationToken::new(),
             }),
             children: Arc::new(Mutex::new(Vec::new())),
+            tree_lock: Arc::new(Mutex::new(())),
         })
     }
 
@@ -257,8 +267,7 @@ impl Grant {
         self.limits.expires_at <= SystemTime::now()
     }
 
-    /// Check invoke-time conditions without consuming budget.
-    pub fn check_invoke(&self) -> Result<(), GrantCheckError> {
+    pub fn check_authority(&self) -> Result<(), GrantCheckError> {
         if self.is_revoked() {
             return Err(GrantCheckError::Revoked);
         }
@@ -268,6 +277,12 @@ impl Grant {
         if !self.rights.contains(Rights::INVOKE) {
             return Err(GrantCheckError::MissingRight);
         }
+        Ok(())
+    }
+
+    /// Check invoke-time conditions without consuming budget.
+    pub fn check_invoke(&self) -> Result<(), GrantCheckError> {
+        self.check_authority()?;
         if self.remaining_calls() == Some(0) {
             return Err(GrantCheckError::CallsExhausted);
         }
@@ -449,6 +464,7 @@ impl Grant {
                 cancel: CancellationToken::new(),
             }),
             children: Arc::new(Mutex::new(Vec::new())),
+            tree_lock: self.tree_lock.clone(),
         });
         Ok(PendingGrant {
             parent: self.clone(),
@@ -465,16 +481,20 @@ impl Grant {
 
     /// Return this grant's ID and the IDs of its live descendants.
     pub fn revocation_tree(&self) -> Vec<GrantId> {
+        self.live_tree().iter().map(|grant| grant.id()).collect()
+    }
+
+    fn live_tree(&self) -> Vec<Grant> {
         let mut tree = Vec::new();
-        self.collect_revocation_tree(&mut VisitedGrants::default(), &mut tree);
+        self.collect_live_tree(&mut VisitedGrants::default(), &mut tree);
         tree
     }
 
-    fn collect_revocation_tree(&self, visited: &mut VisitedGrants, tree: &mut Vec<GrantId>) {
+    fn collect_live_tree(&self, visited: &mut VisitedGrants, tree: &mut Vec<Grant>) {
         if !visited.insert(&self.state) {
             return;
         }
-        tree.push(self.id);
+        tree.push(self.clone());
         let children = self
             .children
             .lock()
@@ -484,7 +504,7 @@ impl Grant {
             if let Some(child) = weak.upgrade()
                 && !child.is_revoked()
             {
-                child.collect_revocation_tree(visited, tree);
+                child.collect_live_tree(visited, tree);
             }
         }
     }
@@ -492,25 +512,58 @@ impl Grant {
     /// Revoke this grant and, recursively, every live descendant. Cancels
     /// in-flight work through each grant's cancellation token.
     pub fn revoke(&self) {
-        self.revoke_recursive(&mut VisitedGrants::default());
+        if let Err(error) = self.revoke_with(|_| Ok(())) {
+            panic!("in-memory revocation failed: {error}");
+        }
     }
 
-    fn revoke_recursive(&self, visited: &mut VisitedGrants) {
-        if !visited.insert(&self.state) {
-            return;
-        }
-        self.state.revoked.store(true, Ordering::Release);
-        self.state.cancel.cancel();
-        let children = self
-            .children
+    pub fn revoke_with(
+        &self,
+        commit: impl FnOnce(&[GrantSnapshot]) -> Result<(), agent9_store::StoreError>,
+    ) -> Result<(), agent9_store::StoreError> {
+        let _tree_guard = self
+            .tree_lock
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        for weak in children {
-            if let Some(child) = weak.upgrade() {
-                child.revoke_recursive(visited);
-            }
+            .unwrap_or_else(|error| error.into_inner());
+        let tree = self.live_tree();
+        let mut guards = Vec::with_capacity(tree.len());
+        for grant in &tree {
+            guards.push(
+                grant
+                    .state
+                    .budget_lock
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner()),
+            );
         }
+        let planned: Vec<_> = tree
+            .iter()
+            .map(|grant| {
+                let mut snapshot = grant.snapshot();
+                snapshot.revoked = true;
+                snapshot
+            })
+            .collect();
+
+        commit(&planned)?;
+        for (grant, snapshot) in tree.iter().zip(&planned) {
+            grant.state.revoked.store(true, Ordering::Release);
+            grant
+                .state
+                .calls_used
+                .store(snapshot.calls_used, Ordering::Release);
+            grant
+                .state
+                .cost_spent_micros
+                .store(snapshot.cost_spent.micros, Ordering::Release);
+            grant
+                .state
+                .cost_overflowed
+                .store(snapshot.cost_overflowed, Ordering::Release);
+            grant.state.cancel.cancel();
+        }
+        drop(guards);
+        Ok(())
     }
 }
 
@@ -1311,6 +1364,102 @@ mod tests {
             ),
             "AttenuationError::ArgumentSchemaEscalation"
         );
+    }
+
+    #[test]
+    fn reservation_commit_before_revocation_preserves_counters_and_revocation() {
+        let parent = root(Rights::INVOKE | Rights::DELEGATE);
+        let child = parent
+            .delegate(GrantId::new(2), req(Rights::INVOKE))
+            .unwrap();
+        let (planned_tx, planned_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let reservation_child = child.clone();
+        let reservation = std::thread::spawn(move || {
+            reservation_child.reserve_with(Money::from_dollars(1), move |_| {
+                planned_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                Ok(())
+            })
+        });
+        planned_rx.recv().unwrap();
+
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let revoked_snapshots = Arc::new(Mutex::new(Vec::new()));
+        let revoked_by_commit = revoked_snapshots.clone();
+        let revoked_parent = parent.clone();
+        let revocation = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            revoked_parent.revoke_with(|snapshots| {
+                *revoked_by_commit.lock().unwrap() = snapshots.to_vec();
+                Ok(())
+            })
+        });
+        started_rx.recv().unwrap();
+        release_tx.send(()).unwrap();
+        reservation.join().unwrap().unwrap();
+        revocation.join().unwrap().unwrap();
+
+        for grant in [&parent, &child] {
+            assert!(grant.is_revoked());
+            assert_eq!(grant.calls_used(), 1);
+            assert_eq!(grant.cost_spent(), Money::from_dollars(1));
+        }
+        let snapshots = revoked_snapshots.lock().unwrap();
+        assert_eq!(snapshots.len(), 2);
+        for snapshot in snapshots.iter() {
+            assert!(snapshot.revoked);
+            assert_eq!(snapshot.calls_used, 1);
+            assert_eq!(snapshot.cost_spent, Money::from_dollars(1));
+        }
+    }
+
+    #[test]
+    fn settlement_commit_after_revocation_preserves_counters_and_revocation() {
+        let parent = root(Rights::INVOKE | Rights::DELEGATE);
+        let child = parent
+            .delegate(GrantId::new(2), req(Rights::INVOKE))
+            .unwrap();
+        let reservation = child.reserve(Money::from_dollars(1)).unwrap();
+        let (planned_tx, planned_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let revoked_parent = parent.clone();
+        let revocation = std::thread::spawn(move || {
+            revoked_parent.revoke_with(move |_| {
+                planned_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                Ok(())
+            })
+        });
+        planned_rx.recv().unwrap();
+
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let settled_snapshots = Arc::new(Mutex::new(Vec::new()));
+        let settled_by_commit = settled_snapshots.clone();
+        let settlement = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            reservation.settle_with(Money { micros: 250_000 }, move |snapshots| {
+                *settled_by_commit.lock().unwrap() = snapshots.to_vec();
+                Ok(())
+            })
+        });
+        started_rx.recv().unwrap();
+        release_tx.send(()).unwrap();
+        revocation.join().unwrap().unwrap();
+        settlement.join().unwrap().unwrap();
+
+        for grant in [&parent, &child] {
+            assert!(grant.is_revoked());
+            assert_eq!(grant.calls_used(), 1);
+            assert_eq!(grant.cost_spent(), Money { micros: 250_000 });
+        }
+        let snapshots = settled_snapshots.lock().unwrap();
+        assert_eq!(snapshots.len(), 2);
+        for snapshot in snapshots.iter() {
+            assert!(snapshot.revoked);
+            assert_eq!(snapshot.calls_used, 1);
+            assert_eq!(snapshot.cost_spent, Money { micros: 250_000 });
+        }
     }
 
     #[test]

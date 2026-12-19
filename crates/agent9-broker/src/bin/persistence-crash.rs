@@ -60,6 +60,9 @@ impl Capability for CrashProvider {
             use std::io::Write;
             writeln!(file, "provider side effect").unwrap();
         }
+        if std::env::var("AGENT9_CRASH_AFTER").as_deref() == Ok("provider") {
+            std::process::exit(86);
+        }
         Ok(Output {
             value: serde_json::json!({"source": "persistence-crash"}),
             artifacts: vec![],
