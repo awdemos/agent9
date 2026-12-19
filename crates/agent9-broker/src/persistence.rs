@@ -1,11 +1,12 @@
 use crate::{Approval, BrokerError};
 use agent9_capability::CallError;
+use agent9_event::{Event, EventLog};
 use agent9_grant::{Grant, GrantSnapshot};
 use agent9_namespace::{CapRegistry, CapSnapshot};
 use agent9_store::{Namespace, Store, StoreError, WriteBatch};
 use agent9_types::{
-    ApprovalId, CapabilityId, Descriptor, GrantId, IdAllocator, IdGen, InvocationId, TargetId,
-    TerminalState,
+    ApprovalId, CapabilityId, Descriptor, GrantId, IdAllocator, IdGen, InvocationId, Money,
+    PrincipalId, TargetId, TaskId, TerminalState,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -16,6 +17,28 @@ use std::sync::Arc;
 pub(crate) struct ProviderRecord {
     pub target: TargetId,
     pub descriptor: Descriptor,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum InvocationStage {
+    Requested,
+    Reserved,
+    Started,
+    Completed,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct InvocationRecord {
+    pub invocation: InvocationId,
+    pub task: TaskId,
+    pub capability: CapabilityId,
+    pub grant: GrantId,
+    pub principal: PrincipalId,
+    pub request_digest: String,
+    pub declared_cost: Money,
+    pub idempotency_key: Option<String>,
+    pub stage: InvocationStage,
+    pub terminal: Option<TerminalState>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -87,6 +110,18 @@ pub(crate) fn put_approval(batch: &mut WriteBatch, approval: &Approval) -> Resul
     Ok(())
 }
 
+pub(crate) fn put_invocation(
+    batch: &mut WriteBatch,
+    record: &InvocationRecord,
+) -> Result<(), StoreError> {
+    batch.put(
+        Namespace::Invocations,
+        record.invocation.get().to_be_bytes().to_vec(),
+        serde_json::to_vec(record)?,
+    );
+    Ok(())
+}
+
 pub(crate) fn put_idempotency(
     batch: &mut WriteBatch,
     record: &IdempotencyRecord,
@@ -97,6 +132,18 @@ pub(crate) fn put_idempotency(
         serde_json::to_vec(record)?,
     );
     Ok(())
+}
+
+pub(crate) fn delete_idempotency(
+    batch: &mut WriteBatch,
+    grant: GrantId,
+    capability: CapabilityId,
+    key: &str,
+) {
+    batch.delete(
+        Namespace::Idempotency,
+        idempotency_key(grant, capability, key),
+    );
 }
 
 pub(crate) fn load_grants(
@@ -173,6 +220,64 @@ pub(crate) fn load_idempotency(
         );
     }
     Ok(records)
+}
+
+pub(crate) fn reconcile_interrupted(
+    store: &Arc<dyn Store>,
+    events: &Arc<EventLog>,
+    idempotency: &mut HashMap<(GrantId, CapabilityId, String), IdempotencyRecord>,
+) -> Result<(), BrokerError> {
+    for (key, value) in store.entries(Namespace::Invocations)? {
+        let mut record: InvocationRecord =
+            serde_json::from_slice(&value).map_err(StoreError::from)?;
+        if key != record.invocation.get().to_be_bytes() {
+            return Err(invalid_record("invocation key mismatch"));
+        }
+        if record.stage == InvocationStage::Completed {
+            continue;
+        }
+
+        let error = CallError::Unknown(format!(
+            "invocation interrupted after {:?} stage",
+            record.stage
+        ));
+        record.stage = InvocationStage::Completed;
+        record.terminal = Some(TerminalState::Unknown);
+        let mut batch = WriteBatch::new();
+        put_invocation(&mut batch, &record)?;
+        let completed = record
+            .idempotency_key
+            .as_ref()
+            .map(|key| IdempotencyRecord {
+                grant: record.grant,
+                capability: record.capability,
+                key: key.clone(),
+                invocation: record.invocation,
+                request_digest: record.request_digest.clone(),
+                outcome: IdempotencyOutcome::Completed {
+                    result: Err(error.clone()),
+                    terminal: TerminalState::Unknown,
+                },
+            });
+        if let Some(completed) = &completed {
+            put_idempotency(&mut batch, completed)?;
+        }
+        events.append_with(
+            Event::InvocationFailed {
+                invocation: record.invocation,
+                terminal: TerminalState::Unknown,
+                error: error.to_string(),
+            },
+            batch,
+        )?;
+        if let Some(completed) = completed {
+            idempotency.insert(
+                (completed.grant, completed.capability, completed.key.clone()),
+                completed,
+            );
+        }
+    }
+    Ok(())
 }
 
 fn idempotency_key(grant: GrantId, capability: CapabilityId, key: &str) -> Vec<u8> {

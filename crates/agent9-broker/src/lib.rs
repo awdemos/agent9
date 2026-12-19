@@ -10,6 +10,7 @@
 mod persistence;
 
 pub(crate) use persistence::{IdempotencyOutcome, IdempotencyRecord};
+pub use persistence::{InvocationRecord, InvocationStage};
 
 use agent9_capability::{CallContext, CallError, Capability, Output, ScopedArtifactWriter};
 use agent9_event::{ArtifactStore, Event, EventError, EventLog};
@@ -167,7 +168,8 @@ impl Broker {
         let registry = persistence::load_capabilities(&store, &grants)?;
         let provider_descriptors = persistence::load_providers(&store)?;
         let approvals = persistence::load_approvals(&store)?;
-        let idempotency = persistence::load_idempotency(&store)?;
+        let mut idempotency = persistence::load_idempotency(&store)?;
+        persistence::reconcile_interrupted(&store, &events, &mut idempotency)?;
         let ids = persistence::persistent_ids(store.clone());
         Ok(Broker {
             ids,
@@ -447,23 +449,53 @@ impl Broker {
 
         // 1. Canonical digest + request lineage.
         let digest = Self::request_digest(descriptor.id, &descriptor.version, &args);
-        self.events.append(Event::CapabilityRequested {
+        let idempotency_key = if matches!(
+            descriptor.idempotency,
+            agent9_types::IdempotencySemantics::KeyRequired
+        ) {
+            args.get("idempotency_key")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        } else {
+            None
+        };
+        let mut invocation_record = InvocationRecord {
             invocation,
             task: task_id,
             capability: descriptor.id,
-            version: descriptor.version.clone(),
-            principal: grant.principal(),
             grant: grant.id(),
+            principal: grant.principal(),
             request_digest: digest.clone(),
-        })?;
+            declared_cost: descriptor.declared_cost,
+            idempotency_key,
+            stage: InvocationStage::Requested,
+            terminal: None,
+        };
+        let mut batch = WriteBatch::new();
+        if self.store.is_some() {
+            persistence::put_invocation(&mut batch, &invocation_record)?;
+        }
+        self.events.append_with(
+            Event::CapabilityRequested {
+                invocation,
+                task: task_id,
+                capability: descriptor.id,
+                version: descriptor.version.clone(),
+                principal: grant.principal(),
+                grant: grant.id(),
+                request_digest: digest.clone(),
+            },
+            batch,
+        )?;
+        crash_after("requested");
 
         // 2. Revocation / deadline / rights / call budget + approval policy.
-        grant
-            .check_invoke()
-            .map_err(|e| self.deny(invocation, &e.to_string()))?;
+        if let Err(error) = grant.check_invoke() {
+            return Err(self.deny(invocation_record, &error.to_string()));
+        }
         if cap.task() != task_id {
             return Err(self.deny(
-                invocation,
+                invocation_record,
                 &format!(
                     "capability task mismatch: expected {}, actual {}",
                     cap.task(),
@@ -474,10 +506,7 @@ impl Broker {
         let approval = match self.check_approval(&descriptor, grant.principal(), &grant, &digest) {
             Ok(approval) => approval,
             Err(error) => {
-                self.events.append(Event::InvocationDenied {
-                    invocation,
-                    reason: error.to_string(),
-                })?;
+                self.persist_denial(invocation_record, &error.to_string())?;
                 return Err(error);
             }
         };
@@ -488,15 +517,12 @@ impl Broker {
                 Ok(validator) => validator,
                 Err(error) => {
                     let error = BrokerError::InvalidGrantSchema(error.to_string());
-                    self.events.append(Event::InvocationDenied {
-                        invocation,
-                        reason: error.to_string(),
-                    })?;
+                    self.persist_denial(invocation_record, &error.to_string())?;
                     return Err(error);
                 }
             };
             if !validator.is_valid(&args) {
-                return Err(self.deny(invocation, "grant argument constraint violated"));
+                return Err(self.deny(invocation_record, "grant argument constraint violated"));
             }
         }
 
@@ -504,10 +530,7 @@ impl Broker {
             Some(deadline) => deadline,
             None => {
                 let error = BrokerError::InvalidTimeout;
-                self.events.append(Event::InvocationDenied {
-                    invocation,
-                    reason: error.to_string(),
-                })?;
+                self.persist_denial(invocation_record, &error.to_string())?;
                 return Err(error);
             }
         };
@@ -515,13 +538,13 @@ impl Broker {
         // 4. Idempotency: reserve the key atomically.
         let idem_key = match descriptor.idempotency {
             agent9_types::IdempotencySemantics::KeyRequired => {
-                let key = args
-                    .get("idempotency_key")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| self.deny(invocation, "missing idempotency_key"))?;
+                let Some(key) = invocation_record.idempotency_key.clone() else {
+                    return Err(self.deny(invocation_record, "missing idempotency_key"));
+                };
                 let mut table = self.idempotency.lock().expect("idempotency poisoned");
                 let cache_key = (grant.id(), descriptor.id, key.to_string());
                 let mut replay_event = None;
+                let mut replay_terminal = None;
                 let replay = if let Some(record) = table.get(&cache_key) {
                     if record.request_digest != digest {
                         Some(Err(BrokerError::IdempotencyConflict))
@@ -533,6 +556,7 @@ impl Broker {
                                 result: Ok(value),
                                 terminal,
                             } => {
+                                replay_terminal = Some(*terminal);
                                 replay_event = Some(Event::InvocationSucceeded {
                                     invocation,
                                     terminal: *terminal,
@@ -547,6 +571,7 @@ impl Broker {
                                 result: Err(error),
                                 terminal,
                             } => {
+                                replay_terminal = Some(*terminal);
                                 replay_event = Some(Event::InvocationFailed {
                                     invocation,
                                     terminal: *terminal,
@@ -562,7 +587,12 @@ impl Broker {
                 if let Some(result) = replay {
                     drop(table);
                     if let Some(event) = replay_event {
-                        self.events.append(event)?;
+                        self.persist_replay(
+                            invocation_record,
+                            event,
+                            replay_terminal.expect("replay has a terminal state"),
+                        )?;
+                        return result;
                     }
                     if let Err(error) = &result
                         && matches!(
@@ -570,10 +600,7 @@ impl Broker {
                             BrokerError::IdempotencyConflict | BrokerError::IdempotencyInFlight
                         )
                     {
-                        self.events.append(Event::InvocationDenied {
-                            invocation,
-                            reason: error.to_string(),
-                        })?;
+                        self.persist_denial(invocation_record, &error.to_string())?;
                     }
                     return result;
                 }
@@ -593,52 +620,76 @@ impl Broker {
             agent9_types::IdempotencySemantics::None => None,
         };
 
-        // 5. Atomic budget reservation (declared cost as estimate).
-        let reservation = match grant.reserve(descriptor.declared_cost) {
-            Ok(reservation) => reservation,
-            Err(error) => {
-                if let Some(key) = &idem_key {
-                    let cache_key = (grant.id(), descriptor.id, key.clone());
-                    let mut table = self.idempotency.lock().expect("idempotency poisoned");
-                    let remove = table.get(&cache_key).is_some_and(|record| {
-                        record.invocation == invocation
-                            && matches!(record.outcome, IdempotencyOutcome::InFlight)
-                    });
-                    if remove {
-                        table.remove(&cache_key);
-                    }
-                }
-                return Err(self.deny(invocation, &error.to_string()));
-            }
-        };
-        if let Some(approval) = approval
-            && let Err(error) = self.events.append(Event::ApprovalGranted {
+        // 5. Atomically reserve budget and authorize the persisted invocation.
+        invocation_record.stage = InvocationStage::Reserved;
+        let mut authorized_events = Vec::with_capacity(2);
+        if let Some(approval) = approval {
+            authorized_events.push(Event::ApprovalGranted {
                 invocation,
                 approval,
-            })
-        {
-            self.cleanup_pre_execution(
-                invocation,
-                grant.id(),
-                descriptor.id,
-                idem_key.as_deref(),
-                reservation,
-            );
-            return Err(error.into());
+            });
         }
-        if let Err(error) = self
-            .events
-            .append(Event::InvocationAuthorized { invocation })
-        {
-            self.cleanup_pre_execution(
-                invocation,
-                grant.id(),
-                descriptor.id,
-                idem_key.as_deref(),
-                reservation,
-            );
-            return Err(error.into());
-        }
+        authorized_events.push(Event::InvocationAuthorized { invocation });
+        let mut authorization_event_error = None;
+        let reservation = grant.reserve_with(descriptor.declared_cost, |snapshots| {
+            let mut batch = WriteBatch::new();
+            if self.store.is_some() {
+                for snapshot in snapshots {
+                    persistence::put_grant(&mut batch, snapshot)?;
+                }
+                persistence::put_invocation(&mut batch, &invocation_record)?;
+                if let Some(key) = &idem_key {
+                    persistence::put_idempotency(
+                        &mut batch,
+                        &IdempotencyRecord {
+                            grant: grant.id(),
+                            capability: descriptor.id,
+                            key: key.clone(),
+                            invocation,
+                            request_digest: digest.clone(),
+                            outcome: IdempotencyOutcome::InFlight,
+                        },
+                    )?;
+                }
+            }
+            if let Err(error) = self.events.append_many_with(authorized_events, batch) {
+                authorization_event_error = Some(error);
+                return Err(StoreError::InvalidRecord(
+                    "authorization event commit failed".into(),
+                ));
+            }
+            Ok(())
+        });
+        let reservation = match reservation {
+            Ok(reservation) => reservation,
+            Err(agent9_grant::GrantTransactionError::Check(error)) => {
+                let denial = self.deny(invocation_record, &error.to_string());
+                if matches!(denial, BrokerError::Denied(_)) {
+                    self.remove_new_idempotency(
+                        invocation,
+                        grant.id(),
+                        descriptor.id,
+                        idem_key.as_deref(),
+                    );
+                }
+                return Err(denial);
+            }
+            Err(agent9_grant::GrantTransactionError::Store(error)) => {
+                let original = match authorization_event_error {
+                    Some(event_error) => BrokerError::Event(event_error),
+                    None => BrokerError::Storage(error),
+                };
+                self.persist_denial(invocation_record, &original.to_string())?;
+                self.remove_new_idempotency(
+                    invocation,
+                    grant.id(),
+                    descriptor.id,
+                    idem_key.as_deref(),
+                );
+                return Err(original);
+            }
+        };
+        crash_after("reserved");
 
         // 6. Execute with deadline + cancellation.
         let cancel = grant.cancellation().child_token();
@@ -651,6 +702,27 @@ impl Broker {
             artifacts: ScopedArtifactWriter::new(self.artifacts.clone(), invocation),
             progress: progress_tx,
         };
+        invocation_record.stage = InvocationStage::Started;
+        let started = (|| {
+            let mut batch = WriteBatch::new();
+            if self.store.is_some() {
+                persistence::put_invocation(&mut batch, &invocation_record)?;
+            }
+            self.events
+                .append_with(Event::InvocationStarted { invocation }, batch)?;
+            Ok::<(), BrokerError>(())
+        })();
+        if let Err(error) = started {
+            self.cleanup_started(
+                invocation_record,
+                descriptor.id,
+                idem_key.as_deref(),
+                reservation,
+                &error.to_string(),
+            );
+            return Err(error);
+        }
+        crash_after("started");
         self.in_flight.lock().expect("in-flight poisoned").insert(
             invocation,
             InFlight {
@@ -658,16 +730,6 @@ impl Broker {
                 grant_chain: grant.grant_chain(),
             },
         );
-        if let Err(error) = self.events.append(Event::InvocationStarted { invocation }) {
-            self.cleanup_pre_execution(
-                invocation,
-                grant.id(),
-                descriptor.id,
-                idem_key.as_deref(),
-                reservation,
-            );
-            return Err(error.into());
-        }
 
         // Drain provider progress notes into the event log.
         let events_for_progress = self.events.clone();
@@ -738,27 +800,21 @@ impl Broker {
         };
 
         // 7. Settle budget, log terminal outcome, record idempotency result.
-        let (mut terminal, mut result) = match outcome {
-            Ok(output) => {
-                reservation.settle(output.cost);
-                (TerminalState::Succeeded, Ok(output))
-            }
-            Err(CallError::Unknown(msg)) => {
-                // Provider may or may not have committed: charge the
-                // estimate, do not claim failure.
-                reservation.settle(descriptor.declared_cost);
-                (TerminalState::Unknown, Err(CallError::Unknown(msg)))
-            }
-            Err(e) => {
-                reservation.release();
-                (
-                    match e {
-                        CallError::Cancelled | CallError::Deadline => TerminalState::Cancelled,
-                        _ => TerminalState::Failed,
-                    },
-                    Err(e),
-                )
-            }
+        let (actual, mut terminal, mut result) = match outcome {
+            Ok(output) => (output.cost, TerminalState::Succeeded, Ok(output)),
+            Err(CallError::Unknown(msg)) => (
+                descriptor.declared_cost,
+                TerminalState::Unknown,
+                Err(CallError::Unknown(msg)),
+            ),
+            Err(error) => (
+                Money::ZERO,
+                match error {
+                    CallError::Cancelled | CallError::Deadline => TerminalState::Cancelled,
+                    _ => TerminalState::Failed,
+                },
+                Err(error),
+            ),
         };
 
         if let Some(audit_error) = audit_error.take() {
@@ -788,36 +844,51 @@ impl Broker {
                 error: error.to_string(),
             },
         };
-        let mut batch = WriteBatch::new();
-        let mut terminal_error = None;
-        if self.store.is_some() && cache_key.is_some() {
-            let recorded_result = match &result {
-                Ok(output) => Ok(output.value.clone()),
-                Err(error) => Err(error.clone()),
-            };
-            let record = IdempotencyRecord {
-                grant: grant.id(),
-                capability: descriptor.id,
-                key: idem_key.as_ref().expect("completed cache key").clone(),
-                invocation,
-                request_digest: digest.clone(),
-                outcome: IdempotencyOutcome::Completed {
-                    result: recorded_result,
-                    terminal,
+        invocation_record.stage = InvocationStage::Completed;
+        invocation_record.terminal = Some(terminal);
+        let completed = cache_key.as_ref().map(|_| IdempotencyRecord {
+            grant: grant.id(),
+            capability: descriptor.id,
+            key: idem_key.as_ref().expect("completed cache key").clone(),
+            invocation,
+            request_digest: digest.clone(),
+            outcome: IdempotencyOutcome::Completed {
+                result: match &result {
+                    Ok(output) => Ok(output.value.clone()),
+                    Err(error) => Err(error.clone()),
                 },
-            };
-            if let Err(error) = persistence::put_idempotency(&mut batch, &record) {
-                terminal_error = Some(error.to_string());
+                terminal,
+            },
+        });
+        let mut terminal_event_error = None;
+        let adjustment = reservation.settle_with(actual, |snapshots| {
+            let mut batch = WriteBatch::new();
+            if self.store.is_some() {
+                for snapshot in snapshots {
+                    persistence::put_grant(&mut batch, snapshot)?;
+                }
+                persistence::put_invocation(&mut batch, &invocation_record)?;
+                if let Some(completed) = &completed {
+                    persistence::put_idempotency(&mut batch, completed)?;
+                }
             }
-        }
-        if terminal_error.is_none()
-            && let Err(error) = self.events.append_with(terminal_event, batch)
-        {
-            terminal_error = Some(error.to_string());
-        }
-        let terminal_committed = terminal_error.is_none();
-        if let Some(error) = terminal_error {
-            apply_audit_failure(&mut terminal, &mut result, error);
+            if let Err(error) = self.events.append_with(terminal_event, batch) {
+                terminal_event_error = Some(error.to_string());
+                return Err(StoreError::InvalidRecord(
+                    "terminal event commit failed".into(),
+                ));
+            }
+            Ok(())
+        });
+        let terminal_committed = adjustment.is_ok();
+        if let Err(error) = adjustment {
+            apply_audit_failure(
+                &mut terminal,
+                &mut result,
+                terminal_event_error.unwrap_or_else(|| error.to_string()),
+            );
+        } else {
+            crash_after("completed");
         }
         if let (Some(cache_key), Some(table)) = (cache_key, table.as_mut()) {
             let replace = table.get(&cache_key).is_some_and(|record| {
@@ -864,16 +935,43 @@ impl Broker {
         }
     }
 
-    fn cleanup_pre_execution(
+    fn cleanup_started(
         &self,
-        invocation: InvocationId,
-        grant: GrantId,
+        mut record: InvocationRecord,
         capability: CapabilityId,
         idem_key: Option<&str>,
         reservation: agent9_grant::Reservation,
+        reason: &str,
     ) {
-        reservation.release();
-        self.remove_new_idempotency(invocation, grant, capability, idem_key);
+        let invocation = record.invocation;
+        let grant = record.grant;
+        record.stage = InvocationStage::Completed;
+        record.terminal = Some(TerminalState::Failed);
+        let cleanup = reservation.release_with(|snapshots| {
+            let mut batch = WriteBatch::new();
+            if self.store.is_some() {
+                for snapshot in snapshots {
+                    persistence::put_grant(&mut batch, snapshot)?;
+                }
+                persistence::put_invocation(&mut batch, &record)?;
+                if let Some(key) = idem_key {
+                    persistence::delete_idempotency(&mut batch, grant, capability, key);
+                }
+            }
+            self.events
+                .append_with(
+                    Event::InvocationDenied {
+                        invocation,
+                        reason: reason.to_string(),
+                    },
+                    batch,
+                )
+                .map_err(|error| StoreError::InvalidRecord(error.to_string()))?;
+            Ok(())
+        });
+        if cleanup.is_ok() {
+            self.remove_new_idempotency(invocation, grant, capability, idem_key);
+        }
         self.in_flight
             .lock()
             .expect("in-flight poisoned")
@@ -900,14 +998,48 @@ impl Broker {
         }
     }
 
-    fn deny(&self, invocation: InvocationId, reason: &str) -> BrokerError {
-        if let Err(error) = self.events.append(Event::InvocationDenied {
-            invocation,
-            reason: reason.to_string(),
-        }) {
-            return error.into();
+    fn deny(&self, record: InvocationRecord, reason: &str) -> BrokerError {
+        if let Err(error) = self.persist_denial(record, reason) {
+            return error;
         }
         BrokerError::Denied(reason.to_string())
+    }
+
+    fn persist_denial(
+        &self,
+        mut record: InvocationRecord,
+        reason: &str,
+    ) -> Result<(), BrokerError> {
+        record.stage = InvocationStage::Completed;
+        record.terminal = Some(TerminalState::Failed);
+        let mut batch = WriteBatch::new();
+        if self.store.is_some() {
+            persistence::put_invocation(&mut batch, &record)?;
+        }
+        self.events.append_with(
+            Event::InvocationDenied {
+                invocation: record.invocation,
+                reason: reason.to_string(),
+            },
+            batch,
+        )?;
+        Ok(())
+    }
+
+    fn persist_replay(
+        &self,
+        mut record: InvocationRecord,
+        event: Event,
+        terminal: TerminalState,
+    ) -> Result<(), BrokerError> {
+        record.stage = InvocationStage::Completed;
+        record.terminal = Some(terminal);
+        let mut batch = WriteBatch::new();
+        if self.store.is_some() {
+            persistence::put_invocation(&mut batch, &record)?;
+        }
+        self.events.append_with(event, batch)?;
+        Ok(())
     }
 }
 
@@ -946,6 +1078,16 @@ fn provider_join_result(
         Err(error) => Err(CallError::Unknown(format!("provider task failed: {error}"))),
     }
 }
+
+#[cfg(feature = "test-util")]
+fn crash_after(stage: &str) {
+    if std::env::var("AGENT9_CRASH_AFTER").as_deref() == Ok(stage) {
+        std::process::exit(86);
+    }
+}
+
+#[cfg(not(feature = "test-util"))]
+fn crash_after(_stage: &str) {}
 
 fn rand_fill(buf: &mut [u8; 16]) {
     use rand::Rng;
@@ -1492,7 +1634,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn authorized_append_failure_releases_reservation_and_key() {
+    async fn authorized_append_failure_leaves_budget_unreserved_and_removes_key() {
         let fixture = AuditFixture::new(false);
         fixture.store.fail_after(1);
 
@@ -1505,7 +1647,7 @@ mod tests {
         assert!(matches!(error, BrokerError::Event(_)));
         fixture.assert_no_in_flight_entry();
         assert_eq!(fixture.grant.cost_spent(), Money::ZERO);
-        assert_eq!(fixture.grant.calls_used(), 1);
+        assert_eq!(fixture.grant.calls_used(), 0);
         assert_eq!(fixture.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
         fixture
             .broker
@@ -1514,7 +1656,7 @@ mod tests {
             .unwrap();
         assert_eq!(fixture.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(fixture.grant.cost_spent(), Money::from_dollars(1));
-        assert_eq!(fixture.grant.calls_used(), 2);
+        assert_eq!(fixture.grant.calls_used(), 1);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
