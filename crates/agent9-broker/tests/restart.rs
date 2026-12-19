@@ -1,11 +1,12 @@
-use agent9_broker::{Broker, BrokerError, ControlPlane, DeriveNamespaceError};
+use agent9_broker::{Broker, BrokerError, ChildMount, ControlPlane, DeriveNamespaceError};
 use agent9_capability::{CallContext, CallError, Capability, Output};
-use agent9_event::EventError;
+use agent9_event::{Event, EventError};
 use agent9_grant::{DelegationRequest, Grant, in_seconds};
+use agent9_namespace::{CapSnapshot, NamespaceBuilder};
 use agent9_store::{Namespace, SqliteStore, Store, StoreError, WriteBatch};
 use agent9_types::{
-    ApprovalRequirement, CapabilityId, Descriptor, GrantId, GrantLimits, IdAllocator, IdGenError,
-    IdempotencySemantics, Money, PrincipalId, Rights, TaskId,
+    AgentPath, ApprovalRequirement, CapabilityId, Descriptor, GrantId, GrantLimits, IdAllocator,
+    IdGenError, IdempotencySemantics, Money, PrincipalId, Rights, TaskId,
 };
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -17,11 +18,19 @@ use std::time::{Duration, SystemTime};
 struct FailingStore {
     inner: Arc<SqliteStore>,
     fail: Mutex<bool>,
+    fail_derivation_success: Mutex<bool>,
 }
 
 impl FailingStore {
     fn fail_next_commit(&self) {
         *self.fail.lock().expect("failure injector poisoned") = true;
+    }
+
+    fn fail_derivation_success_event(&self) {
+        *self
+            .fail_derivation_success
+            .lock()
+            .expect("failure injector poisoned") = true;
     }
 }
 
@@ -45,6 +54,31 @@ impl Store for FailingStore {
     }
 
     fn commit(&self, batch: WriteBatch) -> Result<(), StoreError> {
+        let success_event = batch.operations.iter().any(|operation| {
+            let agent9_store::Operation::Put {
+                namespace: Namespace::Events,
+                value,
+                ..
+            } = operation
+            else {
+                return false;
+            };
+            [
+                b"NAMESPACE_CONSTRUCTED".as_slice(),
+                b"NAMESPACE_DERIVED".as_slice(),
+            ]
+            .into_iter()
+            .any(|needle| value.windows(needle.len()).any(|window| window == needle))
+        });
+        let mut fail_success = self
+            .fail_derivation_success
+            .lock()
+            .expect("failure injector poisoned");
+        if *fail_success && success_event {
+            *fail_success = false;
+            return Err(StoreError::InvalidRecord("injected success event".into()));
+        }
+        drop(fail_success);
         let mut fail = self.fail.lock().expect("failure injector poisoned");
         if *fail {
             *fail = false;
@@ -671,6 +705,7 @@ fn failed_delegation_commit_leaves_no_child_state_and_allows_retry() {
     let store = Arc::new(FailingStore {
         inner: sqlite,
         fail: Mutex::new(false),
+        fail_derivation_success: Mutex::new(false),
     });
     let broker = Broker::recover(store.clone()).unwrap();
     let control = ControlPlane::new(&broker);
@@ -717,6 +752,116 @@ fn failed_delegation_commit_leaves_no_child_state_and_allows_retry() {
     remove_database(&path);
 }
 
+#[tokio::test]
+async fn derivation_success_event_failure_rolls_back_everything() {
+    let path = database_path("derivation-success-event-failure");
+    let sqlite = SqliteStore::open(&path).unwrap();
+    let store = Arc::new(FailingStore {
+        inner: sqlite,
+        fail: Mutex::new(false),
+        fail_derivation_success: Mutex::new(false),
+    });
+    let broker = Arc::new(Broker::recover(store.clone()).unwrap());
+    let capability = broker.ids().capability().unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let target = broker
+        .register(Arc::new(
+            TestProvider::new(capability, calls.clone()).without_approval(),
+        ))
+        .unwrap();
+    let control = ControlPlane::new(&broker);
+    let parent = control
+        .issue_grant(
+            PrincipalId::new(1),
+            Rights::INVOKE | Rights::DELEGATE,
+            limits(2),
+        )
+        .unwrap();
+    let parent_cap = control
+        .issue_cap(target, parent.clone(), TaskId::new(1))
+        .unwrap();
+    let mount_path = AgentPath::parse("/task/tools/editor").unwrap();
+    let parent_ns = NamespaceBuilder::new(TaskId::new(1), None)
+        .mount_capability(mount_path.as_str(), parent_cap)
+        .unwrap()
+        .build();
+    store.fail_derivation_success_event();
+
+    let error = control
+        .derive_namespace(
+            &parent_ns,
+            TaskId::new(2),
+            &[ChildMount {
+                path: mount_path.clone(),
+                delegation: DelegationRequest {
+                    principal: PrincipalId::new(2),
+                    rights: Rights::INVOKE,
+                    expires_at: in_seconds(1800),
+                    ..Default::default()
+                },
+            }],
+        )
+        .unwrap_err();
+
+    assert!(matches!(
+        error,
+        DeriveNamespaceError::Event(EventError::Storage(StoreError::InvalidRecord(ref message)))
+            if message.contains("injected success event")
+    ));
+    let entries = broker.events().entries();
+    let issued: Vec<_> = entries
+        .iter()
+        .filter_map(|entry| match entry.event {
+            Event::GrantDelegated { grant, .. } => Some(grant),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(issued.len(), 1);
+    let child_grant = broker.grant(issued[0]).unwrap();
+    assert!(child_grant.is_revoked());
+    assert!(child_grant.cancellation().is_cancelled());
+    assert!(entries.iter().any(|entry| matches!(
+        &entry.event,
+        Event::NamespaceDerivationFailed {
+            task,
+            parent_task,
+            parent_generation,
+            grants,
+            error,
+        } if *task == TaskId::new(2)
+            && *parent_task == TaskId::new(1)
+            && *parent_generation == 1
+            && grants == &issued
+            && error.contains("injected success event")
+    )));
+    assert!(!entries.iter().any(|entry| matches!(
+        entry.event,
+        Event::NamespaceConstructed { task, .. } | Event::NamespaceDerived { task, .. }
+            if task == TaskId::new(2)
+    )));
+
+    let child_snapshot: CapSnapshot = store
+        .entries(Namespace::Capabilities)
+        .unwrap()
+        .into_iter()
+        .map(|(_, value)| serde_json::from_slice::<CapSnapshot>(&value).unwrap())
+        .find(|snapshot| snapshot.grant == issued[0])
+        .expect("persisted child capability");
+    let error = broker
+        .invoke(
+            &child_snapshot.token,
+            TaskId::new(2),
+            serde_json::json!({"message": "must not execute"}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error, BrokerError::Denied("grant is revoked".into()));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    drop(broker);
+    drop(store);
+    remove_database(&path);
+}
+
 #[test]
 fn failed_revocation_commit_does_not_revoke_in_memory() {
     let path = database_path("failed-revocation");
@@ -724,6 +869,7 @@ fn failed_revocation_commit_does_not_revoke_in_memory() {
     let store = Arc::new(FailingStore {
         inner: sqlite,
         fail: Mutex::new(false),
+        fail_derivation_success: Mutex::new(false),
     });
     let broker = Broker::recover(store.clone()).unwrap();
     let control = ControlPlane::new(&broker);

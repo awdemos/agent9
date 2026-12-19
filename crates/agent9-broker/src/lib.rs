@@ -1435,23 +1435,27 @@ impl<'a> ControlPlane<'a> {
                         }
                     };
                 }
-                Ok(builder.build())
+                let snapshot = builder.build();
+                self.broker.events.append_many_with(
+                    vec![
+                        Event::NamespaceConstructed {
+                            task,
+                            generation: snapshot.generation(),
+                        },
+                        Event::NamespaceDerived {
+                            task,
+                            generation: snapshot.generation(),
+                            parent_task,
+                            parent_generation,
+                            grants: issued.iter().map(|grant| grant.id()).collect(),
+                        },
+                    ],
+                    WriteBatch::new(),
+                )?;
+                Ok(snapshot)
             })();
         match result {
-            Ok(snapshot) => {
-                self.broker.events.append(Event::NamespaceConstructed {
-                    task,
-                    generation: snapshot.generation(),
-                })?;
-                self.broker.events.append(Event::NamespaceDerived {
-                    task,
-                    generation: snapshot.generation(),
-                    parent_task,
-                    parent_generation,
-                    grants: issued.iter().map(|grant| grant.id()).collect(),
-                })?;
-                Ok(snapshot)
-            }
+            Ok(snapshot) => Ok(snapshot),
             Err(error) => {
                 let grants: Vec<_> = issued.iter().map(|grant| grant.id()).collect();
                 for grant in &issued {
