@@ -6,7 +6,7 @@ use agent9_namespace::{CapSnapshot, NamespaceBuilder};
 use agent9_store::{Namespace, SqliteStore, Store, StoreError, WriteBatch};
 use agent9_types::{
     AgentPath, ApprovalRequirement, CapabilityId, Descriptor, GrantId, GrantLimits, IdAllocator,
-    IdGenError, IdempotencySemantics, Money, PrincipalId, Rights, TaskId,
+    IdGenError, IdempotencySemantics, Money, PrincipalId, Rights, TargetId, TaskId,
 };
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -678,6 +678,74 @@ async fn restart_restores_authority_and_idempotency() {
     drop(restored_parent);
     drop(restored_child);
     drop(recovered);
+    drop(store);
+    remove_database(&path);
+}
+
+#[test]
+fn duplicate_capability_identity_is_rejected() {
+    let path = database_path("duplicate-provider-registration");
+    let store = SqliteStore::open(&path).unwrap();
+    let broker = Broker::recover(store.clone()).unwrap();
+    let capability = broker.ids().capability().unwrap();
+    let target = broker
+        .register(Arc::new(
+            TestProvider::new(capability, Arc::new(AtomicUsize::new(0))).without_approval(),
+        ))
+        .unwrap();
+    let events_before = broker.events().len();
+
+    let duplicate = broker.register(Arc::new(
+        TestProvider::new(capability, Arc::new(AtomicUsize::new(0))).without_approval(),
+    ));
+    assert!(
+        duplicate.is_err(),
+        "duplicate (CapabilityId, version) registered as {duplicate:?}"
+    );
+    assert_eq!(store.entries(Namespace::Providers).unwrap().len(), 1);
+    assert_eq!(broker.events().len(), events_before);
+
+    let other_version = broker
+        .register(Arc::new(
+            TestProvider::new(capability, Arc::new(AtomicUsize::new(0)))
+                .with_version("1.2.4")
+                .without_approval(),
+        ))
+        .expect("approval binding already distinguishes provider versions");
+    assert_ne!(other_version, target);
+    drop(broker);
+    drop(store);
+    remove_database(&path);
+
+    let path = database_path("duplicate-provider-recovery");
+    let store = SqliteStore::open(&path).unwrap();
+    let descriptor = TestProvider::new(capability, Arc::new(AtomicUsize::new(0)))
+        .without_approval()
+        .descriptor
+        .as_ref()
+        .clone();
+    for target in [TargetId::new(1), TargetId::new(2)] {
+        let record = serde_json::json!({
+            "target": target,
+            "descriptor": descriptor,
+        });
+        let mut batch = WriteBatch::new();
+        batch.put(
+            Namespace::Providers,
+            target.get().to_be_bytes().to_vec(),
+            serde_json::to_vec(&record).unwrap(),
+        );
+        store.commit(batch).unwrap();
+    }
+
+    let error = match Broker::recover(store.clone()) {
+        Ok(_) => panic!("persisted duplicate provider identities recovered"),
+        Err(error) => error,
+    };
+    assert!(
+        error.to_string().contains("duplicate provider identity"),
+        "unexpected recovery error: {error}"
+    );
     drop(store);
     remove_database(&path);
 }
