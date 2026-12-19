@@ -392,6 +392,10 @@ async fn scoped_invocation_requires_covered_resources() {
         serde_json::json!({"resources": ["/repo/staging/../production/config"]}),
         serde_json::json!({"resources": []}),
         serde_json::json!({"resources": [""]}),
+        serde_json::json!({"resources": vec!["/repo/staging/config"; 129]}),
+        serde_json::json!({
+            "resources": [format!("/repo/staging/{}", "a".repeat(4097))]
+        }),
     ];
     for args in denied {
         let error = b
@@ -426,6 +430,10 @@ async fn scoped_invocation_requires_covered_resources() {
         serde_json::json!({"resources": ["/repo/staging/../production/config"]}),
         serde_json::json!({"resources": []}),
         serde_json::json!({"resources": [""]}),
+        serde_json::json!({"resources": vec!["/repo/production/config"; 129]}),
+        serde_json::json!({
+            "resources": [format!("/repo/production/{}", "a".repeat(4097))]
+        }),
     ];
     for args in unscoped_denied {
         let error = b
@@ -526,9 +534,14 @@ async fn descriptor_input_schema_is_enforced() {
         .expect("descriptor is uniquely owned")
         .input_schema = serde_json::from_value(serde_json::json!({"type": 42})).unwrap();
     let events_before = b.events().len();
+    let error = b.register(Arc::new(invalid)).unwrap_err();
     assert!(
-        b.register(Arc::new(invalid)).is_err(),
-        "invalid descriptor input schema compiled at registration"
+        matches!(
+            error,
+            BrokerError::InvalidProviderDescriptor(ref message)
+                if message.contains("input schema")
+        ),
+        "unexpected invalid input registration error: {error}"
     );
     assert_eq!(b.events().len(), events_before);
 }
@@ -655,9 +668,14 @@ async fn invalid_descriptor_output_is_unknown() {
         .expect("descriptor is uniquely owned")
         .output_schema = serde_json::from_value(serde_json::json!({"type": 42})).unwrap();
     let events_before = b.events().len();
+    let error = b.register(Arc::new(invalid_schema)).unwrap_err();
     assert!(
-        b.register(Arc::new(invalid_schema)).is_err(),
-        "invalid descriptor output schema compiled at registration"
+        matches!(
+            error,
+            BrokerError::InvalidProviderDescriptor(ref message)
+                if message.contains("output schema")
+        ),
+        "unexpected invalid output registration error: {error}"
     );
     assert_eq!(b.events().len(), events_before);
 }

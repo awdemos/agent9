@@ -2519,6 +2519,88 @@ mod tests {
                 serde_json::json!("bnVsbA=="),
             ),
             (
+                "nested property minContains bypasses contains",
+                serde_json::json!({
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "type": "object",
+                    "properties": {
+                        "environments": {
+                            "type": "array",
+                            "contains": {"const": "staging"}
+                        }
+                    }
+                }),
+                serde_json::json!({
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "type": "object",
+                    "properties": {
+                        "environments": {
+                            "type": "array",
+                            "contains": {"const": "staging"},
+                            "minContains": 0
+                        }
+                    }
+                }),
+                serde_json::json!({"environments": ["production"]}),
+            ),
+            (
+                "nested items minContains bypasses contains",
+                serde_json::json!({
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "type": "array",
+                    "items": {
+                        "type": "array",
+                        "contains": {"const": "staging"}
+                    }
+                }),
+                serde_json::json!({
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "type": "array",
+                    "items": {
+                        "type": "array",
+                        "contains": {"const": "staging"},
+                        "minContains": 0
+                    }
+                }),
+                serde_json::json!([["production"]]),
+            ),
+            (
+                "nested property contentEncoding changes contentMediaType validation",
+                serde_json::json!({
+                    "$schema": "http://json-schema.org/draft-07/schema#",
+                    "type": "object",
+                    "properties": {
+                        "payload": {"contentMediaType": "application/json"}
+                    }
+                }),
+                serde_json::json!({
+                    "$schema": "http://json-schema.org/draft-07/schema#",
+                    "type": "object",
+                    "properties": {
+                        "payload": {
+                            "contentMediaType": "application/json",
+                            "contentEncoding": "base64"
+                        }
+                    }
+                }),
+                serde_json::json!({"payload": "bnVsbA=="}),
+            ),
+            (
+                "composed contentEncoding changes contentMediaType validation",
+                serde_json::json!({
+                    "$schema": "http://json-schema.org/draft-07/schema#",
+                    "allOf": [{"contentMediaType": "application/json"}]
+                }),
+                serde_json::json!({
+                    "$schema": "http://json-schema.org/draft-07/schema#",
+                    "allOf": [{
+                        "contentMediaType": "application/json",
+                        "contentEncoding": "base64"
+                    }]
+                }),
+                serde_json::json!("bnVsbA=="),
+            ),
+            (
                 "dynamic scope overrides retained tree",
                 serde_json::json!({
                     "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -2580,6 +2662,52 @@ mod tests {
             unexpected_delegation_results.is_empty(),
             "unexpected delegation results: {unexpected_delegation_results:#?}"
         );
+    }
+
+    #[test]
+    fn interacting_keywords_allow_safe_narrowing_when_retained() {
+        let cases = [
+            serde_json::json!({
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "type": "object",
+                "properties": {
+                    "environment": {"type": "string", "enum": ["staging", "production"]},
+                    "environments": {
+                        "type": "array",
+                        "contains": {"const": "staging"},
+                        "minContains": 1
+                    }
+                }
+            }),
+            serde_json::json!({
+                "$schema": "http://json-schema.org/draft-07/schema#",
+                "type": "object",
+                "properties": {
+                    "environment": {"type": "string", "enum": ["staging", "production"]},
+                    "payload": {
+                        "contentMediaType": "application/json",
+                        "contentEncoding": "base64"
+                    }
+                }
+            }),
+        ];
+
+        for (index, parent_schema) in cases.into_iter().enumerate() {
+            let mut child_schema = parent_schema.clone();
+            child_schema["properties"]["environment"] = serde_json::json!({
+                "type": "string",
+                "const": "staging"
+            });
+            let parent = schema_parent(serde_json::from_value(parent_schema).unwrap());
+            let mut request = req(Rights::INVOKE);
+            request.argument_schema = Some(serde_json::from_value(child_schema).unwrap());
+            assert!(
+                parent
+                    .delegate(GrantId::new(index as u64 + 2), request)
+                    .is_ok(),
+                "safe narrowing retained interacting keywords"
+            );
+        }
     }
 
     #[test]
