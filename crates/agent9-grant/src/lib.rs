@@ -53,10 +53,28 @@ struct GrantState {
     revoked: AtomicBool,
     calls_used: AtomicU64,
     cost_spent_micros: AtomicU64,
+    cost_overflowed: AtomicBool,
     /// Serializes budget reservation so two concurrent calls cannot both
     /// pass a remaining-budget check and overspend (DESIGN.md section 5).
     budget_lock: Mutex<()>,
     cancel: CancellationToken,
+}
+
+#[derive(Default)]
+struct VisitedGrants {
+    states: std::collections::HashMap<*const GrantState, Arc<GrantState>>,
+}
+
+impl VisitedGrants {
+    fn insert(&mut self, state: &Arc<GrantState>) -> bool {
+        match self.states.entry(Arc::as_ptr(state)) {
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(Arc::clone(state));
+                true
+            }
+            std::collections::hash_map::Entry::Occupied(_) => false,
+        }
+    }
 }
 
 /// An issued grant. Clone the `Arc`, never duplicate the authority: all
@@ -64,8 +82,6 @@ struct GrantState {
 #[derive(Clone)]
 pub struct Grant {
     id: GrantId,
-    /// Strong reference to the parent grant (spec: grants retain strong
-    /// parent links; parents hold weak child links for cascading revoke).
     parent: Option<Arc<Grant>>,
     principal: PrincipalId,
     rights: Rights,
@@ -81,7 +97,7 @@ impl std::fmt::Debug for Grant {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Grant")
             .field("id", &self.id)
-            .field("parent", &self.parent)
+            .field("parent", &self.parent())
             .field("principal", &self.principal)
             .field("rights", &self.rights)
             .field("depth", &self.depth)
@@ -135,6 +151,7 @@ impl Grant {
                 revoked: AtomicBool::new(false),
                 calls_used: AtomicU64::new(0),
                 cost_spent_micros: AtomicU64::new(0),
+                cost_overflowed: AtomicBool::new(false),
                 budget_lock: Mutex::new(()),
                 cancel: CancellationToken::new(),
             }),
@@ -146,22 +163,16 @@ impl Grant {
         self.id
     }
     pub fn parent(&self) -> Option<GrantId> {
-        self.parent.as_ref().map(|p| p.id)
+        self.parent.as_ref().map(|parent| parent.id())
     }
-
-    pub fn parent_ref(&self) -> Option<&Grant> {
-        self.parent.as_deref()
-    }
-
-    /// The full grant chain, leaf first, root last.
-    pub fn chain(&self) -> Vec<GrantId> {
-        let mut out = vec![self.id];
-        let mut cur = self.parent.as_deref();
-        while let Some(g) = cur {
-            out.push(g.id);
-            cur = g.parent.as_deref();
+    pub fn grant_chain(&self) -> Vec<GrantId> {
+        let mut chain = vec![self.id];
+        let mut current = self;
+        while let Some(parent) = &current.parent {
+            chain.push(parent.id);
+            current = parent;
         }
-        out
+        chain
     }
     pub fn principal(&self) -> PrincipalId {
         self.principal
@@ -197,9 +208,9 @@ impl Grant {
     }
 
     pub fn remaining_cost(&self) -> Option<Money> {
-        self.limits
-            .max_cost
-            .and_then(|m| m.checked_sub(self.cost_spent()))
+        self.limits.max_cost.map(|maximum| Money {
+            micros: maximum.micros.saturating_sub(self.cost_spent().micros),
+        })
     }
 
     pub fn is_expired(&self) -> bool {
@@ -220,70 +231,55 @@ impl Grant {
         if self.remaining_calls() == Some(0) {
             return Err(GrantCheckError::CallsExhausted);
         }
+        if self.remaining_cost() == Some(Money::ZERO) {
+            return Err(GrantCheckError::CostExhausted);
+        }
         Ok(())
     }
 
-    /// Atomically reserve a call plus an estimated cost. The returned
-    /// `Reservation` must be settled (charge actual) or released (refund
-    /// estimate). Dropping it without settling leaves the estimate charged
-    /// (fail-closed).
+    /// Reserve a call and estimated cost at this grant and every ancestor.
+    /// Ancestors are reserved root first, and a local failure releases the
+    /// ancestor estimates. Dropping the reservation leaves estimates charged.
     pub fn reserve(&self, estimated_cost: Money) -> Result<Reservation, GrantCheckError> {
         self.check_invoke()?;
+        let parent = match &self.parent {
+            Some(parent) => Some(Box::new(parent.reserve(estimated_cost)?)),
+            None => None,
+        };
+        match self.reserve_local(estimated_cost) {
+            Ok(()) => Ok(Reservation {
+                grant: self.clone(),
+                estimated: estimated_cost,
+                parent,
+            }),
+            Err(error) => {
+                if let Some(parent) = parent {
+                    parent.release();
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn reserve_local(&self, estimated_cost: Money) -> Result<(), GrantCheckError> {
         let _guard = self
             .state
             .budget_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        // Re-check under the lock: a concurrent reservation may have spent it.
-        if self.remaining_calls() == Some(0) {
-            return Err(GrantCheckError::CallsExhausted);
-        }
+        self.check_invoke()?;
         if let Some(remaining) = self.remaining_cost()
             && estimated_cost.micros > remaining.micros
         {
             return Err(GrantCheckError::CostExhausted);
         }
+        let spent = self.state.cost_spent_micros.load(Ordering::Acquire);
+        let Some(total) = spent.checked_add(estimated_cost.micros) else {
+            return Err(GrantCheckError::CostExhausted);
+        };
         self.state.calls_used.fetch_add(1, Ordering::AcqRel);
-        self.state
-            .cost_spent_micros
-            .fetch_add(estimated_cost.micros, Ordering::AcqRel);
-        Ok(Reservation {
-            grant: self.clone(),
-            estimated: estimated_cost,
-        })
-    }
-
-    /// Reserve a call plus estimated cost at every grant in the chain,
-    /// root first (one consistent order across concurrent callers, so no
-    /// lock-order inversion). Failure at any level releases the reservations
-    /// already made at ancestors. This makes a parent budget a real
-    /// aggregate limit across direct calls, children, and siblings.
-    pub fn reserve_chain(
-        &self,
-        estimated_cost: Money,
-    ) -> Result<ChainReservation, GrantCheckError> {
-        // Collect root-first.
-        let mut chain: Vec<Grant> = vec![self.clone()];
-        let mut cur = self.parent_ref();
-        while let Some(g) = cur {
-            chain.push(g.clone());
-            cur = g.parent_ref();
-        }
-        chain.reverse();
-
-        let mut reserved: Vec<Reservation> = Vec::new();
-        for g in &chain {
-            match g.reserve(estimated_cost) {
-                Ok(r) => reserved.push(r),
-                Err(e) => {
-                    for r in reserved {
-                        r.release();
-                    }
-                    return Err(e);
-                }
-            }
-        }
-        Ok(ChainReservation { reserved })
+        self.state.cost_spent_micros.store(total, Ordering::Release);
+        Ok(())
     }
 
     /// Derive a strictly-narrower child grant. Enforces every attenuation
@@ -314,43 +310,36 @@ impl Grant {
         ) {
             return Err(AttenuationError::ArgumentSchemaEscalation);
         }
-        for scope in &req.scopes {
-            if !self.limits.scopes.iter().any(|p| p.covers(scope)) {
-                return Err(AttenuationError::ScopeEscalation);
-            }
-        }
-        if let Some(child_max) = req.max_cost {
-            let remaining = self.remaining_cost().unwrap_or(Money::ZERO);
-            if child_max > remaining {
+        let max_calls = match (self.remaining_calls(), req.max_calls) {
+            (Some(remaining), Some(child)) if child > remaining => {
                 return Err(AttenuationError::BudgetEscalation);
             }
-        }
-        if let Some(child_max) = req.max_calls {
-            let remaining = self.remaining_calls().unwrap_or(0);
-            if child_max > remaining {
-                return Err(AttenuationError::BudgetEscalation);
-            }
-        }
-        if self.depth + 1 > self.limits.max_delegation_depth {
-            return Err(AttenuationError::DepthExhausted);
-        }
-
-        // Omitted limits inherit the parent's *remaining* limits; an
-        // unlimited parent permits unlimited children. Empty scope selections
-        // inherit the parent's scopes.
-        let inherited_calls = match req.max_calls {
-            Some(_) => req.max_calls,
-            None => self.limits.max_calls.and(self.remaining_calls()),
+            (Some(remaining), None) => Some(remaining),
+            (_, requested) => requested,
         };
-        let inherited_cost = match req.max_cost {
-            Some(_) => req.max_cost,
-            None => self.limits.max_cost.and(self.remaining_cost()),
+        let max_cost = match (self.remaining_cost(), req.max_cost) {
+            (Some(remaining), Some(child)) if child > remaining => {
+                return Err(AttenuationError::BudgetEscalation);
+            }
+            (Some(remaining), None) => Some(remaining),
+            (_, requested) => requested,
         };
         let scopes = if req.scopes.is_empty() {
             self.limits.scopes.clone()
         } else {
+            for scope in &req.scopes {
+                if !self.limits.scopes.iter().any(|p| p.covers(scope)) {
+                    return Err(AttenuationError::ScopeEscalation);
+                }
+            }
             req.scopes.clone()
         };
+        let depth = self
+            .depth
+            .checked_add(1)
+            .filter(|depth| *depth <= self.limits.max_delegation_depth)
+            .ok_or(AttenuationError::DepthExhausted)?;
+
         let child = Arc::new(Grant {
             id,
             parent: Some(self.clone()),
@@ -358,37 +347,69 @@ impl Grant {
             rights: req.rights,
             limits: GrantLimits {
                 expires_at: req.expires_at,
-                max_calls: inherited_calls,
-                max_cost: inherited_cost,
+                max_calls,
+                max_cost,
                 max_delegation_depth: self.limits.max_delegation_depth,
                 argument_schema: req.argument_schema,
                 scopes,
             },
-            depth: self.depth + 1,
+            depth,
             state: Arc::new(GrantState {
                 revoked: AtomicBool::new(false),
                 calls_used: AtomicU64::new(0),
                 cost_spent_micros: AtomicU64::new(0),
+                cost_overflowed: AtomicBool::new(false),
                 budget_lock: Mutex::new(()),
                 cancel: CancellationToken::new(),
             }),
             children: Arc::new(Mutex::new(Vec::new())),
         });
-        self.children
+        let mut children = self.children.lock().unwrap_or_else(|e| e.into_inner());
+        if self.is_revoked() {
+            return Err(AttenuationError::ParentRevoked);
+        }
+        if self.is_expired() {
+            return Err(AttenuationError::ParentExpired);
+        }
+        children.push(Arc::downgrade(&child));
+        drop(children);
+        Ok(child)
+    }
+
+    /// Return this grant's ID and the IDs of its live descendants.
+    pub fn revocation_tree(&self) -> Vec<GrantId> {
+        let mut tree = Vec::new();
+        self.collect_revocation_tree(&mut VisitedGrants::default(), &mut tree);
+        tree
+    }
+
+    fn collect_revocation_tree(&self, visited: &mut VisitedGrants, tree: &mut Vec<GrantId>) {
+        if !visited.insert(&self.state) {
+            return;
+        }
+        tree.push(self.id);
+        let children = self
+            .children
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .push(Arc::downgrade(&child));
-        Ok(child)
+            .clone();
+        for weak in children {
+            if let Some(child) = weak.upgrade()
+                && !child.is_revoked()
+            {
+                child.collect_revocation_tree(visited, tree);
+            }
+        }
     }
 
     /// Revoke this grant and, recursively, every live descendant. Cancels
     /// in-flight work through each grant's cancellation token.
     pub fn revoke(&self) {
-        self.revoke_recursive(&mut std::collections::HashSet::new());
+        self.revoke_recursive(&mut VisitedGrants::default());
     }
 
-    fn revoke_recursive(&self, visited: &mut std::collections::HashSet<GrantId>) {
-        if !visited.insert(self.id) {
+    fn revoke_recursive(&self, visited: &mut VisitedGrants) {
+        if !visited.insert(&self.state) {
             return;
         }
         self.state.revoked.store(true, Ordering::Release);
@@ -406,33 +427,13 @@ impl Grant {
     }
 }
 
-/// Reservations across a whole grant chain. `settle` applies the actual
-/// cost at every level; `release` refunds every estimate. Call attempts
-/// stay consumed at every level either way.
-pub struct ChainReservation {
-    reserved: Vec<Reservation>,
-}
-
-impl ChainReservation {
-    pub fn settle(self, actual: Money) {
-        for r in self.reserved {
-            r.settle(actual);
-        }
-    }
-
-    pub fn release(self) {
-        for r in self.reserved {
-            r.release();
-        }
-    }
-}
-
-/// A budget reservation. `settle` charges the actual cost (refunding the
-/// unused estimate); `release` refunds the full estimate on failure. The
-/// call count is never refunded — a consumed attempt stays consumed.
+/// A budget reservation spanning a grant and its ancestors. `settle` applies
+/// actual cost at every level; `release` refunds every estimate. Consumed
+/// call attempts are never refunded.
 pub struct Reservation {
     grant: Grant,
     estimated: Money,
+    parent: Option<Box<Reservation>>,
 }
 
 impl Reservation {
@@ -441,45 +442,61 @@ impl Reservation {
     }
 
     pub fn settle(self, actual: Money) {
-        let grant = &self.grant;
-        let _guard = grant
-            .state
-            .budget_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        // spent currently includes `estimated`; move it to `actual`.
-        // If actual exceeded the estimate, the overage is charged on top
-        // (the broker surfaces this in the invocation record).
-        grant
-            .state
-            .cost_spent_micros
-            .fetch_sub(self.estimated.micros, Ordering::AcqRel);
-        grant
-            .state
-            .cost_spent_micros
-            .fetch_add(actual.micros, Ordering::AcqRel);
+        let Reservation {
+            grant,
+            estimated,
+            parent,
+        } = self;
+        adjust_cost(&grant, estimated, actual);
+        if let Some(parent) = parent {
+            parent.settle(actual);
+        }
     }
 
     pub fn release(self) {
-        let grant = &self.grant;
-        let _guard = grant
-            .state
-            .budget_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let Reservation {
+            grant,
+            estimated,
+            parent,
+        } = self;
+        adjust_cost(&grant, estimated, Money::ZERO);
+        if let Some(parent) = parent {
+            parent.release();
+        }
+    }
+}
+
+fn adjust_cost(grant: &Grant, estimated: Money, actual: Money) {
+    let _guard = grant
+        .state
+        .budget_lock
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if grant.state.cost_overflowed.load(Ordering::Acquire) {
+        return;
+    }
+    let spent = grant.state.cost_spent_micros.load(Ordering::Acquire);
+    let unreserved = spent.saturating_sub(estimated.micros);
+    if let Some(total) = unreserved.checked_add(actual.micros) {
         grant
             .state
             .cost_spent_micros
-            .fetch_sub(self.estimated.micros, Ordering::AcqRel);
+            .store(total, Ordering::Release);
+    } else {
+        grant
+            .state
+            .cost_spent_micros
+            .store(u64::MAX, Ordering::Release);
+        grant.state.cost_overflowed.store(true, Ordering::Release);
     }
 }
 
 /// Conservative argument-schema narrowing check:
 /// - parent None => anything allowed (child may narrow or not)
 /// - parent Some, child None => escalation (removes a constraint)
-/// - both Some => child must refine the parent. Full subsumption is
-///   undecidable; we check the pragmatic subset used for deployment-style
-///   narrowing: property subsets, const/enum tightening, type equality.
+/// - both Some => child must refine the parent. Supported constraints are
+///   checked recursively, and other parent constraint keywords must remain
+///   unchanged in the child schema.
 fn argument_schema_narrows(parent: Option<&Schema>, child: Option<&Schema>) -> bool {
     match (parent, child) {
         (None, _) => true,
@@ -497,70 +514,207 @@ fn argument_schema_narrows(parent: Option<&Schema>, child: Option<&Schema>) -> b
 }
 
 fn narrowing_ok(parent: &serde_json::Value, child: &serde_json::Value) -> bool {
-    // Top-level const in child: the const value must itself be valid under
-    // the parent schema (the child forces exactly that instance).
-    if let Some(child_const) = child.get("const") {
-        return jsonschema::is_valid(parent, child_const);
+    if parent == child
+        || parent == &serde_json::Value::Bool(true)
+        || child == &serde_json::Value::Bool(false)
+    {
+        return true;
     }
-    // Top-level enum narrowing: child enum must be a subset of parent's.
-    if let (Some(ce), Some(pe)) = (child.get("enum"), parent.get("enum")) {
-        return ce.as_array().is_some_and(|cv| {
-            pe.as_array()
-                .is_some_and(|pv| cv.iter().all(|v| pv.contains(v)))
-        });
+    if parent == &serde_json::Value::Bool(false) || child == &serde_json::Value::Bool(true) {
+        return false;
     }
-    // Property-level subset with recursive strictness.
-    let cp = child.get("properties").and_then(|p| p.as_object());
-    let pp = parent.get("properties").and_then(|p| p.as_object());
-    if let (Some(cp), Some(pp)) = (cp, pp) {
-        for (name, csub) in cp {
-            match pp.get(name) {
-                Some(psub) => {
-                    if !subschema_narrows(psub, csub) {
-                        return false;
-                    }
-                }
-                // Child adds a property the parent doesn't mention: allowed
-                // unless the parent forbids additional properties.
-                None => {
-                    if parent.get("additionalProperties") == Some(&serde_json::Value::Bool(false)) {
-                        return false;
-                    }
-                }
-            }
+    const REQUIRES_EQUALITY: &[&str] = &[
+        "$ref",
+        "unevaluatedProperties",
+        "unevaluatedItems",
+        "$dynamicRef",
+        "$recursiveRef",
+    ];
+    if schema_tree_contains(parent, REQUIRES_EQUALITY) {
+        return false;
+    }
+    subschema_narrows(parent, child)
+}
+
+fn schema_tree_contains(schema: &serde_json::Value, keywords: &[&str]) -> bool {
+    let Some(object) = schema.as_object() else {
+        return false;
+    };
+    if object.keys().any(|key| keywords.contains(&key.as_str())) {
+        return true;
+    }
+    object.iter().any(|(key, value)| match key.as_str() {
+        "$defs" | "definitions" | "properties" | "patternProperties" | "dependentSchemas" => {
+            value.as_object().is_some_and(|schemas| {
+                schemas
+                    .values()
+                    .any(|schema| schema_tree_contains(schema, keywords))
+            })
         }
-    }
-    true
+        "dependencies" => value.as_object().is_some_and(|dependencies| {
+            dependencies.values().any(|dependency| {
+                (dependency.is_object() || dependency.is_boolean())
+                    && schema_tree_contains(dependency, keywords)
+            })
+        }),
+        "allOf" | "anyOf" | "oneOf" | "prefixItems" => value.as_array().is_some_and(|schemas| {
+            schemas
+                .iter()
+                .any(|schema| schema_tree_contains(schema, keywords))
+        }),
+        "items" => match value {
+            serde_json::Value::Array(schemas) => schemas
+                .iter()
+                .any(|schema| schema_tree_contains(schema, keywords)),
+            serde_json::Value::Object(_) | serde_json::Value::Bool(_) => {
+                schema_tree_contains(value, keywords)
+            }
+            _ => false,
+        },
+        "additionalItems"
+        | "additionalProperties"
+        | "contains"
+        | "contentSchema"
+        | "else"
+        | "if"
+        | "not"
+        | "propertyNames"
+        | "then"
+        | "unevaluatedItems"
+        | "unevaluatedProperties" => schema_tree_contains(value, keywords),
+        _ => false,
+    })
 }
 
 fn subschema_narrows(parent: &serde_json::Value, child: &serde_json::Value) -> bool {
-    if let (Some(pc), Some(cc)) = (parent.get("const"), child.get("const")) {
-        return pc == cc;
+    if parent == child {
+        return true;
     }
-    if let (Some(pe), Some(ce)) = (parent.get("enum"), child.get("enum")) {
-        return ce.as_array().is_some_and(|cv| {
-            pe.as_array()
-                .is_some_and(|pv| cv.iter().all(|v| pv.contains(v)))
-        });
+    match (parent, child) {
+        (serde_json::Value::Bool(true), _) => return true,
+        (serde_json::Value::Bool(false), serde_json::Value::Bool(false)) => return true,
+        (serde_json::Value::Bool(false), _) => return false,
+        (_, serde_json::Value::Bool(false)) => return true,
+        (_, serde_json::Value::Bool(true)) => return false,
+        (serde_json::Value::Object(_), serde_json::Value::Object(_)) => {}
+        _ => return false,
     }
-    if let (Some(pt), Some(ct)) = (parent.get("type"), child.get("type"))
-        && pt != ct
+    for key in ["$schema", "$id", "$ref"] {
+        if parent.get(key) != child.get(key) {
+            return false;
+        }
+    }
+    if parent.get("additionalProperties").is_some()
+        && parent.get("patternProperties") != child.get("patternProperties")
     {
         return false;
     }
-    if let (Some(cp), Some(pp)) = (
-        child.get("properties").and_then(|p| p.as_object()),
-        parent.get("properties").and_then(|p| p.as_object()),
-    ) {
-        for (name, csub) in cp {
-            if let Some(psub) = pp.get(name)
-                && !subschema_narrows(psub, csub)
-            {
-                return false;
+    if parent.get("items").is_some() && parent.get("prefixItems") != child.get("prefixItems") {
+        return false;
+    }
+    if let Some(parent_const) = parent.get("const") {
+        let narrowed = child.get("const") == Some(parent_const)
+            || child
+                .get("enum")
+                .and_then(|value| value.as_array())
+                .is_some_and(|values| {
+                    !values.is_empty() && values.iter().all(|value| value == parent_const)
+                });
+        if !narrowed {
+            return false;
+        }
+    }
+    if let Some(parent_enum) = parent.get("enum").and_then(|value| value.as_array()) {
+        let narrowed = if let Some(child_const) = child.get("const") {
+            parent_enum.contains(child_const)
+        } else if let Some(child_enum) = child.get("enum").and_then(|value| value.as_array()) {
+            child_enum.iter().all(|value| parent_enum.contains(value))
+        } else {
+            false
+        };
+        if !narrowed {
+            return false;
+        }
+    }
+    if let Some(parent_type) = parent.get("type")
+        && child.get("type") != Some(parent_type)
+    {
+        return false;
+    }
+    if let Some(parent_properties) = parent.get("properties").and_then(|value| value.as_object()) {
+        if let Some(child_properties) = child.get("properties").and_then(|value| value.as_object())
+        {
+            for (name, parent_schema) in parent_properties {
+                let Some(child_schema) = child_properties.get(name) else {
+                    return false;
+                };
+                if !subschema_narrows(parent_schema, child_schema) {
+                    return false;
+                }
+            }
+        } else if !parent_properties.is_empty() {
+            return false;
+        }
+    }
+    if let Some(child_properties) = child.get("properties").and_then(|value| value.as_object()) {
+        let parent_properties = parent.get("properties").and_then(|value| value.as_object());
+        for (name, child_schema) in child_properties {
+            if parent_properties.is_some_and(|properties| properties.contains_key(name)) {
+                continue;
+            }
+            match parent.get("additionalProperties") {
+                None | Some(serde_json::Value::Bool(true)) => {}
+                Some(serde_json::Value::Bool(false)) => return false,
+                Some(parent_additional) if parent_additional.is_object() => {
+                    if !subschema_narrows(parent_additional, child_schema) {
+                        return false;
+                    }
+                }
+                Some(_) => return false,
             }
         }
     }
-    true
+    if let Some(parent_required) = parent.get("required").and_then(|value| value.as_array()) {
+        if let Some(child_required) = child.get("required").and_then(|value| value.as_array()) {
+            if parent_required
+                .iter()
+                .any(|name| !child_required.contains(name))
+            {
+                return false;
+            }
+        } else if !parent_required.is_empty() {
+            return false;
+        }
+    }
+    match parent.get("additionalProperties") {
+        None | Some(serde_json::Value::Bool(true)) => {}
+        Some(serde_json::Value::Bool(false)) => {
+            if child.get("additionalProperties") != Some(&serde_json::Value::Bool(false)) {
+                return false;
+            }
+        }
+        Some(parent_additional) => match child.get("additionalProperties") {
+            Some(serde_json::Value::Bool(false)) => {}
+            Some(child_additional) if child_additional == parent_additional => {}
+            _ => return false,
+        },
+    }
+    const STRUCTURAL: &[&str] = &[
+        "const",
+        "enum",
+        "type",
+        "properties",
+        "required",
+        "additionalProperties",
+    ];
+    const ANNOTATIONS: &[&str] = &["title", "description", "examples", "default"];
+    parent.as_object().is_none_or(|object| {
+        object.iter().all(|(key, value)| {
+            STRUCTURAL.contains(&key.as_str())
+                || ANNOTATIONS.contains(&key.as_str())
+                || child.get(key) == Some(value)
+        })
+    })
 }
 
 /// Convenience: expiry `secs` from now.
@@ -645,6 +799,34 @@ mod tests {
     }
 
     #[test]
+    fn nonterminal_recursive_scope_escalation_is_rejected() {
+        let cases = [
+            ("/repo/**/admin/**", "/repo/**/settings/**"),
+            ("/repo/**", "/repo/**/settings/**"),
+        ];
+        for (index, (parent_scope, child_scope)) in cases.into_iter().enumerate() {
+            let parent = Grant::issue(
+                GrantId::new(1),
+                PrincipalId::new(1),
+                Rights::INVOKE | Rights::DELEGATE,
+                GrantLimits {
+                    scopes: vec![ResourcePattern::parse(parent_scope).unwrap()],
+                    ..limits(Some(10), None, 3)
+                },
+            );
+            let mut request = req(Rights::INVOKE);
+            request.scopes = vec![ResourcePattern::parse(child_scope).unwrap()];
+            assert!(
+                matches!(
+                    parent.delegate(GrantId::new(index as u64 + 2), request),
+                    Err(AttenuationError::ScopeEscalation)
+                ),
+                "{parent_scope} delegated {child_scope}"
+            );
+        }
+    }
+
+    #[test]
     fn child_budget_cannot_exceed_remaining() {
         let parent = root(Rights::INVOKE | Rights::DELEGATE);
         let mut r = req(Rights::INVOKE);
@@ -688,6 +870,49 @@ mod tests {
     }
 
     #[test]
+    fn delegation_depth_never_overflows() {
+        let root = Grant::issue(
+            GrantId::new(1),
+            PrincipalId::new(1),
+            Rights::INVOKE | Rights::DELEGATE,
+            limits(None, None, u8::MAX),
+        );
+        let mut request = req(Rights::INVOKE | Rights::DELEGATE);
+        request.expires_at = root.limits().expires_at;
+        let mut grant = root;
+        for id in 2..=256 {
+            grant = grant.delegate(GrantId::new(id), request.clone()).unwrap();
+        }
+        assert_eq!(grant.depth(), u8::MAX);
+        assert!(matches!(
+            grant.delegate(GrantId::new(257), request),
+            Err(AttenuationError::DepthExhausted)
+        ));
+    }
+
+    #[test]
+    fn delegation_racing_revocation_never_returns_live_child() {
+        for iteration in 0..1000 {
+            let parent = root(Rights::INVOKE | Rights::DELEGATE);
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let delegate_parent = parent.clone();
+            let delegate_barrier = barrier.clone();
+            let delegate = std::thread::spawn(move || {
+                delegate_barrier.wait();
+                delegate_parent.delegate(GrantId::new(2), req(Rights::INVOKE))
+            });
+
+            barrier.wait();
+            parent.revoke();
+            let child = delegate.join().unwrap();
+            if let Ok(child) = child {
+                assert!(child.is_revoked(), "live child at iteration {iteration}");
+                assert!(child.cancellation().is_cancelled());
+            }
+        }
+    }
+
+    #[test]
     fn revocation_blocks_invoke_and_cancels() {
         let g = root(Rights::INVOKE);
         assert!(g.check_invoke().is_ok());
@@ -722,6 +947,50 @@ mod tests {
         assert!(child.is_revoked());
         assert!(grandchild.is_revoked());
         assert!(grandchild.cancellation().is_cancelled());
+    }
+
+    #[test]
+    fn revocation_uses_grant_identity_not_caller_supplied_ids() {
+        let parent = root(Rights::INVOKE | Rights::DELEGATE);
+        let child = parent
+            .delegate(GrantId::new(1), req(Rights::INVOKE))
+            .unwrap();
+        parent.revoke();
+        assert!(child.is_revoked());
+        assert!(child.cancellation().is_cancelled());
+    }
+
+    #[test]
+    fn revocation_tree_returns_self_and_live_descendants() {
+        let parent = root(Rights::INVOKE | Rights::DELEGATE);
+        let mut child_request = req(Rights::INVOKE | Rights::DELEGATE);
+        child_request.expires_at = parent.limits().expires_at;
+        let child = parent.delegate(GrantId::new(1), child_request).unwrap();
+        let mut grandchild_request = req(Rights::INVOKE);
+        grandchild_request.expires_at = child.limits().expires_at;
+        let grandchild = child.delegate(GrantId::new(2), grandchild_request).unwrap();
+        assert_eq!(
+            parent.revocation_tree(),
+            vec![GrantId::new(1), GrantId::new(1), GrantId::new(2)]
+        );
+
+        child.revoke();
+        assert!(grandchild.is_revoked());
+        assert_eq!(parent.revocation_tree(), vec![GrantId::new(1)]);
+    }
+
+    #[test]
+    fn revocation_visitation_retains_state_ownership() {
+        let grant = root(Rights::INVOKE);
+        let weak = Arc::downgrade(&grant.state);
+        let mut visited = VisitedGrants::default();
+        assert!(visited.insert(&grant.state));
+        assert!(!visited.insert(&grant.state));
+
+        drop(grant);
+        assert!(weak.upgrade().is_some());
+        drop(visited);
+        assert!(weak.upgrade().is_none());
     }
 
     #[test]
@@ -803,6 +1072,23 @@ mod tests {
     }
 
     #[test]
+    fn reservation_rejects_representational_overflow() {
+        let grant = Grant::issue(
+            GrantId::new(1),
+            PrincipalId::new(1),
+            Rights::INVOKE,
+            limits(None, None, 0),
+        );
+        let first = grant.reserve(Money { micros: u64::MAX }).unwrap();
+        assert!(matches!(
+            grant.reserve(Money { micros: 1 }),
+            Err(GrantCheckError::CostExhausted)
+        ));
+        first.settle(Money { micros: 1 });
+        assert_eq!(grant.cost_spent().micros, 1);
+    }
+
+    #[test]
     fn settle_refunds_unused_estimate() {
         let g = root(Rights::INVOKE);
         let r = g.reserve(Money::from_dollars(1)).unwrap();
@@ -844,5 +1130,675 @@ mod tests {
         }
         let ok = results.lock().unwrap().iter().filter(|ok| **ok).count();
         assert_eq!(ok, 5, "exactly 5 of 10 concurrent $1 reservations succeed");
+    }
+
+    #[test]
+    fn over_settlement_exhausts_finite_budget() {
+        let parent = Grant::issue(
+            GrantId::new(1),
+            PrincipalId::new(1),
+            Rights::INVOKE | Rights::DELEGATE,
+            limits(Some(10), Some(Money::from_dollars(1)), 3),
+        );
+        let mut request = req(Rights::INVOKE);
+        request.max_cost = Some(Money::from_dollars(1));
+        let child = parent.delegate(GrantId::new(2), request).unwrap();
+
+        let reservation = child.reserve(Money::from_dollars(1)).unwrap();
+        reservation.settle(Money::from_dollars(2));
+        assert_eq!(parent.cost_spent(), Money::from_dollars(2));
+        assert_eq!(parent.remaining_cost(), Some(Money::ZERO));
+        assert_eq!(child.remaining_cost(), Some(Money::ZERO));
+        assert!(matches!(
+            child.reserve(Money::from_dollars(1)),
+            Err(GrantCheckError::CostExhausted)
+        ));
+    }
+
+    #[test]
+    fn zero_estimate_cannot_continue_after_budget_exhaustion() {
+        let grant = Grant::issue(
+            GrantId::new(1),
+            PrincipalId::new(1),
+            Rights::INVOKE,
+            limits(Some(10), Some(Money::from_dollars(1)), 0),
+        );
+        let reservation = grant.reserve(Money::ZERO).unwrap();
+        reservation.settle(Money::from_dollars(1));
+        assert_eq!(grant.remaining_cost(), Some(Money::ZERO));
+        assert!(matches!(
+            grant.reserve(Money::ZERO),
+            Err(GrantCheckError::CostExhausted)
+        ));
+    }
+
+    #[test]
+    fn cost_accounting_saturates_instead_of_wrapping() {
+        let grant = Grant::issue(
+            GrantId::new(1),
+            PrincipalId::new(1),
+            Rights::INVOKE,
+            limits(Some(10), None, 0),
+        );
+        let reservation = grant
+            .reserve(Money {
+                micros: u64::MAX - 1,
+            })
+            .unwrap();
+        reservation.settle(Money {
+            micros: u64::MAX - 1,
+        });
+        let reservation = grant.reserve(Money { micros: 1 }).unwrap();
+        reservation.settle(Money { micros: u64::MAX });
+        assert_eq!(grant.cost_spent().micros, u64::MAX);
+    }
+
+    #[test]
+    fn release_after_saturation_cannot_reopen_budget() {
+        let grant = Grant::issue(
+            GrantId::new(1),
+            PrincipalId::new(1),
+            Rights::INVOKE,
+            limits(Some(10), Some(Money { micros: u64::MAX }), 0),
+        );
+        let first = grant.reserve(Money { micros: 1 }).unwrap();
+        let second = grant.reserve(Money { micros: 1 }).unwrap();
+        first.settle(Money { micros: u64::MAX });
+        second.release();
+
+        assert_eq!(grant.cost_spent().micros, u64::MAX);
+        assert_eq!(grant.remaining_cost(), Some(Money::ZERO));
+        assert!(matches!(
+            grant.reserve(Money { micros: 1 }),
+            Err(GrantCheckError::CostExhausted)
+        ));
+    }
+
+    #[test]
+    fn child_reservation_settles_at_every_ancestor() {
+        let parent = root(Rights::INVOKE | Rights::DELEGATE);
+        let mut request = req(Rights::INVOKE);
+        request.max_cost = Some(Money::from_dollars(2));
+        let child = parent.delegate(GrantId::new(2), request).unwrap();
+
+        let reservation = child.reserve(Money::from_dollars(1)).unwrap();
+        assert_eq!(parent.cost_spent(), Money::from_dollars(1));
+        assert_eq!(child.cost_spent(), Money::from_dollars(1));
+        reservation.settle(Money { micros: 500_000 });
+        assert_eq!(parent.cost_spent(), Money { micros: 500_000 });
+        assert_eq!(child.cost_spent(), Money { micros: 500_000 });
+    }
+
+    #[test]
+    fn concurrent_siblings_cannot_overspend_parent() {
+        let parent = Grant::issue(
+            GrantId::new(1),
+            PrincipalId::new(1),
+            Rights::INVOKE | Rights::DELEGATE,
+            limits(Some(100), Some(Money::from_dollars(3)), 3),
+        );
+        let mut first_request = req(Rights::INVOKE);
+        first_request.max_cost = Some(Money::from_dollars(3));
+        let first = parent.delegate(GrantId::new(2), first_request).unwrap();
+        let mut second_request = req(Rights::INVOKE);
+        second_request.max_cost = Some(Money::from_dollars(3));
+        let second = parent.delegate(GrantId::new(3), second_request).unwrap();
+
+        let reservations = Arc::new(Mutex::new(Vec::new()));
+        let handles: Vec<_> = (0..10)
+            .map(|index| {
+                let child = if index % 2 == 0 {
+                    first.clone()
+                } else {
+                    second.clone()
+                };
+                let reservations = reservations.clone();
+                std::thread::spawn(move || {
+                    if let Ok(reservation) = child.reserve(Money::from_dollars(1)) {
+                        reservations.lock().unwrap().push(reservation);
+                    }
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        assert_eq!(reservations.lock().unwrap().len(), 3);
+        assert_eq!(parent.cost_spent(), Money::from_dollars(3));
+    }
+
+    #[test]
+    fn omitted_limits_inherit_parent_remaining_budget_and_scopes() {
+        let parent = root(Rights::INVOKE | Rights::DELEGATE);
+        let reservation = parent.reserve(Money::from_dollars(2)).unwrap();
+        reservation.settle(Money::from_dollars(2));
+
+        let child = parent
+            .delegate(GrantId::new(2), req(Rights::INVOKE))
+            .unwrap();
+        assert_eq!(child.limits().max_calls, Some(9));
+        assert_eq!(child.limits().max_cost, Some(Money::from_dollars(3)));
+        assert_eq!(child.limits().scopes, parent.limits().scopes);
+    }
+
+    #[test]
+    fn unlimited_parent_allows_limited_child() {
+        let parent = Grant::issue(
+            GrantId::new(1),
+            PrincipalId::new(1),
+            Rights::INVOKE | Rights::DELEGATE,
+            limits(None, None, 3),
+        );
+        let mut request = req(Rights::INVOKE);
+        request.max_calls = Some(2);
+        request.max_cost = Some(Money::from_dollars(1));
+        let child = parent.delegate(GrantId::new(2), request).unwrap();
+        assert_eq!(child.limits().max_calls, Some(2));
+        assert_eq!(child.limits().max_cost, Some(Money::from_dollars(1)));
+    }
+
+    #[test]
+    fn property_constraint_cannot_be_dropped() {
+        let parent_schema: Schema = serde_json::from_value(serde_json::json!({
+            "type": "object",
+            "properties": {
+                "environment": {"type": "string", "enum": ["staging", "production"]}
+            },
+            "required": ["environment"]
+        }))
+        .unwrap();
+        let dropped: Schema = serde_json::from_value(serde_json::json!({
+            "type": "object",
+            "properties": {"environment": {"type": "string"}}
+        }))
+        .unwrap();
+        let parent = Grant::issue(
+            GrantId::new(1),
+            PrincipalId::new(1),
+            Rights::INVOKE | Rights::DELEGATE,
+            GrantLimits {
+                argument_schema: Some(parent_schema),
+                ..limits(Some(10), None, 3)
+            },
+        );
+        let mut request = req(Rights::INVOKE);
+        request.argument_schema = Some(dropped);
+        assert!(matches!(
+            parent.delegate(GrantId::new(2), request),
+            Err(AttenuationError::ArgumentSchemaEscalation)
+        ));
+    }
+
+    fn schema_parent(schema: Schema) -> Arc<Grant> {
+        Grant::issue(
+            GrantId::new(1),
+            PrincipalId::new(1),
+            Rights::INVOKE | Rights::DELEGATE,
+            GrantLimits {
+                argument_schema: Some(schema),
+                ..limits(Some(10), None, 3)
+            },
+        )
+    }
+
+    #[test]
+    fn schema_escalation_witnesses_are_rejected() {
+        let cases = [
+            (
+                "Draft-07 $ref overrides retained constraints",
+                serde_json::json!({
+                    "$schema": "http://json-schema.org/draft-07/schema#",
+                    "type": "object",
+                    "properties": {"environment": {"const": "staging"}},
+                    "required": ["environment"]
+                }),
+                serde_json::json!({
+                    "$schema": "http://json-schema.org/draft-07/schema#",
+                    "$ref": "#/definitions/anything",
+                    "definitions": {"anything": true},
+                    "type": "object",
+                    "properties": {"environment": {"const": "staging"}},
+                    "required": ["environment"]
+                }),
+                serde_json::json!({"environment": "production"}),
+            ),
+            (
+                "patternProperties bypass additionalProperties",
+                serde_json::json!({
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "type": "object",
+                    "additionalProperties": false
+                }),
+                serde_json::json!({
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "type": "object",
+                    "additionalProperties": false,
+                    "patternProperties": {".*": true}
+                }),
+                serde_json::json!({"privileged": true}),
+            ),
+            (
+                "prefixItems bypass items",
+                serde_json::json!({
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "type": "array",
+                    "items": false
+                }),
+                serde_json::json!({
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "type": "array",
+                    "items": false,
+                    "prefixItems": [true]
+                }),
+                serde_json::json!(["safe"]),
+            ),
+            (
+                "properties bypass unevaluatedProperties",
+                serde_json::json!({
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "type": "object",
+                    "unevaluatedProperties": false
+                }),
+                serde_json::json!({
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "type": "object",
+                    "properties": {"privileged": true},
+                    "unevaluatedProperties": false
+                }),
+                serde_json::json!({"privileged": true}),
+            ),
+            (
+                "items bypass unevaluatedItems",
+                serde_json::json!({
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "type": "array",
+                    "prefixItems": [{"const": "safe"}],
+                    "unevaluatedItems": false
+                }),
+                serde_json::json!({
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "type": "array",
+                    "prefixItems": [{"const": "safe"}],
+                    "items": true,
+                    "unevaluatedItems": false
+                }),
+                serde_json::json!(["safe", "privileged"]),
+            ),
+            (
+                "dynamic scope overrides retained tree",
+                serde_json::json!({
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "$id": "https://example.com/tree",
+                    "$ref": "list",
+                    "$defs": {
+                        "list": {
+                            "$id": "list",
+                            "$dynamicRef": "#T",
+                            "$defs": {
+                                "default": {"$dynamicAnchor": "T", "type": "object"}
+                            }
+                        }
+                    }
+                }),
+                serde_json::json!({
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "$id": "https://example.com/tree",
+                    "$dynamicAnchor": "T",
+                    "$ref": "list",
+                    "$defs": {
+                        "list": {
+                            "$id": "list",
+                            "$dynamicRef": "#T",
+                            "$defs": {
+                                "default": {"$dynamicAnchor": "T", "type": "object"}
+                            }
+                        }
+                    },
+                    "type": "number"
+                }),
+                serde_json::json!(42),
+            ),
+        ];
+
+        let mut unexpected_delegation_results = Vec::new();
+        for (index, (name, parent, child, witness)) in cases.into_iter().enumerate() {
+            let parent_validator = jsonschema::validator_for(&parent).unwrap();
+            let child_validator = jsonschema::validator_for(&child).unwrap();
+            assert!(
+                !parent_validator.is_valid(&witness),
+                "parent unexpectedly accepted witness for {name}"
+            );
+            assert!(
+                child_validator.is_valid(&witness),
+                "child unexpectedly rejected witness for {name}: {:?}",
+                child_validator.iter_errors(&witness).collect::<Vec<_>>()
+            );
+
+            let parent = schema_parent(serde_json::from_value(parent).unwrap());
+            let mut request = req(Rights::INVOKE);
+            request.argument_schema = Some(serde_json::from_value(child).unwrap());
+            let result = parent.delegate(GrantId::new(index as u64 + 2), request);
+            if !matches!(result, Err(AttenuationError::ArgumentSchemaEscalation)) {
+                unexpected_delegation_results.push(format!("{name}: {result:?}"));
+            }
+        }
+        assert!(
+            unexpected_delegation_results.is_empty(),
+            "unexpected delegation results: {unexpected_delegation_results:#?}"
+        );
+    }
+
+    #[test]
+    fn duplicate_reference_targets_are_rejected() {
+        let cases = [
+            (
+                "duplicate anchor",
+                serde_json::json!({
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "$defs": {
+                        "strict": {"$anchor": "A", "type": "string"}
+                    },
+                    "$ref": "#A"
+                }),
+                serde_json::json!({
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "$defs": {
+                        "strict": {"$anchor": "A", "type": "string"}
+                    },
+                    "$ref": "#A",
+                    "properties": {
+                        "shadow": {"$anchor": "A", "type": "number"}
+                    }
+                }),
+            ),
+            (
+                "duplicate ID",
+                serde_json::json!({
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "$defs": {
+                        "strict": {"$id": "https://example.com/strict", "type": "string"}
+                    },
+                    "$ref": "https://example.com/strict"
+                }),
+                serde_json::json!({
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "$defs": {
+                        "strict": {"$id": "https://example.com/strict", "type": "string"}
+                    },
+                    "$ref": "https://example.com/strict",
+                    "properties": {
+                        "shadow": {"$id": "https://example.com/strict", "type": "number"}
+                    }
+                }),
+            ),
+        ];
+
+        let mut unexpected_delegation_results = Vec::new();
+        for (index, (name, parent, child)) in cases.into_iter().enumerate() {
+            let witness = serde_json::json!(42);
+            let parent_validator = jsonschema::validator_for(&parent).unwrap();
+            let child_validator = jsonschema::validator_for(&child).unwrap();
+            assert!(
+                !parent_validator.is_valid(&witness),
+                "parent unexpectedly accepted witness for {name}"
+            );
+            assert!(
+                child_validator.is_valid(&witness),
+                "child unexpectedly rejected witness for {name}: {:?}",
+                child_validator.iter_errors(&witness).collect::<Vec<_>>()
+            );
+
+            let parent = schema_parent(serde_json::from_value(parent).unwrap());
+            let mut request = req(Rights::INVOKE);
+            request.argument_schema = Some(serde_json::from_value(child).unwrap());
+            let result = parent.delegate(GrantId::new(index as u64 + 2), request);
+            if !matches!(result, Err(AttenuationError::ArgumentSchemaEscalation)) {
+                unexpected_delegation_results.push(format!("{name}: {result:?}"));
+            }
+        }
+        assert!(
+            unexpected_delegation_results.is_empty(),
+            "unexpected delegation results: {unexpected_delegation_results:#?}"
+        );
+    }
+
+    #[test]
+    fn schema_keyword_lookalikes_do_not_block_safe_narrowing() {
+        let cases = [
+            (
+                "property name",
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "unevaluatedProperties": {
+                            "type": "string",
+                            "enum": ["staging", "production"]
+                        }
+                    }
+                }),
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "unevaluatedProperties": {
+                            "type": "string",
+                            "const": "staging"
+                        }
+                    }
+                }),
+            ),
+            (
+                "definition name",
+                serde_json::json!({
+                    "$defs": {"unevaluatedItems": {"type": "string"}},
+                    "type": "object",
+                    "properties": {
+                        "environment": {"type": "string", "enum": ["staging", "production"]}
+                    }
+                }),
+                serde_json::json!({
+                    "$defs": {"unevaluatedItems": {"type": "string"}},
+                    "type": "object",
+                    "properties": {
+                        "environment": {"type": "string", "const": "staging"}
+                    }
+                }),
+            ),
+            (
+                "const instance data",
+                serde_json::json!({"const": {"$dynamicRef": "staging"}}),
+                serde_json::json!({"enum": [{"$dynamicRef": "staging"}]}),
+            ),
+            (
+                "enum instance data",
+                serde_json::json!({
+                    "enum": [
+                        {"$recursiveRef": "staging"},
+                        {"$recursiveRef": "production"}
+                    ]
+                }),
+                serde_json::json!({"const": {"$recursiveRef": "staging"}}),
+            ),
+        ];
+
+        let mut rejections = Vec::new();
+        for (index, (name, parent, child)) in cases.into_iter().enumerate() {
+            let parent = schema_parent(serde_json::from_value(parent).unwrap());
+            let mut request = req(Rights::INVOKE);
+            request.argument_schema = Some(serde_json::from_value(child).unwrap());
+            if let Err(error) = parent.delegate(GrantId::new(index as u64 + 2), request) {
+                rejections.push(format!("{name}: {error:?}"));
+            }
+        }
+        assert!(
+            rejections.is_empty(),
+            "safe narrowing rejected: {rejections:#?}"
+        );
+    }
+
+    #[test]
+    fn false_schema_narrows_parent_with_unevaluated_keywords() {
+        let parent = schema_parent(
+            serde_json::from_value(serde_json::json!({
+                "type": "object",
+                "properties": {"environment": {"const": "staging"}},
+                "unevaluatedProperties": false
+            }))
+            .unwrap(),
+        );
+        let mut request = req(Rights::INVOKE);
+        request.argument_schema =
+            Some(serde_json::from_value(serde_json::Value::Bool(false)).unwrap());
+        assert!(parent.delegate(GrantId::new(2), request).is_ok());
+    }
+
+    #[test]
+    fn empty_required_does_not_hide_other_constraints() {
+        let parent = schema_parent(
+            serde_json::from_value(serde_json::json!({
+                "type": "object",
+                "required": [],
+                "minProperties": 1
+            }))
+            .unwrap(),
+        );
+        let mut request = req(Rights::INVOKE);
+        request.argument_schema =
+            Some(serde_json::from_value(serde_json::json!({"type": "object"})).unwrap());
+        assert!(matches!(
+            parent.delegate(GrantId::new(2), request),
+            Err(AttenuationError::ArgumentSchemaEscalation)
+        ));
+    }
+
+    #[test]
+    fn empty_properties_does_not_hide_additional_property_constraints() {
+        let parent = schema_parent(
+            serde_json::from_value(serde_json::json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }))
+            .unwrap(),
+        );
+        let mut request = req(Rights::INVOKE);
+        request.argument_schema =
+            Some(serde_json::from_value(serde_json::json!({"type": "object"})).unwrap());
+        assert!(matches!(
+            parent.delegate(GrantId::new(2), request),
+            Err(AttenuationError::ArgumentSchemaEscalation)
+        ));
+    }
+
+    #[test]
+    fn schema_valued_additional_properties_cannot_be_dropped_or_widened() {
+        let parent_schema: Schema = serde_json::from_value(serde_json::json!({
+            "type": "object",
+            "additionalProperties": {"type": "string"}
+        }))
+        .unwrap();
+        let parent = schema_parent(parent_schema.clone());
+        let invalid_children = [
+            serde_json::json!({"type": "object"}),
+            serde_json::json!({"type": "object", "additionalProperties": true}),
+            serde_json::json!({
+                "type": "object",
+                "additionalProperties": {"type": ["string", "number"]}
+            }),
+            serde_json::json!({
+                "type": "object",
+                "properties": {"count": {"type": "number"}},
+                "additionalProperties": {"type": "string"}
+            }),
+        ];
+        for (index, child) in invalid_children.into_iter().enumerate() {
+            let mut request = req(Rights::INVOKE);
+            request.argument_schema = Some(serde_json::from_value(child).unwrap());
+            assert!(matches!(
+                parent.delegate(GrantId::new(index as u64 + 2), request),
+                Err(AttenuationError::ArgumentSchemaEscalation)
+            ));
+        }
+
+        let mut exact = req(Rights::INVOKE);
+        exact.argument_schema = Some(parent_schema);
+        assert!(parent.delegate(GrantId::new(20), exact).is_ok());
+        let mut no_additional = req(Rights::INVOKE);
+        no_additional.argument_schema = Some(
+            serde_json::from_value(serde_json::json!({
+                "type": "object",
+                "additionalProperties": false
+            }))
+            .unwrap(),
+        );
+        assert!(parent.delegate(GrantId::new(21), no_additional).is_ok());
+    }
+
+    #[test]
+    fn false_parent_schema_cannot_become_true() {
+        let parent = schema_parent(serde_json::from_value(serde_json::Value::Bool(false)).unwrap());
+        let mut request = req(Rights::INVOKE);
+        request.argument_schema =
+            Some(serde_json::from_value(serde_json::Value::Bool(true)).unwrap());
+        assert!(matches!(
+            parent.delegate(GrantId::new(2), request),
+            Err(AttenuationError::ArgumentSchemaEscalation)
+        ));
+
+        let parent = schema_parent(
+            serde_json::from_value(serde_json::json!({
+                "type": "object",
+                "properties": {"payload": false}
+            }))
+            .unwrap(),
+        );
+        let mut request = req(Rights::INVOKE);
+        request.argument_schema = Some(
+            serde_json::from_value(serde_json::json!({
+                "type": "object",
+                "properties": {"payload": true}
+            }))
+            .unwrap(),
+        );
+        assert!(matches!(
+            parent.delegate(GrantId::new(2), request),
+            Err(AttenuationError::ArgumentSchemaEscalation)
+        ));
+    }
+
+    #[test]
+    fn schema_dialect_and_identity_cannot_change() {
+        let parent_schema: Schema = serde_json::from_value(serde_json::json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$id": "https://example.com/request",
+            "type": "array",
+            "prefixItems": [{"type": "string"}]
+        }))
+        .unwrap();
+        let parent = schema_parent(parent_schema.clone());
+        let changed_dialect = serde_json::json!({
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "$id": "https://example.com/request",
+            "type": "array",
+            "prefixItems": [{"type": "string"}]
+        });
+        let changed_identity = serde_json::json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$id": "https://example.com/other",
+            "type": "array",
+            "prefixItems": [{"type": "string"}]
+        });
+        for (index, child) in [changed_dialect, changed_identity].into_iter().enumerate() {
+            let mut request = req(Rights::INVOKE);
+            request.argument_schema = Some(serde_json::from_value(child).unwrap());
+            assert!(matches!(
+                parent.delegate(GrantId::new(index as u64 + 2), request),
+                Err(AttenuationError::ArgumentSchemaEscalation)
+            ));
+        }
+
+        let mut exact = req(Rights::INVOKE);
+        exact.argument_schema = Some(parent_schema);
+        assert!(parent.delegate(GrantId::new(10), exact).is_ok());
     }
 }

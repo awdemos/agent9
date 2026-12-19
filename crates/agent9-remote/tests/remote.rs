@@ -48,7 +48,7 @@ async fn remote_invoke_through_broker() {
     let ns = NamespaceBuilder::new(TaskId::new(1), None)
         .mount_capability(
             "/task/tools/deploy",
-            ControlPlane::new(&broker).mint(target, g.clone()),
+            ControlPlane::new(&broker).issue_cap(target, g.clone(), TaskId::new(1)),
         )
         .unwrap()
         .build();
@@ -63,7 +63,7 @@ async fn remote_invoke_through_broker() {
         "environment": "staging",
         "idempotency_key": "r1",
     });
-    let digest = Broker::request_digest("0.1.0", &args);
+    let digest = Broker::request_digest(agent9_types::CapabilityId::new(7), "0.1.0", &args);
     let err = broker
         .invoke(&token, TaskId::new(1), args.clone())
         .await
@@ -73,14 +73,17 @@ async fn remote_invoke_through_broker() {
         "{err}"
     );
 
-    ControlPlane::new(&broker).grant_approval(
-        g.principal(),
-        vec![g.id()],
-        "0.1.0".into(),
-        digest,
-        std::time::Duration::from_secs(60),
-        PrincipalId::new(99),
-    );
+    broker
+        .grant_approval(
+            g.principal(),
+            vec![g.id()],
+            agent9_types::CapabilityId::new(7),
+            "0.1.0".into(),
+            digest,
+            std::time::Duration::from_secs(60),
+            PrincipalId::new(99),
+        )
+        .unwrap();
     let out = broker.invoke(&token, TaskId::new(1), args).await.unwrap();
     assert_eq!(out.value["deployed"], "billing-api");
     assert_eq!(out.value["revision"], "rev-staging");
@@ -99,7 +102,7 @@ async fn crash_after_commit_is_unknown_and_reconciles() {
     let target = broker.register(remote);
     let g = ControlPlane::new(&broker).issue_grant(PrincipalId::new(1), Rights::INVOKE, limits());
     let token = *ControlPlane::new(&broker)
-        .mint(target, g.clone())
+        .issue_cap(target, g.clone(), TaskId::new(1))
         .token_bytes();
 
     let args = serde_json::json!({
@@ -107,14 +110,17 @@ async fn crash_after_commit_is_unknown_and_reconciles() {
         "environment": "production",
         "idempotency_key": "crash-1",
     });
-    ControlPlane::new(&broker).grant_approval(
-        g.principal(),
-        vec![g.id()],
-        "0.1.0".into(),
-        Broker::request_digest("0.1.0", &args),
-        std::time::Duration::from_secs(60),
-        PrincipalId::new(99),
-    );
+    broker
+        .grant_approval(
+            g.principal(),
+            vec![g.id()],
+            agent9_types::CapabilityId::new(8),
+            "0.1.0".into(),
+            Broker::request_digest(agent9_types::CapabilityId::new(8), "0.1.0", &args),
+            std::time::Duration::from_secs(60),
+            PrincipalId::new(99),
+        )
+        .unwrap();
     let err = broker
         .invoke(&token, TaskId::new(1), args.clone())
         .await
@@ -191,7 +197,9 @@ async fn remote_progress_streams() {
     let broker = Arc::new(Broker::new(events.clone(), ArtifactStore::new()));
     let target = broker.register(remote);
     let g = ControlPlane::new(&broker).issue_grant(PrincipalId::new(1), Rights::INVOKE, limits());
-    let token = *ControlPlane::new(&broker).mint(target, g).token_bytes();
+    let token = *ControlPlane::new(&broker)
+        .issue_cap(target, g, TaskId::new(1))
+        .token_bytes();
     let out = broker
         .invoke(&token, TaskId::new(1), serde_json::json!({"times": 3}))
         .await

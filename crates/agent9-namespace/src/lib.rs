@@ -20,16 +20,18 @@ pub struct Cap {
     token: [u8; 32],
     target: TargetId,
     grant: Arc<Grant>,
+    task: agent9_types::TaskId,
 }
 
 impl Cap {
-    pub fn new(target: TargetId, grant: Arc<Grant>) -> Cap {
+    pub fn new(target: TargetId, grant: Arc<Grant>, task: agent9_types::TaskId) -> Cap {
         let mut token = [0u8; 32];
         rand::rng().fill_bytes(&mut token);
         Cap {
             token,
             target,
             grant,
+            task,
         }
     }
 
@@ -37,7 +39,11 @@ impl Cap {
         self.target
     }
 
-    pub fn grant(&self) -> &Grant {
+    pub fn task(&self) -> agent9_types::TaskId {
+        self.task
+    }
+
+    pub fn grant(&self) -> &Arc<Grant> {
         &self.grant
     }
 
@@ -90,11 +96,16 @@ impl std::fmt::Debug for Mount {
 /// generation; mutation happens only through `NamespaceBuilder`.
 #[derive(Clone, Debug)]
 pub struct NamespaceSnapshot {
+    task: agent9_types::TaskId,
     generation: u64,
     mounts: Arc<BTreeMap<AgentPath, Mount>>,
 }
 
 impl NamespaceSnapshot {
+    pub fn task(&self) -> agent9_types::TaskId {
+        self.task
+    }
+
     pub fn generation(&self) -> u64 {
         self.generation
     }
@@ -131,6 +142,11 @@ pub enum NamespaceError {
     MissingMountRight,
     #[error("grant lacks INVOKE right for capability mount")]
     MissingInvokeRight,
+    #[error("capability task mismatch: expected {expected}, actual {actual}")]
+    TaskMismatch {
+        expected: agent9_types::TaskId,
+        actual: agent9_types::TaskId,
+    },
     #[error("invalid path: {0}")]
     InvalidPath(String),
 }
@@ -151,9 +167,11 @@ pub struct NamespaceBuilder {
 }
 
 impl NamespaceBuilder {
+    /// Creates a root builder for `task`, or preserves the base snapshot's
+    /// task while constructing its next generation.
     pub fn new(task: agent9_types::TaskId, base: Option<&NamespaceSnapshot>) -> NamespaceBuilder {
         NamespaceBuilder {
-            task,
+            task: base.map_or(task, |b| b.task),
             generation: base.map_or(1, |b| b.generation + 1),
             mounts: base.map(|b| (*b.mounts).clone()).unwrap_or_default(),
         }
@@ -177,6 +195,12 @@ impl NamespaceBuilder {
         let path = AgentPath::parse(path)?;
         if !cap.grant().rights().contains(Rights::INVOKE) {
             return Err(NamespaceError::MissingInvokeRight);
+        }
+        if cap.task() != self.task {
+            return Err(NamespaceError::TaskMismatch {
+                expected: self.task,
+                actual: cap.task(),
+            });
         }
         self.insert(path, Mount::Capability(cap))
     }
@@ -205,13 +229,14 @@ impl NamespaceBuilder {
 
     pub fn build(self) -> Arc<NamespaceSnapshot> {
         Arc::new(NamespaceSnapshot {
+            task: self.task,
             generation: self.generation,
             mounts: Arc::new(self.mounts),
         })
     }
 }
 
-/// Registry mapping live capability tokens to their (target, grant) pairs.
+/// Registry mapping live capability tokens to their target, grant, and task.
 /// The broker resolves IPC tokens through this; agents never see it.
 #[derive(Default)]
 pub struct CapRegistry {
@@ -295,6 +320,33 @@ mod tests {
     }
 
     #[test]
+    fn next_generation_preserves_base_task_and_capabilities() {
+        let task = agent9_types::TaskId::new(1);
+        let g = grant(Rights::INVOKE);
+        let first = Cap::new(TargetId::new(1), g.clone(), task);
+        let base = NamespaceBuilder::new(task, None)
+            .mount_capability("/task/tools/first", first)
+            .unwrap()
+            .build();
+        let second = Cap::new(TargetId::new(2), g, task);
+
+        let builder = NamespaceBuilder::new(agent9_types::TaskId::new(2), Some(&base));
+        assert_eq!(builder.task(), task);
+        let next = builder
+            .mount_capability("/task/tools/second", second)
+            .unwrap()
+            .build();
+        assert_eq!(next.task(), task);
+        assert_eq!(next.generation(), 2);
+        for path in ["/task/tools/first", "/task/tools/second"] {
+            assert!(matches!(
+                next.resolve(&AgentPath::parse(path).unwrap()),
+                Some(Mount::Capability(cap)) if cap.task() == task
+            ));
+        }
+    }
+
+    #[test]
     fn duplicate_mount_rejected() {
         let task = agent9_types::TaskId::new(1);
         let g = grant(Rights::READ);
@@ -311,7 +363,7 @@ mod tests {
     fn capability_mount_requires_invoke_right() {
         let task = agent9_types::TaskId::new(1);
         let g = grant(Rights::READ); // no INVOKE
-        let cap = Cap::new(TargetId::new(1), g);
+        let cap = Cap::new(TargetId::new(1), g, task);
         let err = NamespaceBuilder::new(task, None)
             .mount_capability("/task/tools/x", cap)
             .unwrap_err();
@@ -319,10 +371,26 @@ mod tests {
     }
 
     #[test]
+    fn capability_mount_rejects_task_mismatch() {
+        let g = grant(Rights::INVOKE);
+        let cap = Cap::new(TargetId::new(1), g, agent9_types::TaskId::new(1));
+        let err = NamespaceBuilder::new(agent9_types::TaskId::new(2), None)
+            .mount_capability("/task/tools/x", cap)
+            .unwrap_err();
+        assert_eq!(
+            err,
+            NamespaceError::TaskMismatch {
+                expected: agent9_types::TaskId::new(2),
+                actual: agent9_types::TaskId::new(1),
+            }
+        );
+    }
+
+    #[test]
     fn unmount_creates_new_generation_without_touching_old() {
         let task = agent9_types::TaskId::new(1);
         let g = grant(Rights::READ | Rights::INVOKE);
-        let cap = Cap::new(TargetId::new(1), g.clone());
+        let cap = Cap::new(TargetId::new(1), g.clone(), task);
         let v1 = NamespaceBuilder::new(task, None)
             .mount_resource("/task/goal", ResourceId::new(1), g.clone())
             .unwrap()
@@ -357,7 +425,7 @@ mod tests {
     fn cap_registry_roundtrip() {
         let reg = CapRegistry::new();
         let g = grant(Rights::INVOKE);
-        let cap = Cap::new(TargetId::new(7), g);
+        let cap = Cap::new(TargetId::new(7), g, agent9_types::TaskId::new(1));
         let token = *cap.token_bytes();
         reg.register(cap);
         let (resolved, target) = reg.resolve(&token).unwrap();
