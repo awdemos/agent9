@@ -33,7 +33,7 @@ impl SqliteStore {
             fs::create_dir_all(parent)?;
         }
 
-        let connection = Connection::open_with_flags(
+        let mut connection = Connection::open_with_flags(
             path,
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
         )
@@ -53,7 +53,7 @@ impl SqliteStore {
                  );",
             )
             .map_err(map_open_error)?;
-        initialize_schema(&connection).map_err(map_store_open_error)?;
+        initialize_schema(&mut connection).map_err(map_store_open_error)?;
 
         Ok(Arc::new(Self {
             connection: Mutex::new(connection),
@@ -157,7 +157,7 @@ impl Store for SqliteStore {
     }
 }
 
-fn initialize_schema(connection: &Connection) -> Result<(), StoreError> {
+fn initialize_schema(connection: &mut Connection) -> Result<(), StoreError> {
     let stored = connection
         .query_row(
             "SELECT value FROM records WHERE namespace = ?1 AND key = ?2",
@@ -176,7 +176,8 @@ fn initialize_schema(connection: &Connection) -> Result<(), StoreError> {
                 "missing schema version metadata".into(),
             ));
         }
-        connection.execute(
+        let transaction = connection.transaction()?;
+        transaction.execute(
             "INSERT INTO records (namespace, key, value) VALUES (?1, ?2, ?3)",
             params![
                 Namespace::Meta as i64,
@@ -184,7 +185,7 @@ fn initialize_schema(connection: &Connection) -> Result<(), StoreError> {
                 SCHEMA_VERSION.to_be_bytes().as_slice()
             ],
         )?;
-        connection.execute(
+        transaction.execute(
             "INSERT INTO records (namespace, key, value) VALUES (?1, ?2, ?3)",
             params![
                 Namespace::Meta as i64,
@@ -192,6 +193,7 @@ fn initialize_schema(connection: &Connection) -> Result<(), StoreError> {
                 0_u64.to_be_bytes().as_slice()
             ],
         )?;
+        transaction.commit()?;
         return Ok(());
     };
 
@@ -209,9 +211,13 @@ fn initialize_schema(connection: &Connection) -> Result<(), StoreError> {
             |row| row.get::<_, Vec<u8>>(0),
         )
         .optional()?;
-    if next_id.is_none() {
+    let Some(next_id) = next_id else {
         return Err(StoreError::InvalidRecord("missing next_id metadata".into()));
-    }
+    };
+    let bytes: [u8; 8] = next_id
+        .try_into()
+        .map_err(|_| StoreError::InvalidRecord("invalid next_id metadata length".into()))?;
+    let _ = u64::from_be_bytes(bytes);
     Ok(())
 }
 

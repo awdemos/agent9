@@ -107,6 +107,106 @@ fn second_live_writer_is_rejected() {
 }
 
 #[test]
+fn failed_new_store_initialization_rolls_back_all_metadata() {
+    let database = TestDatabase::new("atomic-metadata-initialization");
+    let connection = Connection::open(database.path()).unwrap();
+    connection
+        .execute_batch(
+            "CREATE TABLE records (
+                 namespace INTEGER NOT NULL,
+                 key BLOB NOT NULL,
+                 value BLOB NOT NULL,
+                 PRIMARY KEY (namespace, key)
+             );
+             CREATE TRIGGER fail_next_id_insert
+             BEFORE INSERT ON records
+             WHEN NEW.key = X'6e6578745f6964'
+             BEGIN
+                 SELECT RAISE(ABORT, 'injected next_id failure');
+             END;",
+        )
+        .unwrap();
+    drop(connection);
+
+    let error = SqliteStore::open(database.path()).unwrap_err();
+    assert!(
+        matches!(error, StoreError::Sqlite(_)),
+        "unexpected error: {error:?}"
+    );
+
+    let connection = Connection::open(database.path()).unwrap();
+    let record_count: i64 = connection
+        .query_row("SELECT COUNT(*) FROM records", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(record_count, 0, "metadata initialization must roll back");
+    connection
+        .execute("DROP TRIGGER fail_next_id_insert", [])
+        .unwrap();
+    drop(connection);
+
+    let reopened = SqliteStore::open(database.path()).unwrap();
+    assert_eq!(
+        reopened.read(Namespace::Meta, b"schema_version").unwrap(),
+        Some(1_u64.to_be_bytes().to_vec())
+    );
+    assert_eq!(
+        reopened.read(Namespace::Meta, b"next_id").unwrap(),
+        Some(0_u64.to_be_bytes().to_vec())
+    );
+}
+
+#[test]
+fn malformed_next_id_on_reopen_is_rejected_without_recovery_mutation() {
+    let database = TestDatabase::new("malformed-next-id-reopen");
+    let store = SqliteStore::open(database.path()).unwrap();
+    let mut batch = WriteBatch::new();
+    batch.put(
+        Namespace::Invocations,
+        b"invocation".to_vec(),
+        b"pending".to_vec(),
+    );
+    batch.put(
+        Namespace::Events,
+        0_u64.to_be_bytes().to_vec(),
+        b"logged".to_vec(),
+    );
+    batch.put(Namespace::Meta, b"next_id".to_vec(), vec![1, 2, 3]);
+    store.commit(batch).unwrap();
+    drop(store);
+
+    let error = SqliteStore::open(database.path()).unwrap_err();
+
+    assert!(
+        matches!(&error, StoreError::InvalidRecord(message) if message == "invalid next_id metadata length"),
+        "unexpected error: {error:?}"
+    );
+    let connection = Connection::open(database.path()).unwrap();
+    let event_key = 0_u64.to_be_bytes();
+    for (namespace, key, expected) in [
+        (
+            Namespace::Invocations,
+            b"invocation".as_slice(),
+            b"pending".as_slice(),
+        ),
+        (
+            Namespace::Events,
+            event_key.as_slice(),
+            b"logged".as_slice(),
+        ),
+        (Namespace::Meta, b"next_id".as_slice(), &[1, 2, 3]),
+    ] {
+        let stored: Vec<u8> = connection
+            .query_row(
+                "SELECT value FROM records WHERE namespace = ?1 AND key = ?2",
+                params![namespace as i64, key],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored, expected);
+    }
+}
+
+#[test]
 fn missing_next_id_on_reopen_is_rejected_without_reinitialization() {
     let database = TestDatabase::new("missing-next-id-reopen");
     let store = SqliteStore::open(database.path()).unwrap();
