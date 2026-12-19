@@ -793,7 +793,143 @@ fn narrowing_ok(parent: &serde_json::Value, child: &serde_json::Value) -> bool {
     if schema_tree_contains(parent, REQUIRES_EQUALITY) {
         return false;
     }
+    const CONTAINS_KEYWORDS: &[&str] = &["contains", "minContains", "maxContains"];
+    if schema_tree_contains(parent, CONTAINS_KEYWORDS)
+        && !schema_tree_preserves_keywords(parent, child, CONTAINS_KEYWORDS)
+    {
+        return false;
+    }
+    const CONTENT_KEYWORDS: &[&str] = &["contentEncoding", "contentMediaType"];
+    let draft_07 = parent
+        .get("$schema")
+        .and_then(|value| value.as_str())
+        .is_some_and(|uri| {
+            let uri = uri.trim_end_matches('#');
+            uri == "http://json-schema.org/draft-07/schema"
+                || uri == "https://json-schema.org/draft-07/schema"
+        });
+    if draft_07
+        && schema_tree_contains(parent, CONTENT_KEYWORDS)
+        && !schema_tree_preserves_keywords(parent, child, CONTENT_KEYWORDS)
+    {
+        return false;
+    }
     subschema_narrows(parent, child)
+}
+
+fn schema_tree_preserves_keywords(
+    parent: &serde_json::Value,
+    child: &serde_json::Value,
+    keywords: &[&str],
+) -> bool {
+    if parent == child || child == &serde_json::Value::Bool(false) {
+        return true;
+    }
+    let Some(parent) = parent.as_object() else {
+        return true;
+    };
+    let Some(child) = child.as_object() else {
+        return false;
+    };
+    if keywords
+        .iter()
+        .any(|key| parent.get(*key) != child.get(*key))
+    {
+        return false;
+    }
+    parent.iter().all(|(key, parent_value)| {
+        let child_value = child.get(key);
+        match key.as_str() {
+            "$defs" | "definitions" | "properties" | "patternProperties" | "dependentSchemas" => {
+                let Some(parent_schemas) = parent_value.as_object() else {
+                    return true;
+                };
+                child_value
+                    .and_then(|value| value.as_object())
+                    .is_some_and(|child_schemas| {
+                        parent_schemas.iter().all(|(name, parent_schema)| {
+                            child_schemas.get(name).is_some_and(|child_schema| {
+                                schema_tree_preserves_keywords(
+                                    parent_schema,
+                                    child_schema,
+                                    keywords,
+                                )
+                            })
+                        })
+                    })
+            }
+            "dependencies" => {
+                let Some(parent_dependencies) = parent_value.as_object() else {
+                    return true;
+                };
+                child_value
+                    .and_then(|value| value.as_object())
+                    .is_some_and(|child_dependencies| {
+                        parent_dependencies.iter().all(|(name, parent_dependency)| {
+                            if !parent_dependency.is_object() && !parent_dependency.is_boolean() {
+                                return true;
+                            }
+                            child_dependencies
+                                .get(name)
+                                .is_some_and(|child_dependency| {
+                                    schema_tree_preserves_keywords(
+                                        parent_dependency,
+                                        child_dependency,
+                                        keywords,
+                                    )
+                                })
+                        })
+                    })
+            }
+            "allOf" | "anyOf" | "oneOf" | "prefixItems" => {
+                let Some(parent_schemas) = parent_value.as_array() else {
+                    return true;
+                };
+                child_value
+                    .and_then(|value| value.as_array())
+                    .is_some_and(|child_schemas| {
+                        parent_schemas.len() == child_schemas.len()
+                            && parent_schemas
+                                .iter()
+                                .zip(child_schemas)
+                                .all(|(parent, child)| {
+                                    schema_tree_preserves_keywords(parent, child, keywords)
+                                })
+                    })
+            }
+            "items" => match parent_value {
+                serde_json::Value::Array(parent_schemas) => child_value
+                    .and_then(|value| value.as_array())
+                    .is_some_and(|child_schemas| {
+                        parent_schemas.len() == child_schemas.len()
+                            && parent_schemas
+                                .iter()
+                                .zip(child_schemas)
+                                .all(|(parent, child)| {
+                                    schema_tree_preserves_keywords(parent, child, keywords)
+                                })
+                    }),
+                serde_json::Value::Object(_) | serde_json::Value::Bool(_) => child_value
+                    .is_some_and(|child| {
+                        schema_tree_preserves_keywords(parent_value, child, keywords)
+                    }),
+                _ => true,
+            },
+            "additionalItems"
+            | "additionalProperties"
+            | "contains"
+            | "contentSchema"
+            | "else"
+            | "if"
+            | "not"
+            | "propertyNames"
+            | "then"
+            | "unevaluatedItems"
+            | "unevaluatedProperties" => child_value
+                .is_some_and(|child| schema_tree_preserves_keywords(parent_value, child, keywords)),
+            _ => true,
+        }
+    })
 }
 
 fn schema_tree_contains(schema: &serde_json::Value, keywords: &[&str]) -> bool {
@@ -2353,6 +2489,34 @@ mod tests {
                     "unevaluatedItems": false
                 }),
                 serde_json::json!(["safe", "privileged"]),
+            ),
+            (
+                "minContains bypasses contains",
+                serde_json::json!({
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "type": "array",
+                    "contains": {"const": "staging"}
+                }),
+                serde_json::json!({
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "type": "array",
+                    "contains": {"const": "staging"},
+                    "minContains": 0
+                }),
+                serde_json::json!(["production"]),
+            ),
+            (
+                "contentEncoding changes contentMediaType validation",
+                serde_json::json!({
+                    "$schema": "http://json-schema.org/draft-07/schema#",
+                    "contentMediaType": "application/json"
+                }),
+                serde_json::json!({
+                    "$schema": "http://json-schema.org/draft-07/schema#",
+                    "contentMediaType": "application/json",
+                    "contentEncoding": "base64"
+                }),
+                serde_json::json!("bnVsbA=="),
             ),
             (
                 "dynamic scope overrides retained tree",

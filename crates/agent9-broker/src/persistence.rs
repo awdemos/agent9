@@ -10,7 +10,7 @@ use agent9_types::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -181,10 +181,22 @@ pub(crate) fn load_providers(
     store: &Arc<dyn Store>,
 ) -> Result<HashMap<TargetId, Arc<Descriptor>>, BrokerError> {
     let mut providers = HashMap::new();
+    let mut identities = HashSet::new();
     for (key, value) in store.entries(Namespace::Providers)? {
         let record: ProviderRecord = serde_json::from_slice(&value).map_err(StoreError::from)?;
         if key != record.target.get().to_be_bytes() {
             return Err(invalid_record("provider key mismatch"));
+        }
+        crate::validate_descriptor_input_schema(&record.descriptor)
+            .map_err(|error| invalid_record(&format!("invalid provider descriptor: {error}")))?;
+        crate::validate_descriptor_output_schema(&record.descriptor)
+            .map_err(|error| invalid_record(&format!("invalid provider descriptor: {error}")))?;
+        let identity = (record.descriptor.id, record.descriptor.version.clone());
+        if !identities.insert(identity) {
+            return Err(invalid_record(&format!(
+                "duplicate provider identity: {:?} version {}",
+                record.descriptor.id, record.descriptor.version
+            )));
         }
         providers.insert(record.target, Arc::new(record.descriptor));
     }

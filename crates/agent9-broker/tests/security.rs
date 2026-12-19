@@ -332,6 +332,315 @@ impl agent9_capability::Capability for CountingProvider {
 }
 
 #[tokio::test]
+async fn scoped_invocation_requires_covered_resources() {
+    let b = broker();
+    let cp = ControlPlane::new(&b);
+    let mut provider = CountingProvider::new(
+        b.ids().capability().unwrap(),
+        "scoped-resources",
+        agent9_types::ApprovalRequirement::Never,
+        agent9_types::IdempotencySemantics::None,
+    );
+    Arc::get_mut(&mut provider.descriptor)
+        .expect("descriptor is uniquely owned")
+        .effects
+        .external_side_effects = true;
+    let calls = provider.calls.clone();
+    let target = b.register(Arc::new(provider)).unwrap();
+    let parent = cp
+        .issue_grant(
+            PrincipalId::new(1),
+            Rights::INVOKE | Rights::DELEGATE,
+            GrantLimits {
+                scopes: vec![agent9_types::ResourcePattern::parse("/repo/**").unwrap()],
+                ..limits(Some(100), Some(Money::from_dollars(5)), 3)
+            },
+        )
+        .unwrap();
+    let child = cp
+        .delegate(
+            &parent,
+            DelegationRequest {
+                principal: PrincipalId::new(2),
+                rights: Rights::INVOKE,
+                expires_at: in_seconds(60),
+                scopes: vec![agent9_types::ResourcePattern::parse("/repo/staging/**").unwrap()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let token = *cp
+        .issue_cap(target, child.clone(), TaskId::new(1))
+        .unwrap()
+        .token_bytes();
+
+    let allowed = serde_json::json!({"resources": ["/repo/staging/config"]});
+    b.invoke(&token, TaskId::new(1), allowed)
+        .await
+        .expect("covered resource binding invokes the provider");
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(child.calls_used(), 1);
+
+    let denied = [
+        serde_json::json!({"resources": ["/repo/production/config"]}),
+        serde_json::json!({}),
+        serde_json::json!({"resources": null}),
+        serde_json::json!({"resources": "/repo/staging/config"}),
+        serde_json::json!({"resources": [42]}),
+        serde_json::json!({"resources": ["repo/staging/config"]}),
+        serde_json::json!({"resources": ["/repo/staging/*"]}),
+        serde_json::json!({"resources": ["/repo/staging/../production/config"]}),
+        serde_json::json!({"resources": []}),
+        serde_json::json!({"resources": [""]}),
+    ];
+    for args in denied {
+        let error = b
+            .invoke(&token, TaskId::new(1), args.clone())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, BrokerError::Denied(ref reason) if reason.contains("resource")),
+            "binding {args} produced {error}"
+        );
+    }
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(child.calls_used(), 1);
+    assert_eq!(parent.calls_used(), 1);
+
+    let unscoped = root_grant(&b, Rights::INVOKE);
+    let unscoped_token = *cp
+        .issue_cap(target, unscoped, TaskId::new(1))
+        .unwrap()
+        .token_bytes();
+    b.invoke(&unscoped_token, TaskId::new(1), serde_json::json!({}))
+        .await
+        .expect("unscoped side-effecting invocation retains existing behavior");
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn descriptor_input_schema_is_enforced() {
+    let b = broker();
+    let cp = ControlPlane::new(&b);
+    let mut provider = CountingProvider::new(
+        b.ids().capability().unwrap(),
+        "descriptor-input",
+        agent9_types::ApprovalRequirement::Never,
+        agent9_types::IdempotencySemantics::None,
+    )
+    .with_costs(Money::from_dollars(1), Money::from_dollars(1));
+    Arc::get_mut(&mut provider.descriptor)
+        .expect("descriptor is uniquely owned")
+        .input_schema = serde_json::from_value(serde_json::json!({
+        "type": "object",
+        "properties": {"message": {"const": "allowed"}},
+        "required": ["message"],
+        "additionalProperties": false
+    }))
+    .unwrap();
+    let calls = provider.calls.clone();
+    let target = b.register(Arc::new(provider)).unwrap();
+    let grant = root_grant(&b, Rights::INVOKE);
+    let token = *cp
+        .issue_cap(target, grant.clone(), TaskId::new(1))
+        .unwrap()
+        .token_bytes();
+    let event_start = b.events().len();
+
+    let error = b
+        .invoke(
+            &token,
+            TaskId::new(1),
+            serde_json::json!({"message": "forbidden"}),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, BrokerError::Denied(ref reason) if reason.contains("provider input schema")),
+        "{error}"
+    );
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(grant.calls_used(), 0);
+    assert_eq!(grant.cost_spent(), Money::ZERO);
+    let entries = b.events().entries();
+    let events = &entries[event_start..];
+    let invocation = events
+        .iter()
+        .find_map(|entry| match &entry.event {
+            Event::CapabilityRequested { invocation, .. } => Some(*invocation),
+            _ => None,
+        })
+        .expect("descriptor input denial has request lineage");
+    assert!(events.iter().any(|entry| matches!(
+        &entry.event,
+        Event::InvocationDenied {
+            invocation: denied,
+            reason,
+        } if *denied == invocation && reason.contains("provider input schema")
+    )));
+    assert!(!events.iter().any(|entry| matches!(
+        entry.event,
+        Event::InvocationAuthorized { .. } | Event::InvocationStarted { .. }
+    )));
+
+    b.invoke(
+        &token,
+        TaskId::new(1),
+        serde_json::json!({"message": "allowed"}),
+    )
+    .await
+    .expect("valid descriptor input invokes the provider");
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(grant.calls_used(), 1);
+    assert_eq!(grant.cost_spent(), Money::from_dollars(1));
+
+    let mut invalid = CountingProvider::new(
+        b.ids().capability().unwrap(),
+        "invalid-descriptor-input",
+        agent9_types::ApprovalRequirement::Never,
+        agent9_types::IdempotencySemantics::None,
+    );
+    Arc::get_mut(&mut invalid.descriptor)
+        .expect("descriptor is uniquely owned")
+        .input_schema = serde_json::from_value(serde_json::json!({"type": 42})).unwrap();
+    let events_before = b.events().len();
+    assert!(
+        b.register(Arc::new(invalid)).is_err(),
+        "invalid descriptor input schema compiled at registration"
+    );
+    assert_eq!(b.events().len(), events_before);
+}
+
+#[tokio::test]
+async fn invalid_descriptor_output_is_unknown() {
+    let b = broker();
+    let cp = ControlPlane::new(&b);
+    let mut provider = CountingProvider::new(
+        b.ids().capability().unwrap(),
+        "invalid-descriptor-output",
+        agent9_types::ApprovalRequirement::Never,
+        agent9_types::IdempotencySemantics::KeyRequired,
+    )
+    .with_costs(Money::from_dollars(1), Money::from_dollars(2));
+    Arc::get_mut(&mut provider.descriptor)
+        .expect("descriptor is uniquely owned")
+        .output_schema = serde_json::from_value(serde_json::json!({
+        "const": {"valid": true}
+    }))
+    .unwrap();
+    let calls = provider.calls.clone();
+    let target = b.register(Arc::new(provider)).unwrap();
+    let grant = root_grant(&b, Rights::INVOKE);
+    let token = *cp
+        .issue_cap(target, grant.clone(), TaskId::new(1))
+        .unwrap()
+        .token_bytes();
+    let args = serde_json::json!({"idempotency_key": "invalid-output"});
+
+    let error = b
+        .invoke(&token, TaskId::new(1), args.clone())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            BrokerError::Provider(CallError::Unknown(ref message))
+                if message.contains("provider output schema")
+        ),
+        "{error}"
+    );
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(grant.calls_used(), 1);
+    assert_eq!(grant.cost_spent(), Money::from_dollars(1));
+
+    let replay = b.invoke(&token, TaskId::new(1), args).await.unwrap_err();
+    assert!(
+        matches!(
+            replay,
+            BrokerError::Provider(CallError::Unknown(ref message))
+                if message.contains("provider output schema")
+        ),
+        "invalid output produced a successful replay: {replay}"
+    );
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(grant.calls_used(), 1);
+    assert_eq!(grant.cost_spent(), Money::from_dollars(1));
+    let unknown_terminals = b
+        .events()
+        .entries()
+        .iter()
+        .filter(|entry| {
+            matches!(
+                &entry.event,
+                Event::InvocationFailed {
+                    terminal: agent9_types::TerminalState::Unknown,
+                    error,
+                    ..
+                } if error.contains("provider output schema")
+            )
+        })
+        .count();
+    assert_eq!(unknown_terminals, 2);
+
+    let mut valid = CountingProvider::new(
+        b.ids().capability().unwrap(),
+        "valid-output",
+        agent9_types::ApprovalRequirement::Never,
+        agent9_types::IdempotencySemantics::KeyRequired,
+    )
+    .with_costs(Money::from_dollars(1), Money::from_dollars(2));
+    Arc::get_mut(&mut valid.descriptor)
+        .expect("descriptor is uniquely owned")
+        .output_schema = serde_json::from_value(serde_json::json!({
+        "type": "object",
+        "properties": {
+            "source": {"const": "valid-output"},
+            "calls": {"type": "integer"}
+        },
+        "required": ["source", "calls"],
+        "additionalProperties": false
+    }))
+    .unwrap();
+    let valid_calls = valid.calls.clone();
+    let valid_target = b.register(Arc::new(valid)).unwrap();
+    let valid_grant = root_grant(&b, Rights::INVOKE);
+    let valid_token = *cp
+        .issue_cap(valid_target, valid_grant.clone(), TaskId::new(1))
+        .unwrap()
+        .token_bytes();
+    let valid_args = serde_json::json!({"idempotency_key": "valid-output"});
+    let output = b
+        .invoke(&valid_token, TaskId::new(1), valid_args.clone())
+        .await
+        .expect("schema-valid provider output succeeds");
+    assert_eq!(output.value["source"], "valid-output");
+    assert_eq!(output.cost, Money::from_dollars(2));
+    assert_eq!(valid_grant.cost_spent(), Money::from_dollars(2));
+    let replay = b
+        .invoke(&valid_token, TaskId::new(1), valid_args)
+        .await
+        .expect("valid output retains successful idempotent replay");
+    assert_eq!(replay.value, output.value);
+    assert_eq!(valid_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    let mut invalid_schema = CountingProvider::new(
+        b.ids().capability().unwrap(),
+        "invalid-descriptor-output-schema",
+        agent9_types::ApprovalRequirement::Never,
+        agent9_types::IdempotencySemantics::None,
+    );
+    Arc::get_mut(&mut invalid_schema.descriptor)
+        .expect("descriptor is uniquely owned")
+        .output_schema = serde_json::from_value(serde_json::json!({"type": 42})).unwrap();
+    let events_before = b.events().len();
+    assert!(
+        b.register(Arc::new(invalid_schema)).is_err(),
+        "invalid descriptor output schema compiled at registration"
+    );
+    assert_eq!(b.events().len(), events_before);
+}
+
+#[tokio::test]
 async fn derivation_rejects_unregistered_parent_capability() {
     let b = broker();
     let cp = ControlPlane::new(&b);

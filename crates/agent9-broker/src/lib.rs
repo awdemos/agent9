@@ -21,8 +21,8 @@ use agent9_grant::{Grant, GrantCheckError};
 use agent9_namespace::{Cap, CapRegistry};
 use agent9_store::{Store, StoreError, WriteBatch};
 use agent9_types::{
-    ApprovalId, ApprovalRequirement, CapabilityId, GrantId, IdGen, IdGenError, InvocationId, Money,
-    PrincipalId, TaskId, TerminalState,
+    AgentPath, ApprovalId, ApprovalRequirement, CapabilityId, GrantId, IdGen, IdGenError,
+    InvocationId, Money, PrincipalId, TaskId, TerminalState,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -40,6 +40,8 @@ pub enum BrokerError {
     Denied(String),
     #[error("invalid grant schema: {0}")]
     InvalidGrantSchema(String),
+    #[error("invalid provider descriptor: {0}")]
+    InvalidProviderDescriptor(String),
     #[error("invocation timeout exceeds the supported deadline")]
     InvalidTimeout,
     #[error("approval expiry exceeds the supported system time")]
@@ -60,6 +62,11 @@ pub enum BrokerError {
     Storage(#[from] StoreError),
     #[error("provider descriptor does not match the persisted target")]
     ProviderBindingMismatch,
+    #[error("duplicate provider identity: {capability:?} version {version}")]
+    DuplicateProviderIdentity {
+        capability: CapabilityId,
+        version: String,
+    },
     #[error("grant is not registered with this broker: {0}")]
     UnregisteredGrant(GrantId),
 }
@@ -73,9 +80,22 @@ impl PartialEq for BrokerError {
             | (Self::ProviderBindingMismatch, Self::ProviderBindingMismatch)
             | (Self::IdempotencyConflict, Self::IdempotencyConflict)
             | (Self::IdempotencyInFlight, Self::IdempotencyInFlight) => true,
+            (
+                Self::DuplicateProviderIdentity {
+                    capability: left_capability,
+                    version: left_version,
+                },
+                Self::DuplicateProviderIdentity {
+                    capability: right_capability,
+                    version: right_version,
+                },
+            ) => left_capability == right_capability && left_version == right_version,
             (Self::Grant(left), Self::Grant(right)) => left == right,
             (Self::Denied(left), Self::Denied(right)) => left == right,
             (Self::InvalidGrantSchema(left), Self::InvalidGrantSchema(right)) => left == right,
+            (Self::InvalidProviderDescriptor(left), Self::InvalidProviderDescriptor(right)) => {
+                left == right
+            }
             (Self::ApprovalRequired(left), Self::ApprovalRequired(right)) => left == right,
             (Self::UnregisteredGrant(left), Self::UnregisteredGrant(right)) => left == right,
             (Self::Provider(left), Self::Provider(right)) => left == right,
@@ -249,7 +269,8 @@ impl Broker {
     /// # Errors
     ///
     /// Returns [`BrokerError::ProviderBindingMismatch`] for an unknown target or
-    /// any descriptor mismatch.
+    /// any descriptor mismatch, or [`BrokerError::InvalidProviderDescriptor`]
+    /// when either schema does not compile.
     pub fn rebind_provider(
         &self,
         target: agent9_types::TargetId,
@@ -263,6 +284,10 @@ impl Broker {
             .cloned()
             .ok_or(BrokerError::ProviderBindingMismatch)?;
         let descriptor = provider.descriptor();
+        validate_descriptor_input_schema(&descriptor)
+            .map_err(BrokerError::InvalidProviderDescriptor)?;
+        validate_descriptor_output_schema(&descriptor)
+            .map_err(BrokerError::InvalidProviderDescriptor)?;
         if !descriptors_match(&descriptor, &expected) {
             return Err(BrokerError::ProviderBindingMismatch);
         }
@@ -294,19 +319,40 @@ impl Broker {
     ///
     /// The caller binds the target into a `Cap` and mounts it. Agents never see
     /// the provider object. Persistent registration stores the complete
-    /// descriptor before publishing either provider map.
+    /// descriptor before publishing either provider map. A `(CapabilityId,
+    /// version)` pair identifies at most one provider; different versions remain
+    /// distinct because approvals bind the exact version.
     ///
     /// # Errors
     ///
-    /// Returns ID allocation, serialization, event, or storage errors. A failed
-    /// commit can leave a durable ID gap but does not publish the provider.
+    /// Returns ID allocation, serialization, event, storage, invalid descriptor,
+    /// or duplicate identity errors. A failed commit can leave a durable ID gap
+    /// but does not publish the provider.
     pub fn register(
         &self,
         provider: Arc<dyn Capability>,
     ) -> Result<agent9_types::TargetId, BrokerError> {
         let _guard = self.control.lock().expect("control poisoned");
-        let target = self.ids.target()?;
         let descriptor = provider.descriptor();
+        validate_descriptor_input_schema(&descriptor)
+            .map_err(BrokerError::InvalidProviderDescriptor)?;
+        validate_descriptor_output_schema(&descriptor)
+            .map_err(BrokerError::InvalidProviderDescriptor)?;
+        if self
+            .provider_descriptors
+            .lock()
+            .expect("provider descriptors poisoned")
+            .values()
+            .any(|registered| {
+                registered.id == descriptor.id && registered.version == descriptor.version
+            })
+        {
+            return Err(BrokerError::DuplicateProviderIdentity {
+                capability: descriptor.id,
+                version: descriptor.version.clone(),
+            });
+        }
+        let target = self.ids.target()?;
         let mut batch = WriteBatch::new();
         if self.store.is_some() {
             persistence::put_provider(
@@ -474,13 +520,16 @@ impl Broker {
     /// Resolves an opaque token and invokes through the live registered grant.
     ///
     /// A completed keyed replay returns its recorded outcome before the budget
-    /// check, including structured `Unknown` after budget exhaustion.
+    /// check, including structured `Unknown` after budget exhaustion. Scoped
+    /// side-effecting calls must declare absolute concrete `resources` covered
+    /// by every scoped grant in the ancestor chain.
     ///
     /// # Errors
     ///
     /// Returns handle, authority, approval, idempotency, provider, ID, event, or
-    /// storage errors. An interrupted or audit-incomplete provider outcome is
-    /// `Unknown`; recovery never re-executes its provider.
+    /// storage errors. Interrupted and audit-incomplete outcomes, plus successful
+    /// provider output that violates its descriptor, are `Unknown`; recovery
+    /// never re-executes a provider.
     pub async fn invoke(
         self: &Arc<Self>,
         token: &[u8; 32],
@@ -554,7 +603,7 @@ impl Broker {
         )?;
         crash_after("requested");
 
-        // 2. Revocation / deadline / rights + approval policy.
+        // 2. Authority, scoped resources, descriptor input, and approval policy.
         if let Err(error) = grant.check_authority() {
             return Err(self.deny(invocation_record, &error.to_string()));
         }
@@ -567,6 +616,21 @@ impl Broker {
                     task_id
                 ),
             ));
+        }
+        if let Err(reason) = self.validate_resource_bindings(&grant, &descriptor, &args) {
+            return Err(self.deny(invocation_record, &reason));
+        }
+        let input_validator = match jsonschema::validator_for(descriptor.input_schema.as_value()) {
+            Ok(validator) => validator,
+            Err(error) => {
+                return Err(self.deny(
+                    invocation_record,
+                    &format!("invalid provider input schema: {error}"),
+                ));
+            }
+        };
+        if !input_validator.is_valid(&args) {
+            return Err(self.deny(invocation_record, "provider input schema violation"));
         }
         let approval = match self.check_approval(&descriptor, grant.principal(), &grant, &digest) {
             Ok(approval) => approval,
@@ -869,6 +933,24 @@ impl Broker {
             Err(error) => Some(format!("progress task failed: {error}")),
         };
 
+        let outcome = outcome.and_then(|output| {
+            let validator = match jsonschema::validator_for(descriptor.output_schema.as_value()) {
+                Ok(validator) => validator,
+                Err(error) => {
+                    return Err(CallError::Unknown(format!(
+                        "invalid provider output schema: {error}"
+                    )));
+                }
+            };
+            if validator.is_valid(&output.value) {
+                Ok(output)
+            } else {
+                Err(CallError::Unknown(
+                    "provider output schema violation".into(),
+                ))
+            }
+        });
+
         // 7. Settle budget, log terminal outcome, record idempotency result.
         let (actual, mut terminal, mut result) = match outcome {
             Ok(output) => (output.cost, TerminalState::Succeeded, Ok(output)),
@@ -1067,6 +1149,72 @@ impl Broker {
         }
     }
 
+    fn validate_resource_bindings(
+        &self,
+        grant: &Grant,
+        descriptor: &agent9_types::Descriptor,
+        args: &Value,
+    ) -> Result<(), String> {
+        let chain = {
+            let grants = self.grants.lock().expect("grants poisoned");
+            grant
+                .grant_chain()
+                .into_iter()
+                .map(|id| grants.get(&id).cloned())
+                .collect::<Option<Vec<_>>>()
+        };
+        let Some(chain) = chain else {
+            return Err("resource scope chain is unavailable".into());
+        };
+        let scoped: Vec<_> = chain
+            .iter()
+            .filter(|grant| !grant.limits().scopes.is_empty())
+            .collect();
+        if scoped.is_empty() {
+            return Ok(());
+        }
+
+        let side_effecting = descriptor.effects.mutates_state
+            || descriptor.effects.external_side_effects
+            || descriptor.effects.potentially_irreversible;
+        let Some(bindings) = args.get("resources") else {
+            if side_effecting {
+                return Err("scoped side-effecting invocation requires resources".into());
+            }
+            return Ok(());
+        };
+        let bindings = bindings
+            .as_array()
+            .ok_or_else(|| "resource bindings must be an array".to_string())?;
+        if bindings.is_empty() {
+            return Err("resource bindings must not be empty".into());
+        }
+        for binding in bindings {
+            let raw = binding
+                .as_str()
+                .ok_or_else(|| "resource binding must be a string".to_string())?;
+            if raw.contains('*') {
+                return Err(format!("resource binding contains a wildcard: {raw}"));
+            }
+            let path = AgentPath::parse(raw)
+                .map_err(|error| format!("invalid resource binding {raw:?}: {error}"))?;
+            for grant in &scoped {
+                if !grant
+                    .limits()
+                    .scopes
+                    .iter()
+                    .any(|scope| scope.matches(path.as_str()))
+                {
+                    return Err(format!(
+                        "resource binding {path} is outside grant {} scope",
+                        grant.id()
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn deny(&self, record: InvocationRecord, reason: &str) -> BrokerError {
         if let Err(error) = self.persist_denial(record, reason) {
             return error;
@@ -1110,6 +1258,18 @@ impl Broker {
         self.events.append_with(event, batch)?;
         Ok(())
     }
+}
+
+fn validate_descriptor_input_schema(descriptor: &agent9_types::Descriptor) -> Result<(), String> {
+    jsonschema::validator_for(descriptor.input_schema.as_value())
+        .map(|_| ())
+        .map_err(|error| format!("invalid input schema: {error}"))
+}
+
+fn validate_descriptor_output_schema(descriptor: &agent9_types::Descriptor) -> Result<(), String> {
+    jsonschema::validator_for(descriptor.output_schema.as_value())
+        .map(|_| ())
+        .map_err(|error| format!("invalid output schema: {error}"))
 }
 
 fn descriptors_match(
