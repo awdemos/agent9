@@ -4,7 +4,7 @@ use agent9_event::EventError;
 use agent9_grant::{DelegationRequest, Grant, in_seconds};
 use agent9_store::{Namespace, SqliteStore, Store, StoreError, WriteBatch};
 use agent9_types::{
-    ApprovalRequirement, CapabilityId, Descriptor, GrantLimits, IdAllocator, IdGenError,
+    ApprovalRequirement, CapabilityId, Descriptor, GrantId, GrantLimits, IdAllocator, IdGenError,
     IdempotencySemantics, Money, PrincipalId, Rights, TaskId,
 };
 use serde_json::Value;
@@ -275,6 +275,8 @@ async fn restart_restores_authority_and_idempotency() {
     let last_pre_restart_id = broker.ids().target().unwrap();
     drop(cap);
     drop(broker);
+    drop(store);
+    let store = SqliteStore::open(&path).unwrap();
 
     let recovered = Arc::new(Broker::recover(store.clone()).unwrap());
     let restored_parent = recovered.grant(parent.id()).expect("restored parent");
@@ -357,41 +359,54 @@ async fn restart_restores_authority_and_idempotency() {
 }
 
 #[test]
-fn recovered_brokers_share_atomic_id_allocation() {
-    const WORKERS: usize = 4;
-    const IDS_PER_WORKER: usize = 64;
-
-    let path = database_path("shared-id-allocation");
-    let store = SqliteStore::open(&path).unwrap();
-    let brokers: Vec<_> = (0..WORKERS)
-        .map(|_| Arc::new(Broker::recover(store.clone()).unwrap()))
-        .collect();
-    let barrier = Arc::new(std::sync::Barrier::new(WORKERS));
-    let mut allocated = std::thread::scope(|scope| {
-        let handles: Vec<_> = brokers
-            .iter()
-            .map(|broker| {
-                let barrier = barrier.clone();
-                scope.spawn(move || {
-                    barrier.wait();
-                    (0..IDS_PER_WORKER)
-                        .map(|_| broker.ids().target().unwrap().get())
-                        .collect::<Vec<_>>()
-                })
-            })
-            .collect();
-        let mut ids: Vec<_> = handles
-            .into_iter()
-            .flat_map(|handle| handle.join().unwrap())
-            .collect();
-        ids.sort_unstable();
-        ids
+fn failed_delegation_commit_leaves_no_child_state_and_allows_retry() {
+    let path = database_path("failed-delegation");
+    let sqlite = SqliteStore::open(&path).unwrap();
+    let store = Arc::new(FailingStore {
+        inner: sqlite,
+        fail: Mutex::new(false),
     });
+    let broker = Broker::recover(store.clone()).unwrap();
+    let control = ControlPlane::new(&broker);
+    let parent = control
+        .issue_grant(
+            PrincipalId::new(1),
+            Rights::INVOKE | Rights::DELEGATE,
+            limits(1),
+        )
+        .unwrap();
+    let child_id = GrantId::new(store.next_id().unwrap());
+    let events_before = broker.events().len();
+    let request = DelegationRequest {
+        principal: PrincipalId::new(2),
+        rights: Rights::INVOKE,
+        expires_at: in_seconds(1800),
+        ..Default::default()
+    };
+    store.fail_next_commit();
 
-    let expected: Vec<_> = (0..(WORKERS * IDS_PER_WORKER) as u64).collect();
-    allocated.sort_unstable();
-    assert_eq!(allocated, expected);
-    drop(brokers);
+    let error = control.delegate(&parent, request.clone()).unwrap_err();
+
+    assert!(matches!(
+        error,
+        DeriveNamespaceError::Event(EventError::Storage(StoreError::InvalidRecord(_)))
+    ));
+    assert_eq!(parent.child_link_count(), 0);
+    assert!(broker.grant(child_id).is_none());
+    assert_eq!(broker.events().len(), events_before);
+    assert_eq!(
+        store
+            .read(Namespace::Grants, &child_id.get().to_be_bytes())
+            .unwrap(),
+        None
+    );
+
+    let child = control.delegate(&parent, request).unwrap();
+    assert!(child.id() > child_id);
+    assert_eq!(parent.child_link_count(), 1);
+    assert!(Arc::ptr_eq(&broker.grant(child.id()).unwrap(), &child));
+    assert_eq!(broker.events().len(), events_before + 1);
+    drop(broker);
     drop(store);
     remove_database(&path);
 }

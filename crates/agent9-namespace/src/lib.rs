@@ -506,6 +506,21 @@ mod tests {
     }
 
     #[test]
+    fn cap_registry_restore_rejects_duplicate_tokens() {
+        let grant = grant(Rights::INVOKE);
+        let cap = Cap::new(
+            TargetId::new(7),
+            grant.clone(),
+            agent9_types::TaskId::new(1),
+        );
+        let snapshot = cap.snapshot();
+        let grants = std::collections::HashMap::from([(GrantId::new(1), grant)]);
+
+        let error = CapRegistry::restore(vec![snapshot.clone(), snapshot], &grants).unwrap_err();
+        assert_eq!(error, NamespaceError::DuplicateToken);
+    }
+
+    #[test]
     fn cap_registry_restores_exact_snapshots() {
         let registry = CapRegistry::new();
         let grant = grant(Rights::INVOKE);

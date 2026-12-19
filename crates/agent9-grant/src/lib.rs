@@ -97,6 +97,35 @@ pub struct Grant {
     children: Arc<Mutex<Vec<Weak<Grant>>>>,
 }
 
+#[derive(Debug)]
+pub struct PendingGrant {
+    parent: Arc<Grant>,
+    grant: Arc<Grant>,
+}
+
+impl PendingGrant {
+    pub fn snapshot(&self) -> GrantSnapshot {
+        self.grant.snapshot()
+    }
+
+    pub fn commit(self) -> Result<Arc<Grant>, AttenuationError> {
+        let mut children = self
+            .parent
+            .children
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if self.parent.is_revoked() {
+            return Err(AttenuationError::ParentRevoked);
+        }
+        if self.parent.is_expired() {
+            return Err(AttenuationError::ParentExpired);
+        }
+        children.push(Arc::downgrade(&self.grant));
+        drop(children);
+        Ok(self.grant)
+    }
+}
+
 impl std::fmt::Debug for Grant {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Grant")
@@ -293,6 +322,14 @@ impl Grant {
         id: GrantId,
         req: DelegationRequest,
     ) -> Result<Arc<Grant>, AttenuationError> {
+        self.prepare_delegate(id, req)?.commit()
+    }
+
+    pub fn prepare_delegate(
+        self: &Arc<Self>,
+        id: GrantId,
+        req: DelegationRequest,
+    ) -> Result<PendingGrant, AttenuationError> {
         if !self.rights.contains(Rights::DELEGATE) {
             return Err(AttenuationError::NoDelegateRight);
         }
@@ -368,16 +405,17 @@ impl Grant {
             }),
             children: Arc::new(Mutex::new(Vec::new())),
         });
-        let mut children = self.children.lock().unwrap_or_else(|e| e.into_inner());
-        if self.is_revoked() {
-            return Err(AttenuationError::ParentRevoked);
-        }
-        if self.is_expired() {
-            return Err(AttenuationError::ParentExpired);
-        }
-        children.push(Arc::downgrade(&child));
-        drop(children);
-        Ok(child)
+        Ok(PendingGrant {
+            parent: self.clone(),
+            grant: child,
+        })
+    }
+
+    pub fn child_link_count(&self) -> usize {
+        self.children
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .len()
     }
 
     /// Return this grant's ID and the IDs of its live descendants.
@@ -1003,6 +1041,22 @@ mod tests {
             grant.delegate(GrantId::new(257), request),
             Err(AttenuationError::DepthExhausted)
         ));
+    }
+
+    #[test]
+    fn pending_delegation_rechecks_revocation_before_linking() {
+        let parent = root(Rights::INVOKE | Rights::DELEGATE);
+        let pending = parent
+            .prepare_delegate(GrantId::new(2), req(Rights::INVOKE))
+            .unwrap();
+        assert_eq!(parent.child_link_count(), 0);
+
+        parent.revoke();
+        assert!(matches!(
+            pending.commit(),
+            Err(AttenuationError::ParentRevoked)
+        ));
+        assert_eq!(parent.child_link_count(), 0);
     }
 
     #[test]

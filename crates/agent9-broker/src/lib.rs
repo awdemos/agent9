@@ -1071,10 +1071,10 @@ impl<'a> ControlPlane<'a> {
     ) -> Result<Arc<agent9_grant::Grant>, DeriveNamespaceError> {
         let _guard = self.broker.control.lock().expect("control poisoned");
         let id = self.broker.ids.grant()?;
-        let child = parent.delegate(id, req)?;
+        let pending = parent.prepare_delegate(id, req)?;
         let mut batch = WriteBatch::new();
         if self.broker.store.is_some() {
-            persistence::put_grant(&mut batch, &child.snapshot())?;
+            persistence::put_grant(&mut batch, &pending.snapshot())?;
         }
         self.broker.events.append_with(
             Event::GrantDelegated {
@@ -1083,6 +1083,7 @@ impl<'a> ControlPlane<'a> {
             },
             batch,
         )?;
+        let child = pending.commit()?;
         self.broker
             .grants
             .lock()
