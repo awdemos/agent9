@@ -82,6 +82,9 @@ struct InFlight {
     grant_chain: Vec<GrantId>,
 }
 
+#[cfg(test)]
+type FinalizationHook = Arc<dyn Fn(&Broker) + Send + Sync>;
+
 pub struct Broker {
     ids: IdGen,
     registry: CapRegistry,
@@ -94,7 +97,7 @@ pub struct Broker {
     /// revoked grant's keys die with it because reservations fail first.
     idempotency: Mutex<HashMap<(GrantId, CapabilityId, String), IdempotencyRecord>>,
     #[cfg(test)]
-    finalization_barrier: std::sync::OnceLock<Arc<tokio::sync::Notify>>,
+    finalization_hook: std::sync::OnceLock<FinalizationHook>,
     /// Invocations currently in flight, for cancellation fan-out.
     in_flight: Mutex<HashMap<InvocationId, InFlight>>,
     default_timeout: Duration,
@@ -112,7 +115,7 @@ impl Broker {
             control: Mutex::new(()),
             idempotency: Mutex::new(HashMap::new()),
             #[cfg(test)]
-            finalization_barrier: std::sync::OnceLock::new(),
+            finalization_hook: std::sync::OnceLock::new(),
             in_flight: Mutex::new(HashMap::new()),
             default_timeout: Duration::from_secs(30),
         }
@@ -572,11 +575,11 @@ impl Broker {
             Ok(output) => {
                 if let Some(key) = &idem_key {
                     let cache_key = (grant.id(), descriptor.id, key.clone());
-                    #[cfg(test)]
-                    if let Some(finalizing) = self.finalization_barrier.get() {
-                        finalizing.notify_one();
-                    }
                     let mut table = self.idempotency.lock().expect("idempotency poisoned");
+                    #[cfg(test)]
+                    if let Some(hook) = self.finalization_hook.get() {
+                        hook(self.as_ref());
+                    }
                     self.events.append(Event::InvocationSucceeded {
                         invocation,
                         terminal,
@@ -608,11 +611,11 @@ impl Broker {
             Err(e) => {
                 if let Some(key) = &idem_key {
                     let cache_key = (grant.id(), descriptor.id, key.clone());
-                    #[cfg(test)]
-                    if let Some(finalizing) = self.finalization_barrier.get() {
-                        finalizing.notify_one();
-                    }
                     let mut table = self.idempotency.lock().expect("idempotency poisoned");
+                    #[cfg(test)]
+                    if let Some(hook) = self.finalization_hook.get() {
+                        hook(self.as_ref());
+                    }
                     self.events.append(Event::InvocationFailed {
                         invocation,
                         terminal,
@@ -913,10 +916,23 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn terminal_visible_replay_is_finalized() {
         let b = Arc::new(Broker::new(EventLog::new(), ArtifactStore::new()));
-        let finalizing = Arc::new(tokio::sync::Notify::new());
+        let finalization_reached = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reached = finalization_reached.clone();
         assert!(
-            b.finalization_barrier.set(finalizing.clone()).is_ok(),
-            "finalization barrier is installed once"
+            b.finalization_hook
+                .set(Arc::new(move |broker: &Broker| {
+                    reached.store(true, std::sync::atomic::Ordering::SeqCst);
+                    assert!(
+                        !broker
+                            .events()
+                            .entries()
+                            .iter()
+                            .any(|entry| matches!(entry.event, Event::InvocationSucceeded { .. })),
+                        "terminal event published before idempotency finalization"
+                    );
+                }))
+                .is_ok(),
+            "finalization hook is installed once"
         );
         let started = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
@@ -957,31 +973,12 @@ mod tests {
             tokio::spawn(async move { b.invoke(&token, TaskId::new(1), args).await })
         };
         started.notified().await;
-
-        let (locked_tx, locked_rx) = tokio::sync::oneshot::channel();
-        let (unlock_tx, unlock_rx) = std::sync::mpsc::channel();
-        let blocker = {
-            let b = b.clone();
-            tokio::task::spawn_blocking(move || {
-                let _guard = b.idempotency.lock().expect("idempotency poisoned");
-                let _ = locked_tx.send(());
-                let _ = unlock_rx.recv();
-            })
-        };
-        locked_rx.await.unwrap();
         release.notify_one();
-        finalizing.notified().await;
-        assert!(
-            !b.events()
-                .entries()
-                .iter()
-                .any(|entry| matches!(entry.event, Event::InvocationSucceeded { .. })),
-            "terminal event published before idempotency finalization"
-        );
-
-        unlock_tx.send(()).unwrap();
-        blocker.await.unwrap();
         original.await.unwrap().unwrap();
+        assert!(
+            finalization_reached.load(std::sync::atomic::Ordering::SeqCst),
+            "locked finalization hook did not run"
+        );
         let replay = b.invoke(&token, TaskId::new(1), args).await.unwrap();
         assert_eq!(replay.value["source"], "blocking");
     }
