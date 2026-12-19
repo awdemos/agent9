@@ -1,4 +1,5 @@
 use crate::{Namespace, Operation, Store, StoreError, WriteBatch};
+use agent9_types::{IdAllocator, IdGenError};
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, params};
 use std::fmt;
 use std::fs;
@@ -8,6 +9,7 @@ use std::time::Duration;
 
 const SCHEMA_VERSION: u64 = 1;
 const SCHEMA_VERSION_KEY: &[u8] = b"schema_version";
+const NEXT_ID_KEY: &[u8] = b"next_id";
 
 pub struct SqliteStore {
     connection: Mutex<Connection>,
@@ -55,6 +57,31 @@ impl fmt::Debug for SqliteStore {
         formatter
             .debug_struct("SqliteStore")
             .finish_non_exhaustive()
+    }
+}
+
+impl IdAllocator for SqliteStore {
+    fn next_id(&self) -> Result<u64, IdGenError> {
+        let stored = self
+            .read(Namespace::Meta, NEXT_ID_KEY)
+            .map_err(|error| IdGenError::Storage(error.to_string()))?;
+        stored.map_or(Ok(0), |bytes| {
+            let bytes: [u8; 8] = bytes
+                .try_into()
+                .map_err(|_| IdGenError::Storage("invalid next_id metadata length".to_string()))?;
+            Ok(u64::from_be_bytes(bytes))
+        })
+    }
+
+    fn reserve_next(&self, next: u64) -> Result<(), IdGenError> {
+        let mut batch = WriteBatch::new();
+        batch.put(
+            Namespace::Meta,
+            NEXT_ID_KEY.to_vec(),
+            next.to_be_bytes().to_vec(),
+        );
+        self.commit(batch)
+            .map_err(|error| IdGenError::Storage(error.to_string()))
     }
 }
 

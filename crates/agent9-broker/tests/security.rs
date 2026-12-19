@@ -40,6 +40,7 @@ fn root_grant(b: &Broker, rights: Rights) -> Arc<agent9_grant::Grant> {
         rights,
         limits(Some(100), Some(Money::from_dollars(5)), 3),
     )
+    .unwrap()
 }
 
 struct DollarProvider;
@@ -335,13 +336,13 @@ async fn derivation_rejects_unregistered_parent_capability() {
     let b = broker();
     let cp = ControlPlane::new(&b);
     let provider = Arc::new(CountingProvider::new(
-        b.ids().capability(),
+        b.ids().capability().unwrap(),
         "derivation",
         agent9_types::ApprovalRequirement::Never,
         agent9_types::IdempotencySemantics::None,
     ));
     let calls = provider.calls.clone();
-    let target = b.register(provider);
+    let target = b.register(provider).unwrap();
     let parent = root_grant(&b, Rights::INVOKE | Rights::DELEGATE);
     let unregistered = Cap::new(target, parent, TaskId::new(1));
     let token = *unregistered.token_bytes();
@@ -380,7 +381,7 @@ async fn derivation_rejects_unregistered_parent_capability() {
 #[tokio::test]
 async fn unregistered_capabilities_cannot_invoke() {
     let b = broker();
-    let target = b.register(echo(b.ids().capability()));
+    let target = b.register(echo(b.ids().capability().unwrap())).unwrap();
     let grant = root_grant(&b, Rights::INVOKE);
     let unregistered = Cap::new(target, grant, TaskId::new(1));
 
@@ -398,7 +399,7 @@ async fn unregistered_capabilities_cannot_invoke() {
 #[tokio::test]
 async fn registered_token_invokes_and_unmounted_names_are_absent() {
     let b = broker();
-    let target = b.register(echo(b.ids().capability()));
+    let target = b.register(echo(b.ids().capability().unwrap())).unwrap();
     let grant = root_grant(&b, Rights::READ | Rights::INVOKE | Rights::MOUNT);
     let cap = ControlPlane::new(&b).issue_cap(target, grant.clone(), TaskId::new(1));
     let ns = NamespaceBuilder::new(TaskId::new(1), None)
@@ -444,7 +445,10 @@ async fn child_grants_cannot_escalate() {
             },
         )
         .unwrap_err();
-    assert_eq!(err, agent9_grant::AttenuationError::RightsEscalation);
+    assert_eq!(
+        err,
+        DeriveNamespaceError::Attenuation(agent9_grant::AttenuationError::RightsEscalation)
+    );
 
     // expiry
     let err = cp
@@ -458,7 +462,10 @@ async fn child_grants_cannot_escalate() {
             },
         )
         .unwrap_err();
-    assert_eq!(err, agent9_grant::AttenuationError::ExpiryEscalation);
+    assert_eq!(
+        err,
+        DeriveNamespaceError::Attenuation(agent9_grant::AttenuationError::ExpiryEscalation)
+    );
 
     // budget
     let err = cp
@@ -473,7 +480,10 @@ async fn child_grants_cannot_escalate() {
             },
         )
         .unwrap_err();
-    assert_eq!(err, agent9_grant::AttenuationError::BudgetEscalation);
+    assert_eq!(
+        err,
+        DeriveNamespaceError::Attenuation(agent9_grant::AttenuationError::BudgetEscalation)
+    );
 
     // A valid child exists and is strictly narrower.
     let child = cp
@@ -501,7 +511,7 @@ async fn child_grants_cannot_escalate() {
 async fn revocation_cascades_and_beats_resolved_handles() {
     let b = broker();
     let cp = ControlPlane::new(&b);
-    let target = b.register(echo(b.ids().capability()));
+    let target = b.register(echo(b.ids().capability().unwrap())).unwrap();
     let parent = root_grant(&b, Rights::INVOKE | Rights::DELEGATE);
     let child = cp
         .delegate(
@@ -519,7 +529,7 @@ async fn revocation_cascades_and_beats_resolved_handles() {
     let parent_cap = cp.issue_cap(target, parent.clone(), TaskId::new(1));
     let child_cap = cp.issue_cap(target, child.clone(), TaskId::new(1));
 
-    cp.revoke(&parent);
+    cp.revoke(&parent).unwrap();
 
     assert!(child.is_revoked());
     let err = b
@@ -554,11 +564,13 @@ async fn revocation_cascades_and_beats_resolved_handles() {
 fn revocation_logs_complete_descendant_tree() {
     let b = broker();
     let cp = ControlPlane::new(&b);
-    let root = cp.issue_grant(
-        PrincipalId::new(1),
-        Rights::INVOKE | Rights::DELEGATE,
-        limits(Some(100), Some(Money::from_dollars(5)), 3),
-    );
+    let root = cp
+        .issue_grant(
+            PrincipalId::new(1),
+            Rights::INVOKE | Rights::DELEGATE,
+            limits(Some(100), Some(Money::from_dollars(5)), 3),
+        )
+        .unwrap();
     let child = cp
         .delegate(
             &root,
@@ -583,7 +595,7 @@ fn revocation_logs_complete_descendant_tree() {
         .unwrap();
 
     let event_start = b.events().len();
-    cp.revoke(&root);
+    cp.revoke(&root).unwrap();
 
     for grant in [&root, &child, &grandchild] {
         assert!(grant.is_revoked());
@@ -606,8 +618,8 @@ fn revocation_logs_complete_descendant_tree() {
 #[tokio::test]
 async fn approvals_cannot_be_replayed_with_altered_arguments() {
     let b = broker();
-    let capability = b.ids().capability();
-    let target = b.register(deploy(capability));
+    let capability = b.ids().capability().unwrap();
+    let target = b.register(deploy(capability)).unwrap();
     let g = root_grant(&b, Rights::INVOKE | Rights::MOUNT);
     let cap = ControlPlane::new(&b).issue_cap(target, g.clone(), TaskId::new(1));
     let task = TaskId::new(1);
@@ -662,7 +674,7 @@ async fn approvals_cannot_be_replayed_with_altered_arguments() {
 async fn excessive_approval_ttl_does_not_insert_or_block_valid_approval() {
     let b = broker();
     let cp = ControlPlane::new(&b);
-    let capability = b.ids().capability();
+    let capability = b.ids().capability().unwrap();
     let provider = Arc::new(CountingProvider::new(
         capability,
         "approval-ttl",
@@ -670,7 +682,7 @@ async fn excessive_approval_ttl_does_not_insert_or_block_valid_approval() {
         agent9_types::IdempotencySemantics::None,
     ));
     let calls = provider.calls.clone();
-    let target = b.register(provider);
+    let target = b.register(provider).unwrap();
     let grant = root_grant(&b, Rights::INVOKE);
     let cap = cp.issue_cap(target, grant.clone(), TaskId::new(1));
     let args = serde_json::json!({"request": "approval-ttl"});
@@ -718,8 +730,8 @@ async fn approval_does_not_cross_capabilities() {
     let b = broker();
     let cp = ControlPlane::new(&b);
     let task = TaskId::new(1);
-    let capability_a = b.ids().capability();
-    let capability_b = b.ids().capability();
+    let capability_a = b.ids().capability().unwrap();
+    let capability_b = b.ids().capability().unwrap();
     let provider_a = Arc::new(CountingProvider::new(
         capability_a,
         "approval-a",
@@ -734,8 +746,8 @@ async fn approval_does_not_cross_capabilities() {
     ));
     let calls_a = provider_a.calls.clone();
     let calls_b = provider_b.calls.clone();
-    let target_a = b.register(provider_a);
-    let target_b = b.register(provider_b);
+    let target_a = b.register(provider_a).unwrap();
+    let target_b = b.register(provider_b).unwrap();
     let grant = root_grant(&b, Rights::INVOKE);
     let cap_a = cp.issue_cap(target_a, grant.clone(), task);
     let cap_b = cp.issue_cap(target_b, grant.clone(), task);
@@ -784,14 +796,14 @@ async fn approval_does_not_cross_capabilities() {
 async fn approval_granted_records_selected_approval_once() {
     let b = broker();
     let cp = ControlPlane::new(&b);
-    let capability = b.ids().capability();
+    let capability = b.ids().capability().unwrap();
     let provider = Arc::new(CountingProvider::new(
         capability,
         "approval-provenance",
         agent9_types::ApprovalRequirement::Always,
         agent9_types::IdempotencySemantics::None,
     ));
-    let target = b.register(provider);
+    let target = b.register(provider).unwrap();
     let grant = root_grant(&b, Rights::INVOKE);
     let cap = cp.issue_cap(target, grant.clone(), TaskId::new(1));
     let args = serde_json::json!({"request": "approval-provenance"});
@@ -861,20 +873,22 @@ async fn approval_granted_records_selected_approval_once() {
 #[tokio::test]
 async fn concurrent_calls_cannot_overspend() {
     let b = broker();
-    let target = b.register(slow(b.ids().capability()));
+    let target = b.register(slow(b.ids().capability().unwrap())).unwrap();
     // Grant: $3 total, each call declares $1.
-    let g = ControlPlane::new(&b).issue_grant(
-        PrincipalId::new(1),
-        Rights::INVOKE,
-        GrantLimits {
-            expires_at: in_seconds(60),
-            max_calls: Some(100),
-            max_cost: Some(Money::from_dollars(3)),
-            max_delegation_depth: 0,
-            argument_schema: None,
-            scopes: vec![],
-        },
-    );
+    let g = ControlPlane::new(&b)
+        .issue_grant(
+            PrincipalId::new(1),
+            Rights::INVOKE,
+            GrantLimits {
+                expires_at: in_seconds(60),
+                max_calls: Some(100),
+                max_cost: Some(Money::from_dollars(3)),
+                max_delegation_depth: 0,
+                argument_schema: None,
+                scopes: vec![],
+            },
+        )
+        .unwrap();
     // Make the slow provider charge $1 by reserving declared cost. Instead
     // of changing the provider, reserve through the grant directly with the
     // same atomic path the broker uses, concurrently.
@@ -902,7 +916,7 @@ async fn concurrent_calls_cannot_overspend() {
 #[tokio::test]
 async fn provider_crash_is_unknown_not_failed() {
     let b = broker();
-    let target = b.register(boom(b.ids().capability()));
+    let target = b.register(boom(b.ids().capability().unwrap())).unwrap();
     let g = root_grant(&b, Rights::INVOKE);
     let cap = ControlPlane::new(&b).issue_cap(target, g, TaskId::new(1));
     let err = b
@@ -930,7 +944,7 @@ async fn deadline_cancels_provider() {
     let b = Arc::new(
         Broker::new(EventLog::new(), ArtifactStore::new()).with_timeout(Duration::from_millis(50)),
     );
-    let target = b.register(slow(b.ids().capability()));
+    let target = b.register(slow(b.ids().capability().unwrap())).unwrap();
     let g = root_grant(&b, Rights::INVOKE);
     let cap = ControlPlane::new(&b).issue_cap(target, g, TaskId::new(1));
     let err = b
@@ -954,7 +968,7 @@ async fn invalid_timeout_does_not_reserve_or_poison() {
     let cp = ControlPlane::new(&b);
     let provider = Arc::new(
         CountingProvider::new(
-            b.ids().capability(),
+            b.ids().capability().unwrap(),
             "invalid-timeout",
             agent9_types::ApprovalRequirement::Never,
             agent9_types::IdempotencySemantics::KeyRequired,
@@ -962,7 +976,7 @@ async fn invalid_timeout_does_not_reserve_or_poison() {
         .with_costs(Money::from_dollars(1), Money::from_dollars(1)),
     );
     let calls = provider.calls.clone();
-    let target = b.register(provider);
+    let target = b.register(provider).unwrap();
     let grant = root_grant(&b, Rights::INVOKE);
     let token = *cp
         .issue_cap(target, grant.clone(), TaskId::new(1))
@@ -1002,9 +1016,9 @@ async fn invalid_timeout_does_not_reserve_or_poison() {
 async fn completed_provider_result_wins_cancellation() {
     let b = broker();
     let cp = ControlPlane::new(&b);
-    let (provider, started, release) = CountingProvider::blocking(b.ids().capability());
+    let (provider, started, release) = CountingProvider::blocking(b.ids().capability().unwrap());
     let provider = provider.with_costs(Money::from_dollars(1), Money::from_dollars(2));
-    let target = b.register(Arc::new(provider));
+    let target = b.register(Arc::new(provider)).unwrap();
     let grant = root_grant(&b, Rights::INVOKE);
     let token = *cp
         .issue_cap(target, grant.clone(), TaskId::new(1))
@@ -1043,9 +1057,10 @@ async fn completed_provider_result_wins_cancellation() {
 async fn completed_provider_error_wins_cancellation() {
     let b = broker();
     let cp = ControlPlane::new(&b);
-    let (mut provider, started, release) = CountingProvider::blocking(b.ids().capability());
+    let (mut provider, started, release) =
+        CountingProvider::blocking(b.ids().capability().unwrap());
     provider.error = Some(CallError::Provider("completed provider error".into()));
-    let target = b.register(Arc::new(provider));
+    let target = b.register(Arc::new(provider)).unwrap();
     let grant = root_grant(&b, Rights::INVOKE);
     let token = *cp
         .issue_cap(target, grant.clone(), TaskId::new(1))
@@ -1091,8 +1106,9 @@ async fn completed_provider_result_wins_deadline() {
         _ = &mut provider_sleep => panic!("provider timer finished before invocation"),
         _ = std::future::ready(()) => {}
     }
-    let (provider, started) = DeadlineCompletionProvider::new(b.ids().capability(), provider_sleep);
-    let target = b.register(Arc::new(provider));
+    let (provider, started) =
+        DeadlineCompletionProvider::new(b.ids().capability().unwrap(), provider_sleep);
+    let target = b.register(Arc::new(provider)).unwrap();
     let grant = root_grant(&b, Rights::INVOKE);
     let token = *cp
         .issue_cap(target, grant.clone(), TaskId::new(1))
@@ -1123,8 +1139,8 @@ async fn completed_provider_result_wins_deadline() {
 async fn retained_progress_context_does_not_block_settlement() {
     let b = broker();
     let cp = ControlPlane::new(&b);
-    let (provider, retained) = RetainedProgressProvider::new(b.ids().capability());
-    let target = b.register(Arc::new(provider));
+    let (provider, retained) = RetainedProgressProvider::new(b.ids().capability().unwrap());
+    let target = b.register(Arc::new(provider)).unwrap();
     let grant = root_grant(&b, Rights::INVOKE);
     let token = *cp
         .issue_cap(target, grant.clone(), TaskId::new(1))
@@ -1162,11 +1178,11 @@ async fn retained_progress_context_does_not_block_settlement() {
 async fn caller_abandonment_settles_actual_cost() {
     let b = broker();
     let cp = ControlPlane::new(&b);
-    let capability = b.ids().capability();
+    let capability = b.ids().capability().unwrap();
     let (provider, started, release) = CountingProvider::blocking(capability);
     let provider = provider.with_costs(Money::from_dollars(1), Money::from_dollars(2));
     let calls = provider.calls.clone();
-    let target = b.register(Arc::new(provider));
+    let target = b.register(Arc::new(provider)).unwrap();
     let grant = root_grant(&b, Rights::INVOKE);
     let token = *cp
         .issue_cap(target, grant.clone(), TaskId::new(1))
@@ -1261,7 +1277,7 @@ async fn budget_denial_does_not_poison_idempotency() {
     let cp = ControlPlane::new(&b);
     let provider = Arc::new(
         CountingProvider::new(
-            b.ids().capability(),
+            b.ids().capability().unwrap(),
             "budget-retry",
             agent9_types::ApprovalRequirement::Never,
             agent9_types::IdempotencySemantics::KeyRequired,
@@ -1269,12 +1285,14 @@ async fn budget_denial_does_not_poison_idempotency() {
         .with_costs(Money::from_dollars(1), Money::from_dollars(1)),
     );
     let calls = provider.calls.clone();
-    let target = b.register(provider);
-    let parent = cp.issue_grant(
-        PrincipalId::new(1),
-        Rights::INVOKE | Rights::DELEGATE,
-        limits(Some(100), Some(Money::from_dollars(1)), 1),
-    );
+    let target = b.register(provider).unwrap();
+    let parent = cp
+        .issue_grant(
+            PrincipalId::new(1),
+            Rights::INVOKE | Rights::DELEGATE,
+            limits(Some(100), Some(Money::from_dollars(1)), 1),
+        )
+        .unwrap();
     let child = cp
         .delegate(
             &parent,
@@ -1324,10 +1342,12 @@ async fn budget_denial_does_not_poison_idempotency() {
 async fn cancellation_is_grant_scoped() {
     let b = broker();
     let cp = ControlPlane::new(&b);
-    let (provider_a, started_a, release_a) = CountingProvider::blocking(b.ids().capability());
-    let (provider_b, started_b, release_b) = CountingProvider::blocking(b.ids().capability());
-    let target_a = b.register(Arc::new(provider_a));
-    let target_b = b.register(Arc::new(provider_b));
+    let (provider_a, started_a, release_a) =
+        CountingProvider::blocking(b.ids().capability().unwrap());
+    let (provider_b, started_b, release_b) =
+        CountingProvider::blocking(b.ids().capability().unwrap());
+    let target_a = b.register(Arc::new(provider_a)).unwrap();
+    let target_b = b.register(Arc::new(provider_b)).unwrap();
     let parent = root_grant(&b, Rights::INVOKE | Rights::DELEGATE);
     let request = |principal| DelegationRequest {
         principal,
@@ -1410,7 +1430,7 @@ async fn cancellation_is_grant_scoped() {
     tokio::time::timeout(Duration::from_secs(1), started_a.notified())
         .await
         .expect("ancestor-cancelled provider starts");
-    cp.revoke(&parent);
+    cp.revoke(&parent).unwrap();
     let ancestor_cancelled = tokio::time::timeout(Duration::from_secs(1), ancestor_call)
         .await
         .expect("ancestor cancellation finishes")
@@ -1430,7 +1450,7 @@ async fn invalid_grant_schema_returns_error() {
     let cp = ControlPlane::new(&b);
     let provider = Arc::new(
         CountingProvider::new(
-            b.ids().capability(),
+            b.ids().capability().unwrap(),
             "invalid-schema",
             agent9_types::ApprovalRequirement::Never,
             agent9_types::IdempotencySemantics::None,
@@ -1438,7 +1458,7 @@ async fn invalid_grant_schema_returns_error() {
         .with_costs(Money::from_dollars(1), Money::from_dollars(1)),
     );
     let calls = provider.calls.clone();
-    let target = b.register(provider);
+    let target = b.register(provider).unwrap();
     let parent = root_grant(&b, Rights::INVOKE | Rights::DELEGATE);
     let schemas = [
         serde_json::json!({"type": 42}),
@@ -1507,13 +1527,13 @@ async fn early_denials_have_request_lineage() {
     let b = broker();
     let cp = ControlPlane::new(&b);
     let provider = Arc::new(CountingProvider::new(
-        b.ids().capability(),
+        b.ids().capability().unwrap(),
         "early-denial",
         agent9_types::ApprovalRequirement::Never,
         agent9_types::IdempotencySemantics::None,
     ));
     let calls = provider.calls.clone();
-    let target = b.register(provider);
+    let target = b.register(provider).unwrap();
     let parent = root_grant(&b, Rights::INVOKE | Rights::DELEGATE);
     let request = |principal| DelegationRequest {
         principal,
@@ -1530,7 +1550,7 @@ async fn early_denials_have_request_lineage() {
     let revoked_token = *cp.issue_cap(target, revoked.clone(), task).token_bytes();
     let exhausted_token = *cp.issue_cap(target, exhausted.clone(), task).token_bytes();
 
-    cp.revoke(&revoked);
+    cp.revoke(&revoked).unwrap();
     let revoked_start = b.events().len();
     let revoked_error = b
         .invoke(&revoked_token, task, serde_json::json!({}))
@@ -1592,8 +1612,8 @@ async fn early_denials_have_request_lineage() {
 #[tokio::test]
 async fn idempotency_key_replays_outcome() {
     let b = broker();
-    let capability = b.ids().capability();
-    let target = b.register(deploy(capability));
+    let capability = b.ids().capability().unwrap();
+    let target = b.register(deploy(capability)).unwrap();
     let g = root_grant(&b, Rights::INVOKE);
     let cap = ControlPlane::new(&b).issue_cap(target, g.clone(), TaskId::new(1));
     let task = TaskId::new(1);
@@ -1647,9 +1667,9 @@ async fn idempotency_key_replays_outcome() {
 async fn idempotency_replays_structured_unknown() {
     let b = broker();
     let cp = ControlPlane::new(&b);
-    let provider = Arc::new(CountingProvider::unknown(b.ids().capability()));
+    let provider = Arc::new(CountingProvider::unknown(b.ids().capability().unwrap()));
     let calls = provider.calls.clone();
-    let target = b.register(provider);
+    let target = b.register(provider).unwrap();
     let grant = root_grant(&b, Rights::INVOKE);
     let cap = cp.issue_cap(target, grant, TaskId::new(1));
     let args = serde_json::json!({
@@ -1697,14 +1717,14 @@ async fn idempotency_replays_failed_terminal_audit() {
     let b = broker();
     let cp = ControlPlane::new(&b);
     let mut provider = CountingProvider::new(
-        b.ids().capability(),
+        b.ids().capability().unwrap(),
         "failed-replay",
         agent9_types::ApprovalRequirement::Never,
         agent9_types::IdempotencySemantics::KeyRequired,
     );
     provider.error = Some(CallError::Provider("recorded failure".into()));
     let calls = provider.calls.clone();
-    let target = b.register(Arc::new(provider));
+    let target = b.register(Arc::new(provider)).unwrap();
     let grant = root_grant(&b, Rights::INVOKE);
     let token = *cp.issue_cap(target, grant, TaskId::new(1)).token_bytes();
     let args = serde_json::json!({"idempotency_key": "failed-replay-key"});
@@ -1745,11 +1765,11 @@ async fn idempotency_replays_failed_terminal_audit() {
 async fn idempotency_in_flight_and_conflict_preserve_record_and_audit() {
     let b = broker();
     let cp = ControlPlane::new(&b);
-    let capability = b.ids().capability();
+    let capability = b.ids().capability().unwrap();
     let (provider, started, release) = CountingProvider::blocking(capability);
     let provider = Arc::new(provider);
     let calls = provider.calls.clone();
-    let target = b.register(provider);
+    let target = b.register(provider).unwrap();
     let grant = root_grant(&b, Rights::INVOKE);
     let cap = cp.issue_cap(target, grant, TaskId::new(1));
     let token = *cap.token_bytes();
@@ -1821,8 +1841,8 @@ async fn idempotency_does_not_cross_capabilities_or_requests() {
     let b = broker();
     let cp = ControlPlane::new(&b);
     let task = TaskId::new(1);
-    let capability_a = b.ids().capability();
-    let capability_b = b.ids().capability();
+    let capability_a = b.ids().capability().unwrap();
+    let capability_b = b.ids().capability().unwrap();
     let provider_a = Arc::new(CountingProvider::new(
         capability_a,
         "idempotency-a",
@@ -1837,8 +1857,8 @@ async fn idempotency_does_not_cross_capabilities_or_requests() {
     ));
     let calls_a = provider_a.calls.clone();
     let calls_b = provider_b.calls.clone();
-    let target_a = b.register(provider_a);
-    let target_b = b.register(provider_b);
+    let target_a = b.register(provider_a).unwrap();
+    let target_b = b.register(provider_b).unwrap();
     let grant = root_grant(&b, Rights::INVOKE);
     let cap_a = cp.issue_cap(target_a, grant.clone(), task);
     let cap_b = cp.issue_cap(target_b, grant, task);
@@ -1876,16 +1896,20 @@ async fn idempotency_does_not_cross_capabilities_or_requests() {
 #[tokio::test]
 async fn concurrent_sibling_invocations_cannot_overspend_parent() {
     let b = broker();
-    let target = b.register(Arc::new(agent9_capability::TypedAdapter::new(
-        b.ids().capability(),
-        DollarProvider,
-    )));
+    let target = b
+        .register(Arc::new(agent9_capability::TypedAdapter::new(
+            b.ids().capability().unwrap(),
+            DollarProvider,
+        )))
+        .unwrap();
     let cp = ControlPlane::new(&b);
-    let parent = cp.issue_grant(
-        PrincipalId::new(1),
-        Rights::INVOKE | Rights::DELEGATE,
-        limits(Some(100), Some(Money::from_dollars(3)), 3),
-    );
+    let parent = cp
+        .issue_grant(
+            PrincipalId::new(1),
+            Rights::INVOKE | Rights::DELEGATE,
+            limits(Some(100), Some(Money::from_dollars(3)), 3),
+        )
+        .unwrap();
     let first = cp
         .delegate(
             &parent,
@@ -1948,8 +1972,8 @@ async fn concurrent_sibling_invocations_cannot_overspend_parent() {
 #[tokio::test]
 async fn parent_approval_does_not_authorize_child() {
     let b = broker();
-    let capability = b.ids().capability();
-    let target = b.register(deploy(capability));
+    let capability = b.ids().capability().unwrap();
+    let target = b.register(deploy(capability)).unwrap();
     let cp = ControlPlane::new(&b);
     let parent = root_grant(&b, Rights::INVOKE | Rights::DELEGATE);
     let child = cp
@@ -2024,8 +2048,8 @@ fn parent_with_tools(
     Arc<agent9_grant::Grant>,
     Arc<agent9_namespace::NamespaceSnapshot>,
 ) {
-    let editor = b.register(echo(b.ids().capability()));
-    let deploy = b.register(deploy(b.ids().capability()));
+    let editor = b.register(echo(b.ids().capability().unwrap())).unwrap();
+    let deploy = b.register(deploy(b.ids().capability().unwrap())).unwrap();
     let parent = root_grant(b, Rights::INVOKE | Rights::MOUNT | Rights::DELEGATE);
     let cp = ControlPlane::new(b);
     let namespace = NamespaceBuilder::new(TaskId::new(1), None)
@@ -2062,7 +2086,7 @@ fn selected(path: &str, rights: Rights) -> ChildMount {
 async fn child_token_rejects_parent_task() {
     let b = broker();
     let cp = ControlPlane::new(&b);
-    let capability = b.ids().capability();
+    let capability = b.ids().capability().unwrap();
     let provider = Arc::new(CountingProvider::new(
         capability,
         "child",
@@ -2070,7 +2094,7 @@ async fn child_token_rejects_parent_task() {
         agent9_types::IdempotencySemantics::None,
     ));
     let calls = provider.calls.clone();
-    let target = b.register(provider);
+    let target = b.register(provider).unwrap();
     let parent = root_grant(&b, Rights::INVOKE | Rights::DELEGATE);
     let path = AgentPath::parse("/task/tools/editor").unwrap();
     let parent_ns = NamespaceBuilder::new(TaskId::new(1), None)
@@ -2175,7 +2199,7 @@ async fn derived_namespace_limits_child_authority() {
     assert_eq!(second, BrokerError::Denied("call budget exhausted".into()));
 
     let revocation_start = b.events().len();
-    cp.revoke(&parent);
+    cp.revoke(&parent).unwrap();
     assert!(child_grant.is_revoked());
     assert!(child_grant.cancellation().is_cancelled());
     let entries = b.events().entries();
@@ -2384,7 +2408,7 @@ fn delegation_and_revocation_events_are_ordered() {
                 let parent = parent.clone();
                 scope.spawn(move || {
                     barrier.wait();
-                    ControlPlane::new(&b).revoke(&parent);
+                    ControlPlane::new(&b).revoke(&parent).unwrap();
                 })
             };
             revoke.join().unwrap();
@@ -2430,13 +2454,19 @@ fn delegation_and_revocation_events_are_ordered() {
 #[tokio::test]
 async fn zero_estimate_provider_cannot_repeat_after_exhausting_budget() {
     let b = broker();
-    let target = b.register(Arc::new(SurpriseCostProvider::new(b.ids().capability())));
+    let target = b
+        .register(Arc::new(SurpriseCostProvider::new(
+            b.ids().capability().unwrap(),
+        )))
+        .unwrap();
     let cp = ControlPlane::new(&b);
-    let grant = cp.issue_grant(
-        PrincipalId::new(1),
-        Rights::INVOKE,
-        limits(Some(100), Some(Money::from_dollars(1)), 0),
-    );
+    let grant = cp
+        .issue_grant(
+            PrincipalId::new(1),
+            Rights::INVOKE,
+            limits(Some(100), Some(Money::from_dollars(1)), 0),
+        )
+        .unwrap();
     let token = *cp
         .issue_cap(target, grant.clone(), TaskId::new(1))
         .token_bytes();

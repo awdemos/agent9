@@ -93,19 +93,21 @@ async fn mcp_tool_through_broker() {
 
     let events = EventLog::new();
     let broker = Arc::new(Broker::new(events.clone(), ArtifactStore::new()));
-    let target = broker.register(add);
-    let g = ControlPlane::new(&broker).issue_grant(
-        PrincipalId::new(1),
-        Rights::INVOKE,
-        GrantLimits {
-            expires_at: in_seconds(60),
-            max_calls: Some(5),
-            max_cost: Some(Money::from_dollars(1)),
-            max_delegation_depth: 0,
-            argument_schema: None,
-            scopes: vec![],
-        },
-    );
+    let target = broker.register(add).unwrap();
+    let g = ControlPlane::new(&broker)
+        .issue_grant(
+            PrincipalId::new(1),
+            Rights::INVOKE,
+            GrantLimits {
+                expires_at: in_seconds(60),
+                max_calls: Some(5),
+                max_cost: Some(Money::from_dollars(1)),
+                max_delegation_depth: 0,
+                argument_schema: None,
+                scopes: vec![],
+            },
+        )
+        .unwrap();
     let token = *ControlPlane::new(&broker)
         .issue_cap(target, g, TaskId::new(1))
         .token_bytes();

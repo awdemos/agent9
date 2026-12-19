@@ -43,8 +43,10 @@ async fn remote_invoke_through_broker() {
 
     let events = EventLog::new();
     let broker = Arc::new(Broker::new(events.clone(), ArtifactStore::new()));
-    let target = broker.register(remote);
-    let g = ControlPlane::new(&broker).issue_grant(PrincipalId::new(1), Rights::INVOKE, limits());
+    let target = broker.register(remote).unwrap();
+    let g = ControlPlane::new(&broker)
+        .issue_grant(PrincipalId::new(1), Rights::INVOKE, limits())
+        .unwrap();
     let ns = NamespaceBuilder::new(TaskId::new(1), None)
         .mount_capability(
             "/task/tools/deploy",
@@ -99,8 +101,10 @@ async fn crash_after_commit_is_unknown_and_reconciles() {
     let remote = RemoteCapability::connect(addr).await.unwrap();
     let events = EventLog::new();
     let broker = Arc::new(Broker::new(events.clone(), ArtifactStore::new()));
-    let target = broker.register(remote);
-    let g = ControlPlane::new(&broker).issue_grant(PrincipalId::new(1), Rights::INVOKE, limits());
+    let target = broker.register(remote).unwrap();
+    let g = ControlPlane::new(&broker)
+        .issue_grant(PrincipalId::new(1), Rights::INVOKE, limits())
+        .unwrap();
     let token = *ControlPlane::new(&broker)
         .issue_cap(target, g.clone(), TaskId::new(1))
         .token_bytes();
@@ -195,8 +199,10 @@ async fn remote_progress_streams() {
     let remote = RemoteCapability::connect(addr).await.unwrap();
     let events = EventLog::new();
     let broker = Arc::new(Broker::new(events.clone(), ArtifactStore::new()));
-    let target = broker.register(remote);
-    let g = ControlPlane::new(&broker).issue_grant(PrincipalId::new(1), Rights::INVOKE, limits());
+    let target = broker.register(remote).unwrap();
+    let g = ControlPlane::new(&broker)
+        .issue_grant(PrincipalId::new(1), Rights::INVOKE, limits())
+        .unwrap();
     let token = *ControlPlane::new(&broker)
         .issue_cap(target, g, TaskId::new(1))
         .token_bytes();

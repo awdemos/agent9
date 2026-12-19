@@ -8,8 +8,8 @@ mod path;
 mod pattern;
 
 pub use ids::{
-    ApprovalId, ArtifactId, CapabilityId, GrantId, IdGen, InvocationId, PrincipalId, ResourceId,
-    TargetId, TaskId,
+    ApprovalId, ArtifactId, CapabilityId, GrantId, IdAllocator, IdGen, IdGenError, InvocationId,
+    PrincipalId, ResourceId, TargetId, TaskId,
 };
 pub use path::{AgentPath, PathError};
 pub use pattern::ResourcePattern;
