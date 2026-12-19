@@ -122,6 +122,10 @@ impl Grant {
                 depth: snapshot.depth,
                 state,
                 children: Arc::new(Mutex::new(Vec::new())),
+                tree_lock: parent.as_ref().map_or_else(
+                    || Arc::new(Mutex::new(())),
+                    |parent| parent.tree_lock.clone(),
+                ),
             });
             if let Some(parent) = parent {
                 parent

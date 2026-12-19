@@ -231,7 +231,7 @@ impl Broker {
             .cloned()
             .ok_or(BrokerError::ProviderBindingMismatch)?;
         let descriptor = provider.descriptor();
-        if descriptor.id != expected.id || descriptor.version != expected.version {
+        if !descriptors_match(&descriptor, &expected) {
             return Err(BrokerError::ProviderBindingMismatch);
         }
         self.providers
@@ -489,8 +489,8 @@ impl Broker {
         )?;
         crash_after("requested");
 
-        // 2. Revocation / deadline / rights / call budget + approval policy.
-        if let Err(error) = grant.check_invoke() {
+        // 2. Revocation / deadline / rights + approval policy.
+        if let Err(error) = grant.check_authority() {
             return Err(self.deny(invocation_record, &error.to_string()));
         }
         if cap.task() != task_id {
@@ -620,6 +620,19 @@ impl Broker {
             agent9_types::IdempotencySemantics::None => None,
         };
 
+        if let Err(error) = grant.check_invoke() {
+            let denial = self.deny(invocation_record, &error.to_string());
+            if matches!(denial, BrokerError::Denied(_)) {
+                self.remove_new_idempotency(
+                    invocation,
+                    grant.id(),
+                    descriptor.id,
+                    idem_key.as_deref(),
+                );
+            }
+            return Err(denial);
+        }
+
         // 5. Atomically reserve budget and authorize the persisted invocation.
         invocation_record.stage = InvocationStage::Reserved;
         let mut authorized_events = Vec::with_capacity(2);
@@ -702,6 +715,13 @@ impl Broker {
             artifacts: ScopedArtifactWriter::new(self.artifacts.clone(), invocation),
             progress: progress_tx,
         };
+        self.in_flight.lock().expect("in-flight poisoned").insert(
+            invocation,
+            InFlight {
+                cancellation: cancel.clone(),
+                grant_chain: grant.grant_chain(),
+            },
+        );
         invocation_record.stage = InvocationStage::Started;
         let started = (|| {
             let mut batch = WriteBatch::new();
@@ -723,13 +743,6 @@ impl Broker {
             return Err(error);
         }
         crash_after("started");
-        self.in_flight.lock().expect("in-flight poisoned").insert(
-            invocation,
-            InFlight {
-                cancellation: cancel.clone(),
-                grant_chain: grant.grant_chain(),
-            },
-        );
 
         // Drain provider progress notes into the event log.
         let events_for_progress = self.events.clone();
@@ -880,7 +893,6 @@ impl Broker {
             }
             Ok(())
         });
-        let terminal_committed = adjustment.is_ok();
         if let Err(error) = adjustment {
             apply_audit_failure(
                 &mut terminal,
@@ -895,7 +907,7 @@ impl Broker {
                 record.invocation == invocation
                     && matches!(record.outcome, IdempotencyOutcome::InFlight)
             });
-            if replace && (self.store.is_none() || terminal_committed) {
+            if replace {
                 let recorded_result = match &result {
                     Ok(output) => Ok(output.value.clone()),
                     Err(error) => Err(error.clone()),
@@ -1041,6 +1053,24 @@ impl Broker {
         self.events.append_with(event, batch)?;
         Ok(())
     }
+}
+
+fn descriptors_match(
+    actual: &agent9_types::Descriptor,
+    expected: &agent9_types::Descriptor,
+) -> bool {
+    actual.id == expected.id
+        && actual.version == expected.version
+        && actual.input_schema.as_value() == expected.input_schema.as_value()
+        && actual.output_schema.as_value() == expected.output_schema.as_value()
+        && actual.effects.mutates_state == expected.effects.mutates_state
+        && actual.effects.external_side_effects == expected.effects.external_side_effects
+        && actual.effects.potentially_irreversible == expected.effects.potentially_irreversible
+        && actual.effects.declared_write_scopes == expected.effects.declared_write_scopes
+        && actual.effects.compensation == expected.effects.compensation
+        && actual.approval == expected.approval
+        && actual.idempotency == expected.idempotency
+        && actual.declared_cost == expected.declared_cost
 }
 
 fn apply_audit_failure(
@@ -1356,25 +1386,32 @@ impl<'a> ControlPlane<'a> {
         let _guard = self.broker.control.lock().expect("control poisoned");
         self.broker.require_owned_grant(grant)?;
         let tree = grant.revocation_tree();
-        let mut batch = WriteBatch::new();
-        if self.broker.store.is_some() {
-            let grants = self.broker.grants.lock().expect("grants poisoned");
-            for id in &tree {
-                let grant = grants.get(id).ok_or_else(|| {
-                    StoreError::InvalidRecord(format!("missing revocation grant {id}"))
-                })?;
-                let mut snapshot = grant.snapshot();
-                snapshot.revoked = true;
-                persistence::put_grant(&mut batch, &snapshot)?;
+        let mut revocation_event_error = None;
+        if let Err(error) = grant.revoke_with(|snapshots| {
+            let mut batch = WriteBatch::new();
+            if self.broker.store.is_some() {
+                for snapshot in snapshots {
+                    persistence::put_grant(&mut batch, snapshot)?;
+                }
             }
+            if let Err(error) = self.broker.events.append_many_with(
+                tree.into_iter()
+                    .map(|grant| Event::GrantRevoked { grant })
+                    .collect(),
+                batch,
+            ) {
+                revocation_event_error = Some(error);
+                return Err(StoreError::InvalidRecord(
+                    "revocation event commit failed".into(),
+                ));
+            }
+            Ok(())
+        }) {
+            if let Some(event_error) = revocation_event_error {
+                return Err(event_error.into());
+            }
+            return Err(error.into());
         }
-        self.broker.events.append_many_with(
-            tree.into_iter()
-                .map(|grant| Event::GrantRevoked { grant })
-                .collect(),
-            batch,
-        )?;
-        grant.revoke();
         Ok(())
     }
 }
