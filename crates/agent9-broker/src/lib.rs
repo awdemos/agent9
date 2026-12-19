@@ -1170,15 +1170,11 @@ impl Broker {
             .iter()
             .filter(|grant| !grant.limits().scopes.is_empty())
             .collect();
-        if scoped.is_empty() {
-            return Ok(());
-        }
-
         let side_effecting = descriptor.effects.mutates_state
             || descriptor.effects.external_side_effects
             || descriptor.effects.potentially_irreversible;
         let Some(bindings) = args.get("resources") else {
-            if side_effecting {
+            if !scoped.is_empty() && side_effecting {
                 return Err("scoped side-effecting invocation requires resources".into());
             }
             return Ok(());
