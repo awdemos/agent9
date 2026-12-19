@@ -14,12 +14,14 @@ agent9-grant = { path = "crates/agent9-grant" }
 agent9-namespace = { path = "crates/agent9-namespace" }
 agent9-broker = { path = "crates/agent9-broker" }
 agent9-provider = { path = "crates/agent9-provider" }
+agent9-store = { path = "crates/agent9-store" }
 
 async-trait = "0.1"
 bitflags = { version = "2.13", features = ["serde"] }
 blake3 = "1.8"
 jsonschema = { version = "0.66", default-features = false }
 rand = "0.10"
+rusqlite = { version = "0.43", features = ["bundled"] }
 schemars = "1.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
