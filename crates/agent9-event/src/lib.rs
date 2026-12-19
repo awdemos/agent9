@@ -1,10 +1,12 @@
-//! Append-only, hash-chained event log and content-addressed artifact store
-//! (DESIGN.md section 7).
+//! Persistent or in-memory hash-chained events and content-addressed artifacts.
 //!
-//! The hash chain gives tamper *evidence* within one process's log; it does
-//! not replace access control or trustworthy storage. Large or sensitive
-//! payloads belong in the artifact store referenced by id, never inlined
-//! into events.
+//! A shared [`agent9_store::WriteBatch`] can commit events with their broker
+//! state transition. Durable appends and artifact writes update caches only
+//! after commit and return storage or serialization errors. Recovery validates
+//! the complete event chain and artifact identities and digests. The hash chain
+//! gives tamper evidence; it does not replace access control or trustworthy
+//! storage. Large or sensitive payloads belong in the artifact store referenced
+//! by ID, never inlined into events.
 
 use agent9_store::{Namespace, Store, StoreError, WriteBatch};
 use agent9_types::{
@@ -142,6 +144,11 @@ impl EventLog {
         Arc::new(EventLog::default())
     }
 
+    /// Recovers and verifies the complete persisted event chain.
+    ///
+    /// # Errors
+    ///
+    /// Returns storage, serialization, sequence-key, or chain-validation errors.
     pub fn recover(store: Arc<dyn Store>) -> Result<Arc<EventLog>, EventError> {
         let mut entries = store
             .entries(Namespace::Events)?
@@ -166,6 +173,11 @@ impl EventLog {
         Ok(log)
     }
 
+    /// Appends an event, updating the in-memory chain only after any commit.
+    ///
+    /// # Errors
+    ///
+    /// Returns serialization or durable-storage errors without caching the event.
     pub fn append(&self, event: Event) -> Result<LoggedEvent, EventError> {
         self.append_with(event, WriteBatch::new())
     }
@@ -279,6 +291,11 @@ impl ArtifactStore {
         Arc::new(ArtifactStore::default())
     }
 
+    /// Recovers artifacts after validating IDs, unique digests, and contents.
+    ///
+    /// # Errors
+    ///
+    /// Returns storage, serialization, or invalid-artifact errors.
     pub fn recover(store: Arc<dyn Store>) -> Result<Arc<ArtifactStore>, ArtifactError> {
         let records = store.entries(Namespace::Artifacts)?;
         let mut inner = BTreeMap::new();
@@ -306,7 +323,11 @@ impl ArtifactStore {
         }))
     }
 
-    /// Store bytes and return the stable ID of the content-addressed artifact.
+    /// Stores bytes and returns the stable content-addressed artifact ID.
+    ///
+    /// # Errors
+    ///
+    /// Returns serialization or storage errors without updating either cache.
     pub fn put(&self, bytes: Vec<u8>) -> ArtifactResult<ArtifactId> {
         let digest = blake3::hash(&bytes).to_hex().to_string();
         let mut index = self.digest_index.lock().expect("artifact index poisoned");

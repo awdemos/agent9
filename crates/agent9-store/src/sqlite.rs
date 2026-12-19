@@ -16,6 +16,15 @@ pub struct SqliteStore {
 }
 
 impl SqliteStore {
+    /// Opens schema v1 with exclusive single-writer ownership.
+    ///
+    /// WAL and `synchronous=NORMAL` target process crashes, not host power-loss
+    /// durability. A second live writer returns [`StoreError::WriterLocked`].
+    ///
+    /// # Errors
+    ///
+    /// Returns I/O, SQLite, invalid-metadata, or unsupported-schema errors.
+    /// Newer schemas are rejected without migration.
     pub fn open(path: impl AsRef<Path>) -> Result<Arc<Self>, StoreError> {
         let path = path.as_ref();
         if let Some(parent) = path.parent()

@@ -1,6 +1,8 @@
-//! Typed identifier newtypes over `u64` plus memory or durable allocation.
+//! Typed identifier newtypes over `u64` plus fallible memory or durable allocation.
 //!
-//! Ids are opaque to agents; they carry no authority by themselves.
+//! IDs are opaque to agents and carry no authority. Persistent allocation
+//! commits the high-water mark before returning an ID. A later failure or crash
+//! can leave a permanent gap, but an allocated ID is never reused.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};

@@ -1,11 +1,14 @@
-//! The capability broker: the single authorized path to every provider
-//! (DESIGN.md sections 1 and 5).
+//! The capability broker: the single authorized path to every provider.
 //!
-//! Pipeline per invocation:
-//! resolve -> authenticate handle -> digest and log request -> task and grant
-//! pre-checks -> policy/approval -> grant argument constraints -> idempotency
-//! and budget reservation -> log Authorized -> execute with cancellation and
-//! deadline -> commit artifacts -> settle cost -> log terminal outcome.
+//! Persistent invocations commit Requested, Reserved, Started, and Completed
+//! stages. Exact ancestor budget snapshots and idempotency transitions share
+//! those transactions with their events. [`Broker::recover`] restores authority
+//! and stable tokens, reconciles every interrupted invocation as structured
+//! `Unknown` without provider execution, and leaves completed outcomes intact.
+//! Providers must be rebound with complete descriptor equality after recovery.
+//!
+//! Crash controls used by the subprocess recovery tests are gated by `test-util`.
+//! They are test support, not production crash hooks.
 
 mod persistence;
 
@@ -159,6 +162,18 @@ impl Broker {
         }
     }
 
+    /// Recovers durable authority and reconciles interrupted invocations.
+    ///
+    /// Every interrupted stage emits one `Unknown` terminal event and completes
+    /// a matching key with structured `CallError::Unknown`. Requested-only
+    /// recovery adds no budget. Reserved and started recovery preserves exact
+    /// estimates and call attempts. Repeated recovery is idempotent and no
+    /// provider executes.
+    ///
+    /// # Errors
+    ///
+    /// Returns invalid-record, storage, serialization, event-chain, artifact,
+    /// or reconciliation-commit errors. Providers must subsequently be rebound.
     pub fn recover(store: Arc<dyn Store>) -> Result<Broker, BrokerError> {
         let events = EventLog::recover(store.clone())?;
         let artifacts = ArtifactStore::recover(store.clone()).map_err(|error| match error {
@@ -226,6 +241,15 @@ impl Broker {
         self.registry.snapshots().len()
     }
 
+    /// Rebinds a recovered target without changing its stable tokens or grants.
+    ///
+    /// ID, version, schemas, effects, approval, idempotency, and declared cost
+    /// must all equal the persisted descriptor.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BrokerError::ProviderBindingMismatch`] for an unknown target or
+    /// any descriptor mismatch.
     pub fn rebind_provider(
         &self,
         target: agent9_types::TargetId,
@@ -266,9 +290,16 @@ impl Broker {
         &self.artifacts
     }
 
-    /// Register a provider implementation. Returns the private target id;
-    /// the caller binds it into a `Cap` and mounts that. Agents never see
-    /// the provider object.
+    /// Registers a provider and returns its private target ID.
+    ///
+    /// The caller binds the target into a `Cap` and mounts it. Agents never see
+    /// the provider object. Persistent registration stores the complete
+    /// descriptor before publishing either provider map.
+    ///
+    /// # Errors
+    ///
+    /// Returns ID allocation, serialization, event, or storage errors. A failed
+    /// commit can leave a durable ID gap but does not publish the provider.
     pub fn register(
         &self,
         provider: Arc<dyn Capability>,
@@ -318,9 +349,15 @@ impl Broker {
             .ok_or(BrokerError::UnknownHandle)
     }
 
-    /// Issue an approval bound to a canonical request. The approver must be
-    /// a distinct principal from the requester (checked by the caller /
-    /// control plane; the broker records who decided).
+    /// Issues an approval bound to a canonical request.
+    ///
+    /// The approver must be distinct from the requester, as checked by the
+    /// caller or control plane. The broker records who decided.
+    ///
+    /// # Errors
+    ///
+    /// Returns invalid-expiry, ID allocation, event, or storage errors. Approval
+    /// state is published only after its durable record and event commit.
     #[expect(
         clippy::too_many_arguments,
         reason = "approval bindings are explicit at this trusted API"
@@ -422,7 +459,16 @@ impl Broker {
         hasher.finalize().to_hex().to_string()
     }
 
-    /// Resolve an opaque token and invoke through the live registered grant.
+    /// Resolves an opaque token and invokes through the live registered grant.
+    ///
+    /// A completed keyed replay returns its recorded outcome before the budget
+    /// check, including structured `Unknown` after budget exhaustion.
+    ///
+    /// # Errors
+    ///
+    /// Returns handle, authority, approval, idempotency, provider, ID, event, or
+    /// storage errors. An interrupted or audit-incomplete provider outcome is
+    /// `Unknown`; recovery never re-executes its provider.
     pub async fn invoke(
         self: &Arc<Self>,
         token: &[u8; 32],
@@ -1213,7 +1259,14 @@ impl<'a> ControlPlane<'a> {
         ControlPlane { broker }
     }
 
-    /// Mint and register a capability for a provider target and grant.
+    /// Mints and registers a capability for a provider target and grant.
+    ///
+    /// Issuance checks live and persistent token uniqueness before publishing
+    /// the stable token.
+    ///
+    /// # Errors
+    ///
+    /// Returns grant-identity, duplicate-token, event, or storage errors.
     pub fn issue_cap(
         &self,
         target: agent9_types::TargetId,
@@ -1249,6 +1302,12 @@ impl<'a> ControlPlane<'a> {
         Ok(cap)
     }
 
+    /// Issues a root grant, committing any persistent snapshot before registration.
+    ///
+    /// # Errors
+    ///
+    /// Returns ID allocation, event, or storage errors. A failed commit leaves
+    /// a durable ID gap without registering the grant.
     pub fn issue_grant(
         &self,
         principal: PrincipalId,
@@ -1282,6 +1341,11 @@ impl<'a> ControlPlane<'a> {
     /// Successful persistence makes finalization infallible. Concurrent parent
     /// revocation produces a linked, revoked child, while parent expiry leaves
     /// the child linked with its attenuated expiry.
+    ///
+    /// # Errors
+    ///
+    /// Returns grant-identity, attenuation, ID, event, or storage errors. A
+    /// failed commit leaves no linked or registered child and skips its ID.
     pub fn delegate(
         &self,
         parent: &Arc<agent9_grant::Grant>,
@@ -1311,7 +1375,13 @@ impl<'a> ControlPlane<'a> {
         Ok(child)
     }
 
-    /// Derive a child snapshot by delegating selected mounts from a parent.
+    /// Derives a child snapshot by delegating selected mounts from a parent.
+    ///
+    /// # Errors
+    ///
+    /// Returns mount, capability, attenuation, namespace, ID, event, or storage
+    /// errors. Grants committed before a later failure are revoked and recorded
+    /// as derivation rollback history.
     pub fn derive_namespace(
         &self,
         parent: &agent9_namespace::NamespaceSnapshot,
@@ -1401,6 +1471,12 @@ impl<'a> ControlPlane<'a> {
         }
     }
 
+    /// Revokes a live grant tree using store-first shared budget locking.
+    ///
+    /// # Errors
+    ///
+    /// Returns grant-identity, event, or storage errors. A failed commit does
+    /// not publish revocation or cancellation in memory.
     pub fn revoke(&self, grant: &Arc<agent9_grant::Grant>) -> Result<(), DeriveNamespaceError> {
         let _guard = self.broker.control.lock().expect("control poisoned");
         self.broker.require_owned_grant(grant)?;
