@@ -80,13 +80,15 @@ define_id!(
 
 pub trait IdAllocator: Send + Sync + std::fmt::Debug {
     fn next_id(&self) -> Result<u64, IdGenError>;
-    fn reserve_next(&self, next: u64) -> Result<(), IdGenError>;
+    fn reserve_next(&self, expected: u64, next: u64) -> Result<(), IdGenError>;
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum IdGenError {
     #[error("persistent ID allocation failed: {0}")]
     Storage(String),
+    #[error("persistent ID high-water claim conflict")]
+    Conflict,
     #[error("ID space exhausted")]
     Exhausted,
 }
@@ -121,24 +123,29 @@ impl IdGen {
 
     fn next_id(&self) -> Result<u64, IdGenError> {
         let mut next = self.next.lock().expect("ID generator poisoned");
-        let current = match *next {
+        let mut current = match *next {
             Some(current) => current,
-            None => {
-                let current = self
-                    .allocator
-                    .as_ref()
-                    .expect("uninitialized generator has an allocator")
-                    .next_id()?;
-                *next = Some(current);
-                current
-            }
+            None => self
+                .allocator
+                .as_ref()
+                .expect("uninitialized generator has an allocator")
+                .next_id()?,
         };
-        let reserved = current.checked_add(1).ok_or(IdGenError::Exhausted)?;
-        if let Some(allocator) = &self.allocator {
-            allocator.reserve_next(reserved)?;
+        loop {
+            let reserved = current.checked_add(1).ok_or(IdGenError::Exhausted)?;
+            if let Some(allocator) = &self.allocator {
+                match allocator.reserve_next(current, reserved) {
+                    Ok(()) => {}
+                    Err(IdGenError::Conflict) => {
+                        current = allocator.next_id()?;
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            *next = Some(reserved);
+            return Ok(current);
         }
-        *next = Some(reserved);
-        Ok(current)
     }
 
     pub fn task(&self) -> Result<TaskId, IdGenError> {
@@ -186,14 +193,18 @@ mod tests {
     #[derive(Debug)]
     struct FailingAllocator {
         fail: std::sync::atomic::AtomicBool,
+        reads: std::sync::atomic::AtomicUsize,
     }
 
     impl IdAllocator for FailingAllocator {
         fn next_id(&self) -> Result<u64, IdGenError> {
-            Ok(0)
+            let read = self
+                .reads
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(if read == 0 { 7 } else { 11 })
         }
 
-        fn reserve_next(&self, _next: u64) -> Result<(), IdGenError> {
+        fn reserve_next(&self, _expected: u64, _next: u64) -> Result<(), IdGenError> {
             if self.fail.load(std::sync::atomic::Ordering::Relaxed) {
                 Err(IdGenError::Storage("injected".into()))
             } else {
@@ -206,6 +217,7 @@ mod tests {
     fn failed_id_reservation_does_not_advance_counter() {
         let allocator = Arc::new(FailingAllocator {
             fail: std::sync::atomic::AtomicBool::new(true),
+            reads: std::sync::atomic::AtomicUsize::new(0),
         });
         let ids = IdGen::persistent(allocator.clone());
 
@@ -216,7 +228,11 @@ mod tests {
         allocator
             .fail
             .store(false, std::sync::atomic::Ordering::Relaxed);
-        assert_eq!(ids.capability().unwrap(), CapabilityId::new(0));
+        assert_eq!(ids.capability().unwrap(), CapabilityId::new(11));
+        assert_eq!(
+            allocator.reads.load(std::sync::atomic::Ordering::Relaxed),
+            2
+        );
     }
 
     #[derive(Debug)]
@@ -227,7 +243,7 @@ mod tests {
             Ok(u64::MAX)
         }
 
-        fn reserve_next(&self, _next: u64) -> Result<(), IdGenError> {
+        fn reserve_next(&self, _expected: u64, _next: u64) -> Result<(), IdGenError> {
             panic!("exhausted IDs must not reserve another value")
         }
     }
