@@ -1181,6 +1181,7 @@ impl Broker {
         let grant = record.grant;
         record.stage = InvocationStage::Completed;
         record.terminal = Some(TerminalState::Cancelled);
+        let mut cleanup_event_error = None;
         let cleanup = reservation.release_with(|snapshots| {
             let mut batch = WriteBatch::new();
             if self.store.is_some() {
@@ -1192,16 +1193,19 @@ impl Broker {
                     persistence::delete_idempotency(&mut batch, grant, capability, key);
                 }
             }
-            self.events
-                .append_with(
-                    Event::InvocationFailed {
-                        invocation,
-                        terminal: TerminalState::Cancelled,
-                        error: reason.to_string(),
-                    },
-                    batch,
-                )
-                .map_err(|error| StoreError::InvalidRecord(error.to_string()))?;
+            if let Err(error) = self.events.append_with(
+                Event::InvocationFailed {
+                    invocation,
+                    terminal: TerminalState::Cancelled,
+                    error: reason.to_string(),
+                },
+                batch,
+            ) {
+                cleanup_event_error = Some(error);
+                return Err(StoreError::InvalidRecord(
+                    "pre-start cleanup event commit failed".into(),
+                ));
+            }
             Ok(())
         });
         match cleanup {
@@ -1212,9 +1216,10 @@ impl Broker {
             Err(agent9_grant::GrantTransactionError::Check(error)) => {
                 Err(BrokerError::Grant(error))
             }
-            Err(agent9_grant::GrantTransactionError::Store(error)) => {
-                Err(BrokerError::Storage(error))
-            }
+            Err(agent9_grant::GrantTransactionError::Store(error)) => match cleanup_event_error {
+                Some(event_error) => Err(BrokerError::Event(event_error)),
+                None => Err(BrokerError::Storage(error)),
+            },
         }
     }
 

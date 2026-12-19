@@ -401,6 +401,21 @@ impl agent9_capability::Capability for ProgressForgeryProvider {
     }
 }
 
+#[derive(Debug)]
+struct InjectedCleanupSource(std::io::Error);
+
+impl std::fmt::Display for InjectedCleanupSource {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("injected pre-start cleanup failure")
+    }
+}
+
+impl std::error::Error for InjectedCleanupSource {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
 struct ReservedCommitBarrier {
     entered: std::sync::mpsc::SyncSender<InvocationId>,
     release: std::sync::mpsc::Receiver<()>,
@@ -546,9 +561,9 @@ impl agent9_store::Store for ReservedCommitStore {
                 .fail_cleanup
                 .swap(false, std::sync::atomic::Ordering::SeqCst)
         {
-            return Err(agent9_store::StoreError::InvalidRecord(
-                "injected pre-start cleanup failure".into(),
-            ));
+            return Err(agent9_store::StoreError::Io(std::io::Error::other(
+                InjectedCleanupSource(std::io::Error::other("cleanup source")),
+            )));
         }
         let reserved = batch.operations.iter().find_map(|operation| {
             let agent9_store::Operation::Put {
@@ -1783,8 +1798,15 @@ async fn expired_deadline_cleanup_failure_preserves_in_flight_state() {
 
     let error = caller.await.unwrap().unwrap_err();
     assert!(
-        matches!(error, BrokerError::Storage(_) | BrokerError::Event(_)),
-        "cleanup failure was discarded: {error:?}"
+        matches!(
+            error,
+            BrokerError::Event(agent9_event::EventError::Storage(_))
+        ),
+        "cleanup failure lost its event taxonomy: {error:?}"
+    );
+    assert!(
+        std::error::Error::source(&error).is_some(),
+        "cleanup event error lost its source: {error:?}"
     );
     assert!(
         error
