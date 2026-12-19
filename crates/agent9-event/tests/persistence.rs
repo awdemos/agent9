@@ -1,6 +1,6 @@
 use agent9_event::{ArtifactStore, Event, EventLog};
 use agent9_store::{Namespace, SqliteStore, Store, StoreError, WriteBatch};
-use agent9_types::{ArtifactId, IdGen, TaskId};
+use agent9_types::{ArtifactId, IdAllocator, IdGen, IdGenError, TaskId};
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -185,6 +185,56 @@ fn recovery_rejects_a_broken_event_chain() {
 }
 
 #[test]
+fn recovery_rejects_an_event_under_the_wrong_sequence_key() {
+    let database = TestDatabase::new("misplaced-event");
+    let store = SqliteStore::open(database.path()).unwrap();
+    let events = EventLog::recover(store.clone()).unwrap();
+    let logged = events
+        .append(Event::NamespaceConstructed {
+            task: TaskId::new(5),
+            generation: 1,
+        })
+        .unwrap();
+    let value = serde_json::to_vec(&logged).unwrap();
+    let mut batch = WriteBatch::new();
+    batch.delete(Namespace::Events, 0_u64.to_be_bytes().to_vec());
+    batch.put(
+        Namespace::Events,
+        1_u64.to_be_bytes().to_vec(),
+        value.clone(),
+    );
+    store.commit(batch).unwrap();
+
+    let error = EventLog::recover(store.clone()).unwrap_err();
+
+    assert!(matches!(
+        error,
+        agent9_event::EventError::Storage(StoreError::InvalidRecord(_))
+    ));
+    assert_eq!(
+        store.read(Namespace::Events, &1_u64.to_be_bytes()).unwrap(),
+        Some(value),
+        "rejecting recovery must leave the original event untouched"
+    );
+}
+
+#[test]
+fn missing_next_id_metadata_is_a_storage_error() {
+    let database = TestDatabase::new("missing-next-id");
+    let store = SqliteStore::open(database.path()).unwrap();
+    let mut batch = WriteBatch::new();
+    batch.delete(Namespace::Meta, b"next_id".to_vec());
+    store.commit(batch).unwrap();
+
+    let error = store.next_id().unwrap_err();
+
+    assert_eq!(
+        error,
+        IdGenError::Storage("missing next_id metadata".into())
+    );
+}
+
+#[test]
 fn artifact_recovery_rejects_a_digest_mismatch() {
     let database = TestDatabase::new("broken-artifact");
     let store = SqliteStore::open(database.path()).unwrap();
@@ -212,6 +262,49 @@ fn artifact_recovery_rejects_a_digest_mismatch() {
         error,
         agent9_event::ArtifactError::Storage(StoreError::InvalidRecord(_))
     ));
+}
+
+#[test]
+fn artifact_recovery_rejects_duplicate_digests_without_overwriting_history() {
+    let database = TestDatabase::new("duplicate-artifact-digest");
+    let store = SqliteStore::open(database.path()).unwrap();
+    let artifacts = ArtifactStore::recover(store.clone()).unwrap();
+    let artifact = artifacts.put(b"original".to_vec()).unwrap();
+    let (_, value) = store
+        .entries(Namespace::Artifacts)
+        .unwrap()
+        .into_iter()
+        .find(|(key, _)| key == &artifact.get().to_be_bytes())
+        .unwrap();
+    let mut duplicate: serde_json::Value = serde_json::from_slice(&value).unwrap();
+    duplicate["id"] = serde_json::Value::Number(1.into());
+    let duplicate_value = serde_json::to_vec(&duplicate).unwrap();
+    let mut batch = WriteBatch::new();
+    batch.put(
+        Namespace::Artifacts,
+        1_u64.to_be_bytes().to_vec(),
+        duplicate_value.clone(),
+    );
+    store.commit(batch).unwrap();
+
+    let error = ArtifactStore::recover(store.clone()).unwrap_err();
+
+    assert!(matches!(
+        error,
+        agent9_event::ArtifactError::Storage(StoreError::InvalidRecord(message)) if message == "duplicate artifact digest"
+    ));
+    assert_eq!(
+        store
+            .read(Namespace::Artifacts, &0_u64.to_be_bytes())
+            .unwrap(),
+        Some(value)
+    );
+    assert_eq!(
+        store
+            .read(Namespace::Artifacts, &1_u64.to_be_bytes())
+            .unwrap(),
+        Some(duplicate_value)
+    );
 }
 
 #[derive(Debug)]

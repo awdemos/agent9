@@ -20,7 +20,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
-#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+#[derive(Debug, thiserror::Error)]
 pub enum BrokerError {
     #[error("unknown capability token")]
     UnknownHandle,
@@ -44,15 +44,31 @@ pub enum BrokerError {
     Provider(#[from] CallError),
     #[error(transparent)]
     Id(#[from] IdGenError),
-    #[error("event append failed: {0}")]
-    Event(String),
+    #[error(transparent)]
+    Event(#[from] EventError),
 }
 
-impl From<EventError> for BrokerError {
-    fn from(error: EventError) -> Self {
-        Self::Event(error.to_string())
+impl PartialEq for BrokerError {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::UnknownHandle, Self::UnknownHandle)
+            | (Self::InvalidTimeout, Self::InvalidTimeout)
+            | (Self::InvalidApprovalExpiry, Self::InvalidApprovalExpiry)
+            | (Self::IdempotencyConflict, Self::IdempotencyConflict)
+            | (Self::IdempotencyInFlight, Self::IdempotencyInFlight) => true,
+            (Self::Grant(left), Self::Grant(right)) => left == right,
+            (Self::Denied(left), Self::Denied(right)) => left == right,
+            (Self::InvalidGrantSchema(left), Self::InvalidGrantSchema(right)) => left == right,
+            (Self::ApprovalRequired(left), Self::ApprovalRequired(right)) => left == right,
+            (Self::Provider(left), Self::Provider(right)) => left == right,
+            (Self::Id(left), Self::Id(right)) => left == right,
+            (Self::Event(left), Self::Event(right)) => left.to_string() == right.to_string(),
+            _ => false,
+        }
     }
 }
+
+impl Eq for BrokerError {}
 
 /// A bound approval. Bindings per DESIGN.md section 5: principal + grant
 /// chain + capability identity and version + canonical arguments + request
@@ -469,14 +485,34 @@ impl Broker {
                 return Err(self.deny(invocation, &error.to_string()));
             }
         };
-        if let Some(approval) = approval {
-            self.events.append(Event::ApprovalGranted {
+        if let Some(approval) = approval
+            && let Err(error) = self.events.append(Event::ApprovalGranted {
                 invocation,
                 approval,
-            })?;
+            })
+        {
+            self.cleanup_pre_execution(
+                invocation,
+                grant.id(),
+                descriptor.id,
+                idem_key.as_deref(),
+                reservation,
+            );
+            return Err(error.into());
         }
-        self.events
-            .append(Event::InvocationAuthorized { invocation })?;
+        if let Err(error) = self
+            .events
+            .append(Event::InvocationAuthorized { invocation })
+        {
+            self.cleanup_pre_execution(
+                invocation,
+                grant.id(),
+                descriptor.id,
+                idem_key.as_deref(),
+                reservation,
+            );
+            return Err(error.into());
+        }
 
         // 6. Execute with deadline + cancellation.
         let cancel = grant.cancellation().child_token();
@@ -496,8 +532,16 @@ impl Broker {
                 grant_chain: grant.grant_chain(),
             },
         );
-        self.events
-            .append(Event::InvocationStarted { invocation })?;
+        if let Err(error) = self.events.append(Event::InvocationStarted { invocation }) {
+            self.cleanup_pre_execution(
+                invocation,
+                grant.id(),
+                descriptor.id,
+                idem_key.as_deref(),
+                reservation,
+            );
+            return Err(error.into());
+        }
 
         // Drain provider progress notes into the event log.
         let events_for_progress = self.events.clone();
@@ -561,12 +605,14 @@ impl Broker {
             .remove(&invocation);
         drop(cx);
         let _ = progress_shutdown_tx.send(());
-        progress_task.await.map_err(|error| {
-            BrokerError::Provider(CallError::Unknown(format!("progress task failed: {error}")))
-        })??;
+        let mut audit_error = match progress_task.await {
+            Ok(Ok(())) => None,
+            Ok(Err(error)) => Some(error.to_string()),
+            Err(error) => Some(format!("progress task failed: {error}")),
+        };
 
         // 7. Settle budget, log terminal outcome, record idempotency result.
-        let (terminal, result) = match outcome {
+        let (mut terminal, mut result) = match outcome {
             Ok(output) => {
                 reservation.settle(output.cost);
                 (TerminalState::Succeeded, Ok(output))
@@ -589,80 +635,66 @@ impl Broker {
             }
         };
 
-        match &result {
-            Ok(output) => {
-                if let Some(key) = &idem_key {
-                    let cache_key = (grant.id(), descriptor.id, key.clone());
-                    let mut table = self.idempotency.lock().expect("idempotency poisoned");
-                    #[cfg(test)]
-                    if let Some(hook) = self.finalization_hook.get() {
-                        hook(self.as_ref());
-                    }
-                    self.events.append(Event::InvocationSucceeded {
-                        invocation,
-                        terminal,
-                    })?;
-                    let replace = table.get(&cache_key).is_some_and(|record| {
-                        record.invocation == invocation
-                            && matches!(record.outcome, IdempotencyOutcome::InFlight)
-                    });
-                    if replace {
-                        table.insert(
-                            cache_key,
-                            IdempotencyRecord {
-                                invocation,
-                                request_digest: digest.clone(),
-                                outcome: IdempotencyOutcome::Completed {
-                                    result: Ok(output.value.clone()),
-                                    terminal,
-                                },
-                            },
-                        );
-                    }
-                } else {
-                    self.events.append(Event::InvocationSucceeded {
-                        invocation,
-                        terminal,
-                    })?;
-                }
+        let cache_key = idem_key
+            .as_ref()
+            .map(|key| (grant.id(), descriptor.id, key.clone()));
+        let mut table = cache_key
+            .as_ref()
+            .map(|_| self.idempotency.lock().expect("idempotency poisoned"));
+        #[cfg(test)]
+        if table.is_some()
+            && let Some(hook) = self.finalization_hook.get()
+        {
+            hook(self.as_ref());
+        }
+        let terminal_event = match &result {
+            Ok(_) => Event::InvocationSucceeded {
+                invocation,
+                terminal,
+            },
+            Err(error) => Event::InvocationFailed {
+                invocation,
+                terminal,
+                error: error.to_string(),
+            },
+        };
+        if let Err(error) = self.events.append(terminal_event) {
+            match &mut audit_error {
+                Some(message) => message.push_str(&format!("; {error}")),
+                None => audit_error = Some(error.to_string()),
             }
-            Err(e) => {
-                if let Some(key) = &idem_key {
-                    let cache_key = (grant.id(), descriptor.id, key.clone());
-                    let mut table = self.idempotency.lock().expect("idempotency poisoned");
-                    #[cfg(test)]
-                    if let Some(hook) = self.finalization_hook.get() {
-                        hook(self.as_ref());
-                    }
-                    self.events.append(Event::InvocationFailed {
-                        invocation,
-                        terminal,
-                        error: e.to_string(),
-                    })?;
-                    let replace = table.get(&cache_key).is_some_and(|record| {
-                        record.invocation == invocation
-                            && matches!(record.outcome, IdempotencyOutcome::InFlight)
-                    });
-                    if replace {
-                        table.insert(
-                            cache_key,
-                            IdempotencyRecord {
-                                invocation,
-                                request_digest: digest.clone(),
-                                outcome: IdempotencyOutcome::Completed {
-                                    result: Err(e.clone()),
-                                    terminal,
-                                },
-                            },
-                        );
-                    }
-                } else {
-                    self.events.append(Event::InvocationFailed {
-                        invocation,
-                        terminal,
-                        error: e.to_string(),
-                    })?;
+        }
+        if let Some(audit_error) = audit_error {
+            let error = match &result {
+                Err(CallError::Unknown(message)) => {
+                    format!("{message}; invocation audit incomplete: {audit_error}")
                 }
+                _ => format!("invocation audit incomplete: {audit_error}"),
+            };
+            result = Err(CallError::Unknown(error));
+            terminal = TerminalState::Unknown;
+        }
+        if let (Some(cache_key), Some(table)) = (cache_key, table.as_mut()) {
+            let replace = table.get(&cache_key).is_some_and(|record| {
+                record.invocation == invocation
+                    && matches!(record.outcome, IdempotencyOutcome::InFlight)
+            });
+            if replace {
+                let recorded_result = match &result {
+                    Ok(output) => Ok(output.value.clone()),
+                    Err(error) => Err(error.clone()),
+                };
+                table.insert(
+                    cache_key,
+                    IdempotencyRecord {
+                        invocation,
+                        request_digest: digest.clone(),
+                        outcome: IdempotencyOutcome::Completed {
+                            result: recorded_result,
+                            terminal,
+                        },
+                    },
+                );
             }
         }
 
@@ -681,6 +713,42 @@ impl Broker {
             .collect();
         for token in tokens {
             token.cancel();
+        }
+    }
+
+    fn cleanup_pre_execution(
+        &self,
+        invocation: InvocationId,
+        grant: GrantId,
+        capability: CapabilityId,
+        idem_key: Option<&str>,
+        reservation: agent9_grant::Reservation,
+    ) {
+        reservation.release();
+        self.remove_new_idempotency(invocation, grant, capability, idem_key);
+        self.in_flight
+            .lock()
+            .expect("in-flight poisoned")
+            .remove(&invocation);
+    }
+
+    fn remove_new_idempotency(
+        &self,
+        invocation: InvocationId,
+        grant: GrantId,
+        capability: CapabilityId,
+        idem_key: Option<&str>,
+    ) {
+        if let Some(key) = idem_key {
+            let cache_key = (grant, capability, key.to_string());
+            let mut table = self.idempotency.lock().expect("idempotency poisoned");
+            let remove = table.get(&cache_key).is_some_and(|record| {
+                record.invocation == invocation
+                    && matches!(record.outcome, IdempotencyOutcome::InFlight)
+            });
+            if remove {
+                table.remove(&cache_key);
+            }
         }
     }
 
@@ -729,7 +797,7 @@ pub struct ChildMount {
     pub delegation: agent9_grant::DelegationRequest,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+#[derive(Debug, thiserror::Error)]
 pub enum DeriveNamespaceError {
     #[error("parent mount not found: {0}")]
     MissingMount(agent9_types::AgentPath),
@@ -741,15 +809,27 @@ pub enum DeriveNamespaceError {
     Namespace(#[from] agent9_namespace::NamespaceError),
     #[error(transparent)]
     Id(#[from] IdGenError),
-    #[error("event append failed: {0}")]
-    Event(String),
+    #[error(transparent)]
+    Event(#[from] EventError),
 }
 
-impl From<EventError> for DeriveNamespaceError {
-    fn from(error: EventError) -> Self {
-        Self::Event(error.to_string())
+impl PartialEq for DeriveNamespaceError {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::MissingMount(left), Self::MissingMount(right)) => left == right,
+            (Self::UnregisteredCapability(left), Self::UnregisteredCapability(right)) => {
+                left == right
+            }
+            (Self::Attenuation(left), Self::Attenuation(right)) => left == right,
+            (Self::Namespace(left), Self::Namespace(right)) => left == right,
+            (Self::Id(left), Self::Id(right)) => left == right,
+            (Self::Event(left), Self::Event(right)) => left.to_string() == right.to_string(),
+            _ => false,
+        }
     }
 }
+
+impl Eq for DeriveNamespaceError {}
 
 fn validate_parent_capability_task(
     parent_task: TaskId,
@@ -944,6 +1024,350 @@ mod tests {
                 cost: Money::ZERO,
             })
         }
+    }
+
+    #[derive(Debug, Default)]
+    struct FailSelectedCommit {
+        successful_before_failure: Mutex<Option<usize>>,
+    }
+
+    impl FailSelectedCommit {
+        fn fail_after(&self, successful: usize) {
+            *self
+                .successful_before_failure
+                .lock()
+                .expect("failure injector poisoned") = Some(successful);
+        }
+    }
+
+    impl agent9_store::Store for FailSelectedCommit {
+        fn read(
+            &self,
+            _namespace: agent9_store::Namespace,
+            _key: &[u8],
+        ) -> Result<Option<Vec<u8>>, agent9_store::StoreError> {
+            Ok(None)
+        }
+
+        fn entries(
+            &self,
+            _namespace: agent9_store::Namespace,
+        ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, agent9_store::StoreError> {
+            Ok(Vec::new())
+        }
+
+        fn commit(&self, _batch: agent9_store::WriteBatch) -> Result<(), agent9_store::StoreError> {
+            let mut remaining = self
+                .successful_before_failure
+                .lock()
+                .expect("failure injector poisoned");
+            if let Some(successful) = *remaining {
+                if successful == 0 {
+                    *remaining = None;
+                    return Err(agent9_store::StoreError::InvalidRecord("injected".into()));
+                }
+                *remaining = Some(successful - 1);
+            }
+            Ok(())
+        }
+    }
+
+    struct AuditProvider {
+        descriptor: Arc<agent9_types::Descriptor>,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        progress: bool,
+        unknown: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl Capability for AuditProvider {
+        fn descriptor(&self) -> Arc<agent9_types::Descriptor> {
+            self.descriptor.clone()
+        }
+
+        async fn invoke(&self, _args: Value, cx: CallContext) -> Result<Output, CallError> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.progress {
+                cx.note("audit progress");
+            }
+            if self.unknown {
+                return Err(CallError::Unknown("provider commit uncertain".into()));
+            }
+            Ok(Output {
+                value: serde_json::json!({"source": "audit"}),
+                artifacts: vec![],
+                cost: Money::from_dollars(1),
+            })
+        }
+    }
+
+    struct AuditFixture {
+        broker: Arc<Broker>,
+        store: Arc<FailSelectedCommit>,
+        grant: Arc<agent9_grant::Grant>,
+        token: [u8; 32],
+        args: Value,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        capability: CapabilityId,
+        key: String,
+    }
+
+    impl AuditFixture {
+        fn new(progress: bool) -> Self {
+            Self::with_outcome(progress, false)
+        }
+
+        fn with_unknown() -> Self {
+            Self::with_outcome(false, true)
+        }
+
+        fn with_outcome(progress: bool, unknown: bool) -> Self {
+            let store = Arc::new(FailSelectedCommit::default());
+            let events = EventLog::recover(store.clone()).unwrap();
+            let broker = Arc::new(Broker::new(events, ArtifactStore::new()));
+            let capability = broker.ids().capability().unwrap();
+            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let provider = AuditProvider {
+                descriptor: Arc::new(agent9_types::Descriptor {
+                    id: capability,
+                    version: "0.1.0".into(),
+                    input_schema: serde_json::from_value(serde_json::json!({})).unwrap(),
+                    output_schema: serde_json::from_value(serde_json::json!({})).unwrap(),
+                    effects: Default::default(),
+                    approval: ApprovalRequirement::Never,
+                    idempotency: agent9_types::IdempotencySemantics::KeyRequired,
+                    declared_cost: Money::from_dollars(1),
+                }),
+                calls: calls.clone(),
+                progress,
+                unknown,
+            };
+            let target = broker.register(Arc::new(provider)).unwrap();
+            let grant = ControlPlane::new(&broker)
+                .issue_grant(
+                    PrincipalId::new(1),
+                    agent9_types::Rights::INVOKE,
+                    agent9_types::GrantLimits {
+                        expires_at: SystemTime::now() + Duration::from_secs(60),
+                        max_calls: Some(10),
+                        max_cost: Some(Money::from_dollars(10)),
+                        max_delegation_depth: 0,
+                        argument_schema: None,
+                        scopes: vec![],
+                    },
+                )
+                .unwrap();
+            let token = *ControlPlane::new(&broker)
+                .issue_cap(target, grant.clone(), TaskId::new(1))
+                .token_bytes();
+            let key = "audit-key".to_string();
+            Self {
+                broker,
+                store,
+                grant,
+                token,
+                args: serde_json::json!({"idempotency_key": key}),
+                calls,
+                capability,
+                key,
+            }
+        }
+
+        fn cache_key(&self) -> (GrantId, CapabilityId, String) {
+            (self.grant.id(), self.capability, self.key.clone())
+        }
+
+        fn assert_no_in_flight_entry(&self) {
+            assert!(self.broker.idempotency.lock().unwrap().is_empty());
+            assert!(self.broker.in_flight.lock().unwrap().is_empty());
+        }
+
+        fn assert_unknown_finalized(&self) {
+            let table = self.broker.idempotency.lock().unwrap();
+            let record = table.get(&self.cache_key()).expect("finalized record");
+            assert!(matches!(
+                &record.outcome,
+                IdempotencyOutcome::Completed {
+                    result: Err(CallError::Unknown(_)),
+                    terminal: TerminalState::Unknown,
+                }
+            ));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn authorized_append_failure_releases_reservation_and_key() {
+        let fixture = AuditFixture::new(false);
+        fixture.store.fail_after(1);
+
+        let error = fixture
+            .broker
+            .invoke(&fixture.token, TaskId::new(1), fixture.args.clone())
+            .await
+            .unwrap_err();
+
+        assert!(matches!(error, BrokerError::Event(_)));
+        fixture.assert_no_in_flight_entry();
+        assert_eq!(fixture.grant.cost_spent(), Money::ZERO);
+        assert_eq!(fixture.grant.calls_used(), 1);
+        assert_eq!(fixture.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        fixture
+            .broker
+            .invoke(&fixture.token, TaskId::new(1), fixture.args.clone())
+            .await
+            .unwrap();
+        assert_eq!(fixture.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(fixture.grant.cost_spent(), Money::from_dollars(1));
+        assert_eq!(fixture.grant.calls_used(), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn started_append_failure_removes_in_flight_and_releases_reservation() {
+        let fixture = AuditFixture::new(false);
+        fixture.store.fail_after(2);
+
+        let error = fixture
+            .broker
+            .invoke(&fixture.token, TaskId::new(1), fixture.args.clone())
+            .await
+            .unwrap_err();
+
+        assert!(matches!(error, BrokerError::Event(_)));
+        assert!(fixture.broker.in_flight.lock().unwrap().is_empty());
+        fixture.assert_no_in_flight_entry();
+        assert_eq!(fixture.grant.cost_spent(), Money::ZERO);
+        assert_eq!(fixture.grant.calls_used(), 1);
+        assert_eq!(fixture.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        fixture
+            .broker
+            .invoke(&fixture.token, TaskId::new(1), fixture.args.clone())
+            .await
+            .unwrap();
+        assert_eq!(fixture.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(fixture.grant.cost_spent(), Money::from_dollars(1));
+        assert_eq!(fixture.grant.calls_used(), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn progress_append_failure_settles_and_finalizes_unknown() {
+        let fixture = AuditFixture::new(true);
+        fixture.store.fail_after(3);
+
+        let error = fixture
+            .broker
+            .invoke(&fixture.token, TaskId::new(1), fixture.args.clone())
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(&error, BrokerError::Provider(CallError::Unknown(message)) if message.contains("audit")),
+            "unexpected error: {error:?}"
+        );
+        assert_eq!(fixture.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(fixture.grant.cost_spent(), Money::from_dollars(1));
+        assert_eq!(fixture.grant.calls_used(), 1);
+        assert!(fixture.broker.in_flight.lock().unwrap().is_empty());
+        fixture.assert_unknown_finalized();
+        let replay = fixture
+            .broker
+            .invoke(&fixture.token, TaskId::new(1), fixture.args.clone())
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            replay,
+            BrokerError::Provider(CallError::Unknown(_))
+        ));
+        assert_eq!(fixture.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn terminal_append_failure_settles_and_finalizes_unknown() {
+        let fixture = AuditFixture::new(false);
+        fixture.store.fail_after(3);
+
+        let error = fixture
+            .broker
+            .invoke(&fixture.token, TaskId::new(1), fixture.args.clone())
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(&error, BrokerError::Provider(CallError::Unknown(message)) if message.contains("audit")),
+            "unexpected error: {error:?}"
+        );
+        assert_eq!(fixture.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(fixture.grant.cost_spent(), Money::from_dollars(1));
+        assert_eq!(fixture.grant.calls_used(), 1);
+        assert!(fixture.broker.in_flight.lock().unwrap().is_empty());
+        fixture.assert_unknown_finalized();
+        let replay = fixture
+            .broker
+            .invoke(&fixture.token, TaskId::new(1), fixture.args.clone())
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            replay,
+            BrokerError::Provider(CallError::Unknown(_))
+        ));
+        assert_eq!(fixture.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn terminal_failure_preserves_provider_unknown() {
+        let fixture = AuditFixture::with_unknown();
+        fixture.store.fail_after(3);
+
+        let error = fixture
+            .broker
+            .invoke(&fixture.token, TaskId::new(1), fixture.args.clone())
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(&error, BrokerError::Provider(CallError::Unknown(message)) if message.contains("provider commit uncertain") && message.contains("audit")),
+            "unexpected error: {error:?}"
+        );
+        assert_eq!(fixture.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(fixture.grant.cost_spent(), Money::from_dollars(1));
+        fixture.assert_unknown_finalized();
+    }
+
+    #[test]
+    fn event_errors_preserve_their_sources() {
+        #[derive(Debug)]
+        struct Root(std::io::Error);
+        impl std::fmt::Display for Root {
+            fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("root")
+            }
+        }
+        impl std::error::Error for Root {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&self.0)
+            }
+        }
+
+        let event_error = || {
+            EventError::from(agent9_store::StoreError::Io(std::io::Error::other(Root(
+                std::io::Error::other("leaf"),
+            ))))
+        };
+
+        let direct_error = event_error();
+        assert!(std::error::Error::source(&direct_error).is_some());
+        let broker_error = BrokerError::from(event_error());
+        let derive_error = DeriveNamespaceError::from(event_error());
+
+        assert!(matches!(
+            &broker_error,
+            BrokerError::Event(EventError::Storage(agent9_store::StoreError::Io(_)))
+        ));
+        assert!(matches!(
+            &derive_error,
+            DeriveNamespaceError::Event(EventError::Storage(agent9_store::StoreError::Io(_)))
+        ));
+        assert!(std::error::Error::source(&broker_error).is_some());
+        assert!(std::error::Error::source(&derive_error).is_some());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

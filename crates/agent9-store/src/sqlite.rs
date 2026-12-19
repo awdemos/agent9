@@ -65,12 +65,12 @@ impl IdAllocator for SqliteStore {
         let stored = self
             .read(Namespace::Meta, NEXT_ID_KEY)
             .map_err(|error| IdGenError::Storage(error.to_string()))?;
-        stored.map_or(Ok(0), |bytes| {
-            let bytes: [u8; 8] = bytes
-                .try_into()
-                .map_err(|_| IdGenError::Storage("invalid next_id metadata length".to_string()))?;
-            Ok(u64::from_be_bytes(bytes))
-        })
+        let stored =
+            stored.ok_or_else(|| IdGenError::Storage("missing next_id metadata".to_string()))?;
+        let bytes: [u8; 8] = stored
+            .try_into()
+            .map_err(|_| IdGenError::Storage("invalid next_id metadata length".to_string()))?;
+        Ok(u64::from_be_bytes(bytes))
     }
 
     fn reserve_next(&self, expected: u64, next: u64) -> Result<(), IdGenError> {
