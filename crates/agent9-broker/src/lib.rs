@@ -523,7 +523,10 @@ impl Broker {
     /// Resolves an opaque token and invokes through the live registered grant.
     ///
     /// A completed keyed replay returns its recorded outcome before the budget
-    /// check, including structured `Unknown` after budget exhaustion. Scoped
+    /// check, including structured `Unknown` after budget exhaustion. Approval
+    /// bindings and expiry are rechecked while holding the budget locks. An
+    /// expired deadline cannot enter the provider, and aborting a provider after
+    /// entry produces `Unknown` while retaining its declared estimate. Scoped
     /// side-effecting calls must declare absolute concrete `resources` covered
     /// by every scoped grant in the ancestor chain. Supplied bindings are limited
     /// to 128 entries of at most 4096 bytes each.
@@ -636,13 +639,10 @@ impl Broker {
         if !input_validator.is_valid(&args) {
             return Err(self.deny(invocation_record, "provider input schema violation"));
         }
-        let approval = match self.check_approval(&descriptor, grant.principal(), &grant, &digest) {
-            Ok(approval) => approval,
-            Err(error) => {
-                self.persist_denial(invocation_record, &error.to_string())?;
-                return Err(error);
-            }
-        };
+        if let Err(error) = self.check_approval(&descriptor, grant.principal(), &grant, &digest) {
+            self.persist_denial(invocation_record, &error.to_string())?;
+            return Err(error);
+        }
 
         // 3. Grant argument constraints (narrowing schemas on the grant).
         if let Some(schema) = &grant.limits().argument_schema {
@@ -759,18 +759,29 @@ impl Broker {
             return Err(denial);
         }
 
-        // 5. Atomically reserve budget and authorize the persisted invocation.
+        // 5. Recheck approval and atomically reserve and authorize under budget locks.
         invocation_record.stage = InvocationStage::Reserved;
-        let mut authorized_events = Vec::with_capacity(2);
-        if let Some(approval) = approval {
-            authorized_events.push(Event::ApprovalGranted {
-                invocation,
-                approval,
-            });
-        }
-        authorized_events.push(Event::InvocationAuthorized { invocation });
         let mut authorization_event_error = None;
+        let mut approval_recheck_error = None;
         let reservation = grant.reserve_with(descriptor.declared_cost, |snapshots| {
+            let approval =
+                match self.check_approval(&descriptor, grant.principal(), &grant, &digest) {
+                    Ok(approval) => approval,
+                    Err(error) => {
+                        approval_recheck_error = Some(error);
+                        return Err(StoreError::InvalidRecord(
+                            "approval expired before authorization".into(),
+                        ));
+                    }
+                };
+            let mut authorized_events = Vec::with_capacity(2);
+            if let Some(approval) = approval {
+                authorized_events.push(Event::ApprovalGranted {
+                    invocation,
+                    approval,
+                });
+            }
+            authorized_events.push(Event::InvocationAuthorized { invocation });
             let mut batch = WriteBatch::new();
             if self.store.is_some() {
                 for snapshot in snapshots {
@@ -812,9 +823,12 @@ impl Broker {
                 return Err(denial);
             }
             Err(agent9_grant::GrantTransactionError::Store(error)) => {
-                let original = match authorization_event_error {
-                    Some(event_error) => BrokerError::Event(event_error),
-                    None => BrokerError::Storage(error),
+                let original = match approval_recheck_error {
+                    Some(approval_error) => approval_error,
+                    None => match authorization_event_error {
+                        Some(event_error) => BrokerError::Event(event_error),
+                        None => BrokerError::Storage(error),
+                    },
                 };
                 let denial = self.persist_denial(invocation_record, &original.to_string());
                 self.remove_new_idempotency(
@@ -830,6 +844,17 @@ impl Broker {
         crash_after("reserved");
 
         // 6. Execute with deadline + cancellation.
+        if tokio::time::Instant::now() >= deadline {
+            let error = CallError::Deadline;
+            self.cleanup_started(
+                invocation_record,
+                descriptor.id,
+                idem_key.as_deref(),
+                reservation,
+                &error.to_string(),
+            );
+            return Err(BrokerError::Provider(error));
+        }
         let cancel = grant.cancellation().child_token();
         let (progress_tx, mut progress_rx) = tokio::sync::mpsc::unbounded_channel();
         let cx = CallContext {
@@ -869,14 +894,14 @@ impl Broker {
         }
         crash_after("started");
 
-        // Drain provider progress notes into the event log.
+        // Drain progress notes with attribution from the broker-owned channel.
         let events_for_progress = self.events.clone();
         let (progress_shutdown_tx, progress_shutdown_rx) = tokio::sync::oneshot::channel();
         let progress_task = tokio::spawn(async move {
             let mut shutdown = progress_shutdown_rx;
             let record = |note: agent9_capability::ProgressNote| -> Result<(), BrokerError> {
                 events_for_progress.append(Event::InvocationProgress {
-                    invocation: note.invocation,
+                    invocation,
                     note: note.note,
                 })?;
                 Ok(())
@@ -906,23 +931,37 @@ impl Broker {
         // instead of unwinding into the broker (DESIGN.md section 6).
         let provider_for_task = provider.clone();
         let cx_for_task = cx.clone();
+        let provider_entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let entered_for_task = provider_entered.clone();
         let (args_tx, args_rx) = tokio::sync::oneshot::channel();
         let mut handle = tokio::spawn(async move {
             let args = args_rx.await.expect("broker sends args");
-            invoke_provider(provider_for_task, args, cx_for_task).await
+            invoke_provider(provider_for_task, args, cx_for_task, entered_for_task).await
         });
         let _ = args_tx.send(args);
         let abort = handle.abort_handle();
         let outcome = tokio::select! {
             biased;
-            joined = &mut handle => provider_join_result(joined, None),
+            joined = &mut handle => provider_join_result(
+                joined,
+                None,
+                provider_entered.load(std::sync::atomic::Ordering::SeqCst),
+            ),
             _ = cancel.cancelled() => {
                 abort.abort();
-                provider_join_result(handle.await, Some(CallError::Cancelled))
+                provider_join_result(
+                    handle.await,
+                    Some(CallError::Cancelled),
+                    provider_entered.load(std::sync::atomic::Ordering::SeqCst),
+                )
             }
             _ = tokio::time::sleep_until(cx.deadline) => {
                 abort.abort();
-                provider_join_result(handle.await, Some(CallError::Deadline))
+                provider_join_result(
+                    handle.await,
+                    Some(CallError::Deadline),
+                    provider_entered.load(std::sync::atomic::Ordering::SeqCst),
+                )
             }
         };
         self.in_flight
@@ -1317,16 +1356,22 @@ async fn invoke_provider(
     provider: Arc<dyn Capability>,
     args: Value,
     cx: CallContext,
+    provider_entered: Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<Output, CallError> {
+    if tokio::time::Instant::now() >= cx.deadline {
+        return Err(CallError::Deadline);
+    }
     if cx.cancellation.is_cancelled() {
         return Err(CallError::Cancelled);
     }
+    provider_entered.store(true, std::sync::atomic::Ordering::SeqCst);
     provider.invoke(args, cx).await
 }
 
 fn provider_join_result(
     joined: Result<Result<Output, CallError>, tokio::task::JoinError>,
     aborted: Option<CallError>,
+    provider_entered: bool,
 ) -> Result<Output, CallError> {
     match joined {
         Ok(result) => result,
@@ -1339,10 +1384,13 @@ fn provider_join_result(
                 .unwrap_or_default();
             Err(CallError::Unknown(format!("provider panicked: {message}")))
         }
-        Err(error) if error.is_cancelled() => {
-            Err(aborted
-                .unwrap_or_else(|| CallError::Unknown(format!("provider task failed: {error}"))))
-        }
+        Err(error) if error.is_cancelled() => match aborted {
+            Some(reason) if provider_entered => Err(CallError::Unknown(format!(
+                "provider execution aborted after entry: {reason}"
+            ))),
+            Some(reason) => Err(reason),
+            None => Err(CallError::Unknown(format!("provider task failed: {error}"))),
+        },
         Err(error) => Err(CallError::Unknown(format!("provider task failed: {error}"))),
     }
 }
@@ -2200,15 +2248,62 @@ mod tests {
         let cx = CallContext {
             task_id: TaskId::new(1),
             invocation_id: InvocationId::new(1),
-            deadline: tokio::time::Instant::now(),
+            deadline: tokio::time::Instant::now() + Duration::from_secs(1),
             cancellation,
             artifacts: ScopedArtifactWriter::new(ArtifactStore::new(), InvocationId::new(1)),
             progress,
         };
 
-        let result = invoke_provider(provider, Value::Null, cx).await;
+        let result = invoke_provider(
+            provider,
+            Value::Null,
+            cx,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+        .await;
 
         assert!(matches!(result, Err(CallError::Cancelled)));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn expired_provider_context_does_not_call_provider() {
+        let capability = CapabilityId::new(1);
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let provider: Arc<dyn Capability> = Arc::new(AuditProvider {
+            descriptor: Arc::new(agent9_types::Descriptor {
+                id: capability,
+                version: "0.1.0".into(),
+                input_schema: serde_json::from_value(serde_json::json!({})).unwrap(),
+                output_schema: serde_json::from_value(serde_json::json!({})).unwrap(),
+                effects: Default::default(),
+                approval: ApprovalRequirement::Never,
+                idempotency: agent9_types::IdempotencySemantics::None,
+                declared_cost: Money::ZERO,
+            }),
+            calls: calls.clone(),
+            progress: false,
+            provider_error: None,
+        });
+        let (progress, _) = tokio::sync::mpsc::unbounded_channel();
+        let cx = CallContext {
+            task_id: TaskId::new(1),
+            invocation_id: InvocationId::new(1),
+            deadline: tokio::time::Instant::now(),
+            cancellation: tokio_util::sync::CancellationToken::new(),
+            artifacts: ScopedArtifactWriter::new(ArtifactStore::new(), InvocationId::new(1)),
+            progress,
+        };
+
+        let result = invoke_provider(
+            provider,
+            Value::Null,
+            cx,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+        .await;
+
+        assert!(matches!(result, Err(CallError::Deadline)));
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
