@@ -6,6 +6,10 @@
 //! Revocation cascades down the grant tree independently of namespaces —
 //! unmounting removes a name, revocation removes authority.
 
+mod snapshot;
+
+pub use snapshot::{GrantRestoreError, GrantSnapshot};
+
 use agent9_types::{GrantId, GrantLimits, Money, PrincipalId, ResourcePattern, Rights};
 use schemars::Schema;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -753,6 +757,117 @@ mod tests {
             expires_at: in_seconds(60),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn snapshots_roundtrip_and_restore_revoked_cancellation() {
+        let parent = root(Rights::INVOKE | Rights::DELEGATE);
+        let child = parent
+            .delegate(GrantId::new(2), req(Rights::INVOKE))
+            .unwrap();
+        child
+            .reserve(Money::from_dollars(1))
+            .unwrap()
+            .settle(Money { micros: 250_000 });
+        let revoked = Grant::issue(
+            GrantId::new(3),
+            PrincipalId::new(3),
+            Rights::INVOKE,
+            limits(None, None, 0),
+        );
+        revoked.revoke();
+
+        let mut snapshots = child.snapshot_chain();
+        snapshots.push(revoked.snapshot());
+        snapshots.reverse();
+        let encoded = serde_json::to_vec(&snapshots).unwrap();
+        let decoded = serde_json::from_slice(&encoded).unwrap();
+        let restored = Grant::restore_snapshots(decoded).unwrap();
+        let restored_parent = restored.get(&parent.id()).unwrap();
+        let restored_child = restored.get(&child.id()).unwrap();
+        let restored_revoked = restored.get(&revoked.id()).unwrap();
+
+        assert_eq!(restored_parent.rights(), parent.rights());
+        assert_eq!(
+            restored_parent.limits().max_calls,
+            parent.limits().max_calls
+        );
+        assert_eq!(restored_child.parent(), Some(parent.id()));
+        assert_eq!(restored_child.depth(), 1);
+        assert_eq!(restored_child.calls_used(), 1);
+        assert_eq!(restored_child.cost_spent(), Money { micros: 250_000 });
+        assert!(restored_revoked.is_revoked());
+        assert!(restored_revoked.cancellation().is_cancelled());
+        restored_parent.revoke();
+        assert!(restored_child.is_revoked());
+        assert!(restored_child.cancellation().is_cancelled());
+    }
+
+    #[test]
+    fn snapshots_reject_duplicate_ids() {
+        let grant = root(Rights::INVOKE);
+        let error = Grant::restore_snapshots(vec![grant.snapshot(), grant.snapshot()]).unwrap_err();
+        assert_eq!(error, GrantRestoreError::DuplicateId(grant.id()));
+    }
+
+    #[test]
+    fn snapshots_reject_missing_parents() {
+        let parent = root(Rights::INVOKE | Rights::DELEGATE);
+        let child = parent
+            .delegate(GrantId::new(2), req(Rights::INVOKE))
+            .unwrap();
+        let error = Grant::restore_snapshots(vec![child.snapshot()]).unwrap_err();
+        assert_eq!(
+            error,
+            GrantRestoreError::MissingParent {
+                grant: child.id(),
+                parent: parent.id(),
+            }
+        );
+    }
+
+    #[test]
+    fn snapshots_reject_invalid_depth() {
+        let grant = root(Rights::INVOKE);
+        let mut snapshot = grant.snapshot();
+        snapshot.depth = 1;
+        let error = Grant::restore_snapshots(vec![snapshot]).unwrap_err();
+        assert_eq!(
+            error,
+            GrantRestoreError::InvalidDepth {
+                grant: grant.id(),
+                expected: 0,
+                actual: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn snapshots_reject_unrepresentable_parent_depth() {
+        let grant = root(Rights::INVOKE);
+        let mut snapshots = vec![grant.snapshot()];
+        for depth in 1..=u8::MAX {
+            let mut snapshot = grant.snapshot();
+            snapshot.id = GrantId::new(u64::from(depth) + 1);
+            snapshot.parent = Some(GrantId::new(u64::from(depth)));
+            snapshot.depth = depth;
+            snapshots.push(snapshot);
+        }
+        let mut child = grant.snapshot();
+        child.id = GrantId::new(257);
+        child.parent = Some(GrantId::new(256));
+        child.depth = u8::MAX;
+        snapshots.push(child);
+
+        let error = Grant::restore_snapshots(snapshots).unwrap_err();
+        assert!(matches!(
+            error,
+            GrantRestoreError::InvalidDepth {
+                grant,
+                expected,
+                actual,
+            } if grant == GrantId::new(257) && expected == 256 && actual == 255
+        ));
     }
 
     #[test]

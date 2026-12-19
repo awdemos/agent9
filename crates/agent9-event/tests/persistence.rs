@@ -158,6 +158,40 @@ fn append_with_commits_event_and_batch_atomically() {
 }
 
 #[test]
+fn append_many_with_commits_all_events_and_state_atomically() {
+    let database = TestDatabase::new("append-many-with");
+    let store = SqliteStore::open(database.path()).unwrap();
+    let events = EventLog::recover(store.clone()).unwrap();
+    let mut batch = WriteBatch::new();
+    batch.put(Namespace::Meta, b"state".to_vec(), b"snapshot".to_vec());
+
+    events
+        .append_many_with(
+            vec![
+                Event::GrantRevoked {
+                    grant: agent9_types::GrantId::new(1),
+                },
+                Event::GrantRevoked {
+                    grant: agent9_types::GrantId::new(2),
+                },
+            ],
+            batch,
+        )
+        .unwrap();
+
+    assert_eq!(events.len(), 2);
+    assert!(events.verify().is_ok());
+    assert_eq!(
+        store.read(Namespace::Meta, b"state").unwrap(),
+        Some(b"snapshot".to_vec())
+    );
+    let recovered = EventLog::recover(store).unwrap();
+    assert_eq!(recovered.len(), 2);
+    assert!(recovered.verify().is_ok());
+    assert_eq!(recovered.entries()[1].hash, events.entries()[1].hash);
+}
+
+#[test]
 fn recovery_rejects_a_broken_event_chain() {
     let database = TestDatabase::new("broken-chain");
     let store = SqliteStore::open(database.path()).unwrap();
@@ -321,6 +355,16 @@ impl Store for FailingStore {
 
     fn commit(&self, _batch: WriteBatch) -> Result<(), StoreError> {
         Err(StoreError::InvalidRecord("injected".into()))
+    }
+}
+
+impl IdAllocator for FailingStore {
+    fn next_id(&self) -> Result<u64, IdGenError> {
+        Err(IdGenError::Storage("ID allocation unsupported".into()))
+    }
+
+    fn reserve_next(&self, _expected: u64, _next: u64) -> Result<(), IdGenError> {
+        Err(IdGenError::Storage("ID allocation unsupported".into()))
     }
 }
 

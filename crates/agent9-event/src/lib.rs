@@ -8,7 +8,7 @@
 
 use agent9_store::{Namespace, Store, StoreError, WriteBatch};
 use agent9_types::{
-    ArtifactId, CapabilityId, GrantId, InvocationId, PrincipalId, TaskId, TerminalState,
+    ArtifactId, CapabilityId, GrantId, InvocationId, PrincipalId, TargetId, TaskId, TerminalState,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -19,6 +19,19 @@ pub type Hash32 = [u8; 32];
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum Event {
+    ProviderRegistered {
+        target: TargetId,
+        capability: CapabilityId,
+        version: String,
+    },
+    CapabilityIssued {
+        target: TargetId,
+        grant: GrantId,
+        task: TaskId,
+    },
+    ApprovalIssued {
+        approval: agent9_types::ApprovalId,
+    },
     NamespaceConstructed {
         task: TaskId,
         generation: u64,
@@ -157,40 +170,53 @@ impl EventLog {
         self.append_with(event, WriteBatch::new())
     }
 
-    pub fn append_with(
+    pub fn append_with(&self, event: Event, batch: WriteBatch) -> Result<LoggedEvent, EventError> {
+        let mut entries = self.append_many_with(vec![event], batch)?;
+        Ok(entries.pop().expect("one event produces one entry"))
+    }
+
+    pub fn append_many_with(
         &self,
-        event: Event,
+        events: Vec<Event>,
         mut batch: WriteBatch,
-    ) -> Result<LoggedEvent, EventError> {
+    ) -> Result<Vec<LoggedEvent>, EventError> {
         let mut inner = self.inner.lock().expect("event log poisoned");
-        let seq = inner.entries.len() as u64;
-        let payload = serde_json::to_vec(&event)?;
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(&inner.head);
-        hasher.update(&seq.to_le_bytes());
-        hasher.update(&payload);
-        let hash = *hasher.finalize().as_bytes();
-        let entry = LoggedEvent {
-            seq,
-            event,
-            prev_hash: inner.head,
-            hash,
-        };
+        let mut head = inner.head;
+        let mut entries = Vec::with_capacity(events.len());
+        for event in events {
+            let seq = inner.entries.len() as u64 + entries.len() as u64;
+            let payload = serde_json::to_vec(&event)?;
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(&head);
+            hasher.update(&seq.to_le_bytes());
+            hasher.update(&payload);
+            let hash = *hasher.finalize().as_bytes();
+            let entry = LoggedEvent {
+                seq,
+                event,
+                prev_hash: head,
+                hash,
+            };
+            if self.store.is_some() {
+                batch.put(
+                    Namespace::Events,
+                    seq.to_be_bytes().to_vec(),
+                    serde_json::to_vec(&entry)?,
+                );
+            }
+            head = hash;
+            entries.push(entry);
+        }
         if let Some(store) = &self.store {
-            batch.put(
-                Namespace::Events,
-                seq.to_be_bytes().to_vec(),
-                serde_json::to_vec(&entry)?,
-            );
             store.commit(batch)?;
         } else if !batch.operations.is_empty() {
             return Err(
                 StoreError::InvalidRecord("event batch requires a durable store".into()).into(),
             );
         }
-        inner.head = hash;
-        inner.entries.push(entry.clone());
-        Ok(entry)
+        inner.head = head;
+        inner.entries.extend(entries.iter().cloned());
+        Ok(entries)
     }
 
     pub fn entries(&self) -> Vec<LoggedEvent> {

@@ -50,7 +50,9 @@ async fn remote_invoke_through_broker() {
     let ns = NamespaceBuilder::new(TaskId::new(1), None)
         .mount_capability(
             "/task/tools/deploy",
-            ControlPlane::new(&broker).issue_cap(target, g.clone(), TaskId::new(1)),
+            ControlPlane::new(&broker)
+                .issue_cap(target, g.clone(), TaskId::new(1))
+                .unwrap(),
         )
         .unwrap()
         .build();
@@ -107,6 +109,7 @@ async fn crash_after_commit_is_unknown_and_reconciles() {
         .unwrap();
     let token = *ControlPlane::new(&broker)
         .issue_cap(target, g.clone(), TaskId::new(1))
+        .unwrap()
         .token_bytes();
 
     let args = serde_json::json!({
@@ -205,6 +208,7 @@ async fn remote_progress_streams() {
         .unwrap();
     let token = *ControlPlane::new(&broker)
         .issue_cap(target, g, TaskId::new(1))
+        .unwrap()
         .token_bytes();
     let out = broker
         .invoke(&token, TaskId::new(1), serde_json::json!({"times": 3}))

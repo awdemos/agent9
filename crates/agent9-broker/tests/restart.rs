@@ -1,0 +1,514 @@
+use agent9_broker::{Broker, BrokerError, ControlPlane, DeriveNamespaceError};
+use agent9_capability::{CallContext, CallError, Capability, Output};
+use agent9_event::EventError;
+use agent9_grant::{DelegationRequest, Grant, in_seconds};
+use agent9_store::{Namespace, SqliteStore, Store, StoreError, WriteBatch};
+use agent9_types::{
+    ApprovalRequirement, CapabilityId, Descriptor, GrantLimits, IdAllocator, IdGenError,
+    IdempotencySemantics, Money, PrincipalId, Rights, TaskId,
+};
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
+
+#[derive(Debug)]
+struct FailingStore {
+    inner: Arc<SqliteStore>,
+    fail: Mutex<bool>,
+}
+
+impl FailingStore {
+    fn fail_next_commit(&self) {
+        *self.fail.lock().expect("failure injector poisoned") = true;
+    }
+}
+
+impl IdAllocator for FailingStore {
+    fn next_id(&self) -> Result<u64, IdGenError> {
+        self.inner.next_id()
+    }
+
+    fn reserve_next(&self, expected: u64, next: u64) -> Result<(), IdGenError> {
+        self.inner.reserve_next(expected, next)
+    }
+}
+
+impl Store for FailingStore {
+    fn read(&self, namespace: Namespace, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        self.inner.read(namespace, key)
+    }
+
+    fn entries(&self, namespace: Namespace) -> Result<Vec<(Vec<u8>, Vec<u8>)>, StoreError> {
+        self.inner.entries(namespace)
+    }
+
+    fn commit(&self, batch: WriteBatch) -> Result<(), StoreError> {
+        let mut fail = self.fail.lock().expect("failure injector poisoned");
+        if *fail {
+            *fail = false;
+            return Err(StoreError::InvalidRecord("injected".into()));
+        }
+        drop(fail);
+        self.inner.commit(batch)
+    }
+}
+
+struct TestProvider {
+    descriptor: Arc<Descriptor>,
+    calls: Arc<AtomicUsize>,
+}
+
+impl TestProvider {
+    fn new(id: CapabilityId, calls: Arc<AtomicUsize>) -> Self {
+        Self {
+            descriptor: Arc::new(Descriptor {
+                id,
+                version: "1.2.3".into(),
+                input_schema: serde_json::from_value(serde_json::json!({})).unwrap(),
+                output_schema: serde_json::from_value(serde_json::json!({})).unwrap(),
+                effects: Default::default(),
+                approval: ApprovalRequirement::Always,
+                idempotency: IdempotencySemantics::KeyRequired,
+                declared_cost: Money::ZERO,
+            }),
+            calls,
+        }
+    }
+
+    fn with_version(mut self, version: &str) -> Self {
+        Arc::get_mut(&mut self.descriptor)
+            .expect("descriptor is uniquely owned")
+            .version = version.into();
+        self
+    }
+
+    fn without_approval(mut self) -> Self {
+        let descriptor = Arc::get_mut(&mut self.descriptor).expect("descriptor is uniquely owned");
+        descriptor.approval = ApprovalRequirement::Never;
+        descriptor.idempotency = IdempotencySemantics::None;
+        self
+    }
+}
+
+#[async_trait::async_trait]
+impl Capability for TestProvider {
+    fn descriptor(&self) -> Arc<Descriptor> {
+        self.descriptor.clone()
+    }
+
+    async fn invoke(&self, args: Value, _cx: CallContext) -> Result<Output, CallError> {
+        let calls = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+        if args["fail"] == true {
+            return Err(CallError::Provider("planned failure".into()));
+        }
+        Ok(Output {
+            value: serde_json::json!({"echoed": args["message"], "calls": calls}),
+            artifacts: vec![],
+            cost: Money::ZERO,
+        })
+    }
+}
+
+fn limits(depth: u8) -> GrantLimits {
+    GrantLimits {
+        expires_at: in_seconds(3600),
+        max_calls: Some(20),
+        max_cost: Some(Money::from_dollars(5)),
+        max_delegation_depth: depth,
+        argument_schema: None,
+        scopes: vec![],
+    }
+}
+
+fn database_path(name: &str) -> PathBuf {
+    let nonce = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    std::env::temp_dir().join(format!(
+        "agent9-restart-{name}-{}-{nonce}.sqlite3",
+        std::process::id()
+    ))
+}
+
+fn remove_database(path: &Path) {
+    for suffix in ["", "-wal", "-shm"] {
+        let mut file = path.as_os_str().to_os_string();
+        file.push(suffix);
+        let _ = std::fs::remove_file(file);
+    }
+}
+
+fn approve(broker: &Broker, grant: &Grant, capability: CapabilityId, version: &str, args: &Value) {
+    let digest = Broker::request_digest(capability, version, args);
+    broker
+        .grant_approval(
+            grant.principal(),
+            grant.grant_chain(),
+            capability,
+            version.into(),
+            digest,
+            Duration::from_secs(300),
+            PrincipalId::new(999),
+        )
+        .unwrap();
+}
+
+fn assert_limits_equal(actual: &GrantLimits, expected: &GrantLimits) {
+    assert_eq!(actual.expires_at, expected.expires_at);
+    assert_eq!(actual.max_calls, expected.max_calls);
+    assert_eq!(actual.max_cost, expected.max_cost);
+    assert_eq!(actual.max_delegation_depth, expected.max_delegation_depth);
+    assert_eq!(actual.scopes, expected.scopes);
+    assert_eq!(
+        actual
+            .argument_schema
+            .as_ref()
+            .map(|schema| schema.as_value()),
+        expected
+            .argument_schema
+            .as_ref()
+            .map(|schema| schema.as_value())
+    );
+}
+
+#[tokio::test]
+async fn restart_restores_authority_and_idempotency() {
+    let path = database_path("authority");
+    let store = SqliteStore::open(&path).unwrap();
+    let broker = Arc::new(Broker::recover(store.clone()).unwrap());
+    let original_calls = Arc::new(AtomicUsize::new(0));
+    let capability = broker.ids().capability().unwrap();
+    let provider = TestProvider::new(capability, original_calls.clone());
+    let target = broker.register(Arc::new(provider)).unwrap();
+    let task = TaskId::new(41);
+    let parent;
+    let child;
+    let cap;
+    let revoked_parent;
+    let revoked_child;
+    let revoked_token;
+    {
+        let control = ControlPlane::new(&broker);
+        parent = control
+            .issue_grant(
+                PrincipalId::new(1),
+                Rights::INVOKE | Rights::DELEGATE,
+                limits(2),
+            )
+            .unwrap();
+        child = control
+            .delegate(
+                &parent,
+                DelegationRequest {
+                    principal: PrincipalId::new(2),
+                    rights: Rights::INVOKE,
+                    expires_at: in_seconds(1800),
+                    max_calls: Some(8),
+                    max_cost: Some(Money::from_dollars(2)),
+                    argument_schema: None,
+                    scopes: vec![],
+                },
+            )
+            .unwrap();
+        cap = control.issue_cap(target, child.clone(), task).unwrap();
+
+        revoked_parent = control
+            .issue_grant(
+                PrincipalId::new(3),
+                Rights::INVOKE | Rights::DELEGATE,
+                limits(1),
+            )
+            .unwrap();
+        revoked_child = control
+            .delegate(
+                &revoked_parent,
+                DelegationRequest {
+                    principal: PrincipalId::new(4),
+                    rights: Rights::INVOKE,
+                    expires_at: in_seconds(1800),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        revoked_token = *control
+            .issue_cap(target, revoked_child.clone(), task)
+            .unwrap()
+            .token_bytes();
+        control.revoke(&revoked_parent).unwrap();
+    }
+
+    let success_args = serde_json::json!({
+        "idempotency_key": "success-key",
+        "message": "persisted"
+    });
+    let failure_args = serde_json::json!({
+        "idempotency_key": "failure-key",
+        "message": "failed",
+        "fail": true
+    });
+    approve(&broker, &child, capability, "1.2.3", &success_args);
+    approve(&broker, &child, capability, "1.2.3", &failure_args);
+    let first = broker
+        .invoke(cap.token_bytes(), task, success_args.clone())
+        .await
+        .unwrap();
+    assert_eq!(first.value["echoed"], "persisted");
+    let original_error = broker
+        .invoke(cap.token_bytes(), task, failure_args.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        original_error,
+        BrokerError::Provider(CallError::Provider("planned failure".into()))
+    );
+    assert_eq!(original_calls.load(Ordering::SeqCst), 2);
+
+    let original_token = *cap.token_bytes();
+    let original_target = cap.target();
+    let original_grant = cap.grant_id();
+    let original_task = cap.task();
+    let expected_parent_limits = parent.limits().clone();
+    let expected_child_limits = child.limits().clone();
+    let last_pre_restart_id = broker.ids().target().unwrap();
+    drop(cap);
+    drop(broker);
+
+    let recovered = Arc::new(Broker::recover(store.clone()).unwrap());
+    let restored_parent = recovered.grant(parent.id()).expect("restored parent");
+    let restored_child = recovered.grant(child.id()).expect("restored child");
+    assert_eq!(restored_parent.principal(), PrincipalId::new(1));
+    assert_eq!(restored_parent.rights(), Rights::INVOKE | Rights::DELEGATE);
+    assert_eq!(restored_parent.depth(), 0);
+    assert_eq!(restored_parent.parent(), None);
+    assert_limits_equal(restored_parent.limits(), &expected_parent_limits);
+    assert_eq!(restored_child.principal(), PrincipalId::new(2));
+    assert_eq!(restored_child.rights(), Rights::INVOKE);
+    assert_eq!(restored_child.depth(), 1);
+    assert_eq!(restored_child.parent(), Some(parent.id()));
+    assert_eq!(restored_child.grant_chain(), vec![child.id(), parent.id()]);
+    assert_limits_equal(restored_child.limits(), &expected_child_limits);
+
+    let restored_revoked_parent = recovered
+        .grant(revoked_parent.id())
+        .expect("restored revoked parent");
+    let restored_revoked_child = recovered
+        .grant(revoked_child.id())
+        .expect("restored revoked child");
+    for grant in [restored_revoked_parent, restored_revoked_child] {
+        assert!(grant.is_revoked());
+        assert!(grant.cancellation().is_cancelled());
+    }
+
+    let restored_cap = recovered
+        .capability(&original_token)
+        .expect("restored capability");
+    assert_eq!(restored_cap.token_bytes(), &original_token);
+    assert_eq!(restored_cap.target(), original_target);
+    assert_eq!(restored_cap.grant_id(), original_grant);
+    assert_eq!(restored_cap.task(), original_task);
+    assert!(Arc::ptr_eq(restored_cap.grant(), &restored_child));
+
+    let rebound_calls = Arc::new(AtomicUsize::new(0));
+    recovered
+        .rebind_provider(
+            target,
+            Arc::new(TestProvider::new(capability, rebound_calls.clone())),
+        )
+        .unwrap();
+    let success_replay = recovered
+        .invoke(&original_token, original_task, success_args)
+        .await
+        .unwrap();
+    assert_eq!(success_replay.value, first.value);
+    let failure_replay = recovered
+        .invoke(&original_token, original_task, failure_args)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        failure_replay,
+        BrokerError::Provider(CallError::Provider("planned failure".into()))
+    );
+    assert_eq!(rebound_calls.load(Ordering::SeqCst), 0);
+
+    let revoked_result = recovered
+        .invoke(
+            &revoked_token,
+            task,
+            serde_json::json!({"idempotency_key": "revoked", "message": "no"}),
+        )
+        .await;
+    assert_eq!(
+        revoked_result.unwrap_err(),
+        BrokerError::Denied("grant is revoked".into())
+    );
+    assert_eq!(rebound_calls.load(Ordering::SeqCst), 0);
+    assert!(recovered.events().verify().is_ok());
+    assert!(recovered.ids().target().unwrap() > last_pre_restart_id);
+
+    drop(restored_cap);
+    drop(restored_parent);
+    drop(restored_child);
+    drop(recovered);
+    drop(store);
+    remove_database(&path);
+}
+
+#[test]
+fn recovered_brokers_share_atomic_id_allocation() {
+    const WORKERS: usize = 4;
+    const IDS_PER_WORKER: usize = 64;
+
+    let path = database_path("shared-id-allocation");
+    let store = SqliteStore::open(&path).unwrap();
+    let brokers: Vec<_> = (0..WORKERS)
+        .map(|_| Arc::new(Broker::recover(store.clone()).unwrap()))
+        .collect();
+    let barrier = Arc::new(std::sync::Barrier::new(WORKERS));
+    let mut allocated = std::thread::scope(|scope| {
+        let handles: Vec<_> = brokers
+            .iter()
+            .map(|broker| {
+                let barrier = barrier.clone();
+                scope.spawn(move || {
+                    barrier.wait();
+                    (0..IDS_PER_WORKER)
+                        .map(|_| broker.ids().target().unwrap().get())
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        let mut ids: Vec<_> = handles
+            .into_iter()
+            .flat_map(|handle| handle.join().unwrap())
+            .collect();
+        ids.sort_unstable();
+        ids
+    });
+
+    let expected: Vec<_> = (0..(WORKERS * IDS_PER_WORKER) as u64).collect();
+    allocated.sort_unstable();
+    assert_eq!(allocated, expected);
+    drop(brokers);
+    drop(store);
+    remove_database(&path);
+}
+
+#[test]
+fn failed_revocation_commit_does_not_revoke_in_memory() {
+    let path = database_path("failed-revocation");
+    let sqlite = SqliteStore::open(&path).unwrap();
+    let store = Arc::new(FailingStore {
+        inner: sqlite,
+        fail: Mutex::new(false),
+    });
+    let broker = Broker::recover(store.clone()).unwrap();
+    let control = ControlPlane::new(&broker);
+    let parent = control
+        .issue_grant(
+            PrincipalId::new(1),
+            Rights::INVOKE | Rights::DELEGATE,
+            limits(1),
+        )
+        .unwrap();
+    let child = control
+        .delegate(
+            &parent,
+            DelegationRequest {
+                principal: PrincipalId::new(2),
+                rights: Rights::INVOKE,
+                expires_at: in_seconds(1800),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let events_before = broker.events().len();
+    store.fail_next_commit();
+
+    let error = control.revoke(&parent).unwrap_err();
+
+    assert!(matches!(
+        error,
+        DeriveNamespaceError::Event(EventError::Storage(StoreError::InvalidRecord(_)))
+    ));
+    assert!(!parent.is_revoked());
+    assert!(!child.is_revoked());
+    assert!(!parent.cancellation().is_cancelled());
+    assert!(!child.cancellation().is_cancelled());
+    assert_eq!(broker.events().len(), events_before);
+    drop(broker);
+    drop(store);
+    remove_database(&path);
+}
+
+#[tokio::test]
+async fn provider_rebind_requires_matching_descriptor() {
+    let path = database_path("provider-binding");
+    let store = SqliteStore::open(&path).unwrap();
+    let broker = Arc::new(Broker::recover(store.clone()).unwrap());
+    let capability = broker.ids().capability().unwrap();
+    let target = broker
+        .register(Arc::new(
+            TestProvider::new(capability, Arc::new(AtomicUsize::new(0))).without_approval(),
+        ))
+        .unwrap();
+    let grant = ControlPlane::new(&broker)
+        .issue_grant(PrincipalId::new(1), Rights::INVOKE, limits(0))
+        .unwrap();
+    let token = *ControlPlane::new(&broker)
+        .issue_cap(target, grant, TaskId::new(1))
+        .unwrap()
+        .token_bytes();
+    drop(broker);
+
+    let recovered = Arc::new(Broker::recover(store.clone()).unwrap());
+    let wrong_id = recovered.ids().capability().unwrap();
+    let mismatch = recovered.rebind_provider(
+        target,
+        Arc::new(TestProvider::new(wrong_id, Arc::new(AtomicUsize::new(0))).without_approval()),
+    );
+    assert_eq!(mismatch.unwrap_err(), BrokerError::ProviderBindingMismatch);
+    let mismatch = recovered.rebind_provider(
+        target,
+        Arc::new(
+            TestProvider::new(capability, Arc::new(AtomicUsize::new(0)))
+                .with_version("9.9.9")
+                .without_approval(),
+        ),
+    );
+    assert_eq!(mismatch.unwrap_err(), BrokerError::ProviderBindingMismatch);
+    let unavailable = recovered
+        .invoke(
+            &token,
+            TaskId::new(1),
+            serde_json::json!({"message": "unavailable"}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(unavailable, BrokerError::UnknownHandle);
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    recovered
+        .rebind_provider(
+            target,
+            Arc::new(TestProvider::new(capability, calls.clone()).without_approval()),
+        )
+        .unwrap();
+    let output = recovered
+        .invoke(
+            &token,
+            TaskId::new(1),
+            serde_json::json!({"message": "available"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(output.value["echoed"], "available");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(recovered.events().verify().is_ok());
+
+    drop(recovered);
+    drop(store);
+    remove_database(&path);
+}

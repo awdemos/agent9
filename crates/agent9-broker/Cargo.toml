@@ -8,11 +8,13 @@ agent9-capability = { workspace = true }
 agent9-event = { workspace = true }
 agent9-grant = { workspace = true }
 agent9-namespace = { workspace = true }
+agent9-store = { workspace = true }
 agent9-types = { workspace = true }
 async-trait = { workspace = true }
 blake3 = { workspace = true }
 jsonschema = { workspace = true }
 rand = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
@@ -20,8 +22,6 @@ tokio-util = { workspace = true }
 
 [dev-dependencies]
 agent9-provider = { workspace = true }
-agent9-store = { workspace = true }
 schemars = { workspace = true }
-serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time", "sync", "test-util"] }

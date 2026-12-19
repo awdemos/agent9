@@ -401,7 +401,9 @@ async fn registered_token_invokes_and_unmounted_names_are_absent() {
     let b = broker();
     let target = b.register(echo(b.ids().capability().unwrap())).unwrap();
     let grant = root_grant(&b, Rights::READ | Rights::INVOKE | Rights::MOUNT);
-    let cap = ControlPlane::new(&b).issue_cap(target, grant.clone(), TaskId::new(1));
+    let cap = ControlPlane::new(&b)
+        .issue_cap(target, grant.clone(), TaskId::new(1))
+        .unwrap();
     let ns = NamespaceBuilder::new(TaskId::new(1), None)
         .mount_resource("/task/goal", ResourceId::new(1), grant)
         .unwrap()
@@ -526,8 +528,10 @@ async fn revocation_cascades_and_beats_resolved_handles() {
         .unwrap();
 
     // Agent resolves handles before revocation.
-    let parent_cap = cp.issue_cap(target, parent.clone(), TaskId::new(1));
-    let child_cap = cp.issue_cap(target, child.clone(), TaskId::new(1));
+    let parent_cap = cp
+        .issue_cap(target, parent.clone(), TaskId::new(1))
+        .unwrap();
+    let child_cap = cp.issue_cap(target, child.clone(), TaskId::new(1)).unwrap();
 
     cp.revoke(&parent).unwrap();
 
@@ -621,7 +625,9 @@ async fn approvals_cannot_be_replayed_with_altered_arguments() {
     let capability = b.ids().capability().unwrap();
     let target = b.register(deploy(capability)).unwrap();
     let g = root_grant(&b, Rights::INVOKE | Rights::MOUNT);
-    let cap = ControlPlane::new(&b).issue_cap(target, g.clone(), TaskId::new(1));
+    let cap = ControlPlane::new(&b)
+        .issue_cap(target, g.clone(), TaskId::new(1))
+        .unwrap();
     let task = TaskId::new(1);
 
     let staging = serde_json::json!({
@@ -684,7 +690,7 @@ async fn excessive_approval_ttl_does_not_insert_or_block_valid_approval() {
     let calls = provider.calls.clone();
     let target = b.register(provider).unwrap();
     let grant = root_grant(&b, Rights::INVOKE);
-    let cap = cp.issue_cap(target, grant.clone(), TaskId::new(1));
+    let cap = cp.issue_cap(target, grant.clone(), TaskId::new(1)).unwrap();
     let args = serde_json::json!({"request": "approval-ttl"});
     let digest = Broker::request_digest(capability, "0.1.0", &args);
 
@@ -749,8 +755,8 @@ async fn approval_does_not_cross_capabilities() {
     let target_a = b.register(provider_a).unwrap();
     let target_b = b.register(provider_b).unwrap();
     let grant = root_grant(&b, Rights::INVOKE);
-    let cap_a = cp.issue_cap(target_a, grant.clone(), task);
-    let cap_b = cp.issue_cap(target_b, grant.clone(), task);
+    let cap_a = cp.issue_cap(target_a, grant.clone(), task).unwrap();
+    let cap_b = cp.issue_cap(target_b, grant.clone(), task).unwrap();
     let args = serde_json::json!({"request": "same"});
 
     b.grant_approval(
@@ -805,7 +811,7 @@ async fn approval_granted_records_selected_approval_once() {
     ));
     let target = b.register(provider).unwrap();
     let grant = root_grant(&b, Rights::INVOKE);
-    let cap = cp.issue_cap(target, grant.clone(), TaskId::new(1));
+    let cap = cp.issue_cap(target, grant.clone(), TaskId::new(1)).unwrap();
     let args = serde_json::json!({"request": "approval-provenance"});
     let digest = Broker::request_digest(capability, "0.1.0", &args);
     let first = b
@@ -918,7 +924,9 @@ async fn provider_crash_is_unknown_not_failed() {
     let b = broker();
     let target = b.register(boom(b.ids().capability().unwrap())).unwrap();
     let g = root_grant(&b, Rights::INVOKE);
-    let cap = ControlPlane::new(&b).issue_cap(target, g, TaskId::new(1));
+    let cap = ControlPlane::new(&b)
+        .issue_cap(target, g, TaskId::new(1))
+        .unwrap();
     let err = b
         .invoke(cap.token_bytes(), TaskId::new(1), serde_json::json!({}))
         .await
@@ -946,7 +954,9 @@ async fn deadline_cancels_provider() {
     );
     let target = b.register(slow(b.ids().capability().unwrap())).unwrap();
     let g = root_grant(&b, Rights::INVOKE);
-    let cap = ControlPlane::new(&b).issue_cap(target, g, TaskId::new(1));
+    let cap = ControlPlane::new(&b)
+        .issue_cap(target, g, TaskId::new(1))
+        .unwrap();
     let err = b
         .invoke(
             cap.token_bytes(),
@@ -980,6 +990,7 @@ async fn invalid_timeout_does_not_reserve_or_poison() {
     let grant = root_grant(&b, Rights::INVOKE);
     let token = *cp
         .issue_cap(target, grant.clone(), TaskId::new(1))
+        .unwrap()
         .token_bytes();
     let args = serde_json::json!({"idempotency_key": "invalid-timeout-key"});
 
@@ -1022,6 +1033,7 @@ async fn completed_provider_result_wins_cancellation() {
     let grant = root_grant(&b, Rights::INVOKE);
     let token = *cp
         .issue_cap(target, grant.clone(), TaskId::new(1))
+        .unwrap()
         .token_bytes();
     let caller = {
         let b = b.clone();
@@ -1064,6 +1076,7 @@ async fn completed_provider_error_wins_cancellation() {
     let grant = root_grant(&b, Rights::INVOKE);
     let token = *cp
         .issue_cap(target, grant.clone(), TaskId::new(1))
+        .unwrap()
         .token_bytes();
     let caller = {
         let b = b.clone();
@@ -1112,6 +1125,7 @@ async fn completed_provider_result_wins_deadline() {
     let grant = root_grant(&b, Rights::INVOKE);
     let token = *cp
         .issue_cap(target, grant.clone(), TaskId::new(1))
+        .unwrap()
         .token_bytes();
     let caller = {
         let b = b.clone();
@@ -1144,6 +1158,7 @@ async fn retained_progress_context_does_not_block_settlement() {
     let grant = root_grant(&b, Rights::INVOKE);
     let token = *cp
         .issue_cap(target, grant.clone(), TaskId::new(1))
+        .unwrap()
         .token_bytes();
 
     let output = tokio::time::timeout(
@@ -1186,6 +1201,7 @@ async fn caller_abandonment_settles_actual_cost() {
     let grant = root_grant(&b, Rights::INVOKE);
     let token = *cp
         .issue_cap(target, grant.clone(), TaskId::new(1))
+        .unwrap()
         .token_bytes();
     let args = serde_json::json!({
         "request": "abandoned",
@@ -1309,6 +1325,7 @@ async fn budget_denial_does_not_poison_idempotency() {
         .unwrap();
     let token = *cp
         .issue_cap(target, child.clone(), TaskId::new(1))
+        .unwrap()
         .token_bytes();
     let args = serde_json::json!({
         "request": "retry-after-budget",
@@ -1362,9 +1379,11 @@ async fn cancellation_is_grant_scoped() {
     let grant_b = cp.delegate(&parent, request(PrincipalId::new(3))).unwrap();
     let token_a = *cp
         .issue_cap(target_a, grant_a.clone(), TaskId::new(1))
+        .unwrap()
         .token_bytes();
     let token_b = *cp
         .issue_cap(target_b, grant_b, TaskId::new(1))
+        .unwrap()
         .token_bytes();
     let args = serde_json::json!({"idempotency_key": "cancel-scope"});
 
@@ -1482,6 +1501,7 @@ async fn invalid_grant_schema_returns_error() {
             .unwrap();
         let token = *cp
             .issue_cap(target, child.clone(), TaskId::new(1))
+            .unwrap()
             .token_bytes();
         let event_start = b.events().len();
 
@@ -1547,8 +1567,14 @@ async fn early_denials_have_request_lineage() {
     let revoked = cp.delegate(&parent, request(PrincipalId::new(2))).unwrap();
     let exhausted = cp.delegate(&parent, request(PrincipalId::new(3))).unwrap();
     let task = TaskId::new(7);
-    let revoked_token = *cp.issue_cap(target, revoked.clone(), task).token_bytes();
-    let exhausted_token = *cp.issue_cap(target, exhausted.clone(), task).token_bytes();
+    let revoked_token = *cp
+        .issue_cap(target, revoked.clone(), task)
+        .unwrap()
+        .token_bytes();
+    let exhausted_token = *cp
+        .issue_cap(target, exhausted.clone(), task)
+        .unwrap()
+        .token_bytes();
 
     cp.revoke(&revoked).unwrap();
     let revoked_start = b.events().len();
@@ -1615,7 +1641,9 @@ async fn idempotency_key_replays_outcome() {
     let capability = b.ids().capability().unwrap();
     let target = b.register(deploy(capability)).unwrap();
     let g = root_grant(&b, Rights::INVOKE);
-    let cap = ControlPlane::new(&b).issue_cap(target, g.clone(), TaskId::new(1));
+    let cap = ControlPlane::new(&b)
+        .issue_cap(target, g.clone(), TaskId::new(1))
+        .unwrap();
     let task = TaskId::new(1);
     let args = serde_json::json!({
         "application": "billing-api",
@@ -1671,7 +1699,7 @@ async fn idempotency_replays_structured_unknown() {
     let calls = provider.calls.clone();
     let target = b.register(provider).unwrap();
     let grant = root_grant(&b, Rights::INVOKE);
-    let cap = cp.issue_cap(target, grant, TaskId::new(1));
+    let cap = cp.issue_cap(target, grant, TaskId::new(1)).unwrap();
     let args = serde_json::json!({
         "request": "original",
         "idempotency_key": "unknown-key",
@@ -1726,7 +1754,10 @@ async fn idempotency_replays_failed_terminal_audit() {
     let calls = provider.calls.clone();
     let target = b.register(Arc::new(provider)).unwrap();
     let grant = root_grant(&b, Rights::INVOKE);
-    let token = *cp.issue_cap(target, grant, TaskId::new(1)).token_bytes();
+    let token = *cp
+        .issue_cap(target, grant, TaskId::new(1))
+        .unwrap()
+        .token_bytes();
     let args = serde_json::json!({"idempotency_key": "failed-replay-key"});
     let expected = BrokerError::Provider(CallError::Provider("recorded failure".into()));
 
@@ -1771,7 +1802,7 @@ async fn idempotency_in_flight_and_conflict_preserve_record_and_audit() {
     let calls = provider.calls.clone();
     let target = b.register(provider).unwrap();
     let grant = root_grant(&b, Rights::INVOKE);
-    let cap = cp.issue_cap(target, grant, TaskId::new(1));
+    let cap = cp.issue_cap(target, grant, TaskId::new(1)).unwrap();
     let token = *cap.token_bytes();
     let args = serde_json::json!({
         "request": "original",
@@ -1860,8 +1891,8 @@ async fn idempotency_does_not_cross_capabilities_or_requests() {
     let target_a = b.register(provider_a).unwrap();
     let target_b = b.register(provider_b).unwrap();
     let grant = root_grant(&b, Rights::INVOKE);
-    let cap_a = cp.issue_cap(target_a, grant.clone(), task);
-    let cap_b = cp.issue_cap(target_b, grant, task);
+    let cap_a = cp.issue_cap(target_a, grant.clone(), task).unwrap();
+    let cap_b = cp.issue_cap(target_b, grant, task).unwrap();
     let args = serde_json::json!({
         "request": "original",
         "idempotency_key": "shared-key",
@@ -1940,9 +1971,11 @@ async fn concurrent_sibling_invocations_cannot_overspend_parent() {
         .unwrap();
     let first_token = *cp
         .issue_cap(target, first.clone(), TaskId::new(1))
+        .unwrap()
         .token_bytes();
     let second_token = *cp
         .issue_cap(target, second.clone(), TaskId::new(1))
+        .unwrap()
         .token_bytes();
     let tokens = [first_token, second_token];
 
@@ -1990,7 +2023,7 @@ async fn parent_approval_does_not_authorize_child() {
             },
         )
         .unwrap();
-    let child_cap = cp.issue_cap(target, child.clone(), TaskId::new(1));
+    let child_cap = cp.issue_cap(target, child.clone(), TaskId::new(1)).unwrap();
     let task = TaskId::new(1);
     let staging = serde_json::json!({
         "application": "billing-api",
@@ -2055,12 +2088,14 @@ fn parent_with_tools(
     let namespace = NamespaceBuilder::new(TaskId::new(1), None)
         .mount_capability(
             "/task/tools/editor",
-            cp.issue_cap(editor, parent.clone(), TaskId::new(1)),
+            cp.issue_cap(editor, parent.clone(), TaskId::new(1))
+                .unwrap(),
         )
         .unwrap()
         .mount_capability(
             "/task/tools/deploy",
-            cp.issue_cap(deploy, parent.clone(), TaskId::new(1)),
+            cp.issue_cap(deploy, parent.clone(), TaskId::new(1))
+                .unwrap(),
         )
         .unwrap()
         .build();
@@ -2098,7 +2133,10 @@ async fn child_token_rejects_parent_task() {
     let parent = root_grant(&b, Rights::INVOKE | Rights::DELEGATE);
     let path = AgentPath::parse("/task/tools/editor").unwrap();
     let parent_ns = NamespaceBuilder::new(TaskId::new(1), None)
-        .mount_capability(path.as_str(), cp.issue_cap(target, parent, TaskId::new(1)))
+        .mount_capability(
+            path.as_str(),
+            cp.issue_cap(target, parent, TaskId::new(1)).unwrap(),
+        )
         .unwrap()
         .build();
     let child_ns = cp
@@ -2469,6 +2507,7 @@ async fn zero_estimate_provider_cannot_repeat_after_exhausting_budget() {
         .unwrap();
     let token = *cp
         .issue_cap(target, grant.clone(), TaskId::new(1))
+        .unwrap()
         .token_bytes();
 
     let first = b

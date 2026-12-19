@@ -4,6 +4,8 @@ mod sqlite;
 
 pub use sqlite::SqliteStore;
 
+use agent9_types::IdAllocator;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 #[repr(i64)]
 pub enum Namespace {
@@ -54,7 +56,7 @@ impl WriteBatch {
     }
 }
 
-pub trait Store: Send + Sync + std::fmt::Debug {
+pub trait Store: IdAllocator + Send + Sync + std::fmt::Debug {
     fn read(&self, namespace: Namespace, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError>;
     #[expect(
         clippy::type_complexity,
