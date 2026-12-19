@@ -578,6 +578,82 @@ impl Grant {
         drop(guards);
         Ok(())
     }
+
+    /// Commits deterministic snapshots for multiple live grant trees before
+    /// publishing revocation and cancellation across every tree.
+    ///
+    /// Trees are locked once and all budget locks follow depth and grant ID
+    /// order. A failed commit leaves every grant unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns the commit error without changing in-memory revocation, counters,
+    /// or cancellation.
+    pub fn revoke_many_with(
+        grants: &[Arc<Grant>],
+        commit: impl FnOnce(&[GrantSnapshot]) -> Result<(), agent9_store::StoreError>,
+    ) -> Result<(), agent9_store::StoreError> {
+        let mut roots = grants.to_vec();
+        roots.sort_by_key(|grant| (grant.depth, grant.id));
+        let mut locked_trees = std::collections::HashSet::new();
+        let mut tree_guards = Vec::new();
+        for grant in &roots {
+            if locked_trees.insert(Arc::as_ptr(&grant.tree_lock)) {
+                tree_guards.push(
+                    grant
+                        .tree_lock
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner()),
+                );
+            }
+        }
+
+        let mut tree = Vec::new();
+        let mut visited = VisitedGrants::default();
+        for grant in &roots {
+            grant.collect_live_tree(&mut visited, &mut tree);
+        }
+        tree.sort_by_key(|grant| (grant.depth, grant.id));
+        let mut guards = Vec::with_capacity(tree.len());
+        for grant in &tree {
+            guards.push(
+                grant
+                    .state
+                    .budget_lock
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner()),
+            );
+        }
+        let planned: Vec<_> = tree
+            .iter()
+            .map(|grant| {
+                let mut snapshot = grant.snapshot();
+                snapshot.revoked = true;
+                snapshot
+            })
+            .collect();
+
+        commit(&planned)?;
+        for (grant, snapshot) in tree.iter().zip(&planned) {
+            grant.state.revoked.store(true, Ordering::Release);
+            grant
+                .state
+                .calls_used
+                .store(snapshot.calls_used, Ordering::Release);
+            grant
+                .state
+                .cost_spent_micros
+                .store(snapshot.cost_spent.micros, Ordering::Release);
+            grant
+                .state
+                .cost_overflowed
+                .store(snapshot.cost_overflowed, Ordering::Release);
+            grant.state.cancel.cancel();
+        }
+        drop(guards);
+        drop(tree_guards);
+        Ok(())
+    }
 }
 
 /// A budget reservation spanning a grant and its ancestors. `settle` applies
@@ -1441,6 +1517,54 @@ mod tests {
                 assert!(child.is_revoked(), "live child at iteration {iteration}");
                 assert!(child.cancellation().is_cancelled());
             }
+        }
+    }
+
+    #[test]
+    fn revoke_many_with_orders_trees_and_preserves_state_on_failure() {
+        let first = Grant::issue(
+            GrantId::new(10),
+            PrincipalId::new(1),
+            Rights::INVOKE | Rights::DELEGATE,
+            limits(None, None, 2),
+        );
+        let child = first
+            .delegate(GrantId::new(11), req(Rights::INVOKE))
+            .unwrap();
+        let second = Grant::issue(
+            GrantId::new(2),
+            PrincipalId::new(2),
+            Rights::INVOKE,
+            limits(None, None, 0),
+        );
+        let grants = vec![first.clone(), second.clone()];
+
+        let error = Grant::revoke_many_with(&grants, |_| {
+            Err(agent9_store::StoreError::InvalidRecord("injected".into()))
+        })
+        .unwrap_err();
+        assert!(matches!(error, agent9_store::StoreError::InvalidRecord(_)));
+        for grant in [&first, &child, &second] {
+            assert!(!grant.is_revoked());
+            assert!(!grant.cancellation().is_cancelled());
+        }
+
+        let planned = std::sync::Mutex::new(Vec::new());
+        Grant::revoke_many_with(&grants, |snapshots| {
+            *planned.lock().unwrap() = snapshots.to_vec();
+            Ok(())
+        })
+        .unwrap();
+        let planned = planned.into_inner().unwrap();
+        let ids: Vec<_> = planned.iter().map(|snapshot| snapshot.id).collect();
+        assert_eq!(
+            ids,
+            vec![GrantId::new(2), GrantId::new(10), GrantId::new(11)]
+        );
+        assert!(planned.iter().all(|snapshot| snapshot.revoked));
+        for grant in [&first, &child, &second] {
+            assert!(grant.is_revoked());
+            assert!(grant.cancellation().is_cancelled());
         }
     }
 

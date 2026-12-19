@@ -19,6 +19,8 @@ struct FailingStore {
     inner: Arc<SqliteStore>,
     fail: Mutex<bool>,
     fail_derivation_success: Mutex<bool>,
+    fail_derivation_history: Mutex<bool>,
+    fail_rollback_after_success: Mutex<bool>,
 }
 
 impl FailingStore {
@@ -29,6 +31,20 @@ impl FailingStore {
     fn fail_derivation_success_event(&self) {
         *self
             .fail_derivation_success
+            .lock()
+            .expect("failure injector poisoned") = true;
+    }
+
+    fn fail_derivation_history_event(&self) {
+        *self
+            .fail_derivation_history
+            .lock()
+            .expect("failure injector poisoned") = true;
+    }
+
+    fn fail_rollback_after_success(&self) {
+        *self
+            .fail_rollback_after_success
             .lock()
             .expect("failure injector poisoned") = true;
     }
@@ -76,9 +92,38 @@ impl Store for FailingStore {
             .expect("failure injector poisoned");
         if *fail_success && success_event {
             *fail_success = false;
+            if *self
+                .fail_rollback_after_success
+                .lock()
+                .expect("failure injector poisoned")
+            {
+                *self.fail.lock().expect("failure injector poisoned") = true;
+            }
             return Err(StoreError::InvalidRecord("injected success event".into()));
         }
         drop(fail_success);
+        let history_event = batch.operations.iter().any(|operation| {
+            let agent9_store::Operation::Put {
+                namespace: Namespace::Events,
+                value,
+                ..
+            } = operation
+            else {
+                return false;
+            };
+            value
+                .windows(b"NAMESPACE_DERIVATION_FAILED".len())
+                .any(|window| window == b"NAMESPACE_DERIVATION_FAILED")
+        });
+        let mut fail_history = self
+            .fail_derivation_history
+            .lock()
+            .expect("failure injector poisoned");
+        if *fail_history && history_event {
+            *fail_history = false;
+            return Err(StoreError::InvalidRecord("injected history event".into()));
+        }
+        drop(fail_history);
         let mut fail = self.fail.lock().expect("failure injector poisoned");
         if *fail {
             *fail = false;
@@ -219,6 +264,131 @@ fn limits(depth: u8) -> GrantLimits {
 
 fn foreign_grant(id: GrantId) -> Arc<Grant> {
     Grant::issue(id, PrincipalId::new(999), Rights::all(), limits(3))
+}
+
+struct DerivationFixture {
+    store: Arc<FailingStore>,
+    broker: Arc<Broker>,
+    parent_ns: Arc<agent9_namespace::NamespaceSnapshot>,
+    mounts: Vec<ChildMount>,
+    calls: Arc<AtomicUsize>,
+}
+
+impl DerivationFixture {
+    fn new(name: &str) -> (PathBuf, Self) {
+        let path = database_path(name);
+        let sqlite = SqliteStore::open(&path).unwrap();
+        let store = Arc::new(FailingStore {
+            inner: sqlite,
+            fail: Mutex::new(false),
+            fail_derivation_success: Mutex::new(false),
+            fail_derivation_history: Mutex::new(false),
+            fail_rollback_after_success: Mutex::new(false),
+        });
+        let broker = Arc::new(Broker::recover(store.clone()).unwrap());
+        let capability = broker.ids().capability().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let target = broker
+            .register(Arc::new(
+                TestProvider::new(capability, calls.clone()).without_approval(),
+            ))
+            .unwrap();
+        let control = ControlPlane::new(&broker);
+        let parent = control
+            .issue_grant(
+                PrincipalId::new(1),
+                Rights::INVOKE | Rights::DELEGATE,
+                limits(2),
+            )
+            .unwrap();
+        let first_path = AgentPath::parse("/task/tools/editor").unwrap();
+        let second_path = AgentPath::parse("/task/tools/deploy").unwrap();
+        let first = control
+            .issue_cap(target, parent.clone(), TaskId::new(1))
+            .unwrap();
+        let second = control.issue_cap(target, parent, TaskId::new(1)).unwrap();
+        let parent_ns = NamespaceBuilder::new(TaskId::new(1), None)
+            .mount_capability(first_path.as_str(), first)
+            .unwrap()
+            .mount_capability(second_path.as_str(), second)
+            .unwrap()
+            .build();
+        let delegation = DelegationRequest {
+            principal: PrincipalId::new(2),
+            rights: Rights::INVOKE,
+            expires_at: in_seconds(1800),
+            ..Default::default()
+        };
+        let mounts = vec![
+            ChildMount {
+                path: first_path,
+                delegation: delegation.clone(),
+            },
+            ChildMount {
+                path: second_path,
+                delegation,
+            },
+        ];
+        (
+            path,
+            Self {
+                store,
+                broker,
+                parent_ns,
+                mounts,
+                calls,
+            },
+        )
+    }
+
+    fn derive(&self) -> Result<Arc<agent9_namespace::NamespaceSnapshot>, DeriveNamespaceError> {
+        ControlPlane::new(&self.broker).derive_namespace(
+            &self.parent_ns,
+            TaskId::new(2),
+            &self.mounts,
+        )
+    }
+
+    fn issued_grants(&self) -> Vec<GrantId> {
+        self.broker
+            .events()
+            .entries()
+            .iter()
+            .filter_map(|entry| match entry.event {
+                Event::GrantDelegated { grant, .. } => Some(grant),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn child_token(&self, grant: GrantId) -> [u8; 32] {
+        self.store
+            .entries(Namespace::Capabilities)
+            .unwrap()
+            .into_iter()
+            .map(|(_, value)| serde_json::from_slice::<CapSnapshot>(&value).unwrap())
+            .find(|snapshot| snapshot.grant == grant)
+            .expect("persisted child capability")
+            .token
+    }
+}
+
+fn assert_grants_unrevoked(broker: &Broker, issued: &[GrantId]) {
+    for id in issued {
+        let grant = broker.grant(*id).unwrap();
+        assert!(!grant.is_revoked());
+        assert!(!grant.cancellation().is_cancelled());
+    }
+}
+
+fn assert_rollback_error(error: &DeriveNamespaceError, rollback_diagnostic: &str) {
+    let DeriveNamespaceError::Rollback { original, rollback } = error else {
+        panic!("expected composite rollback error: {error:?}");
+    };
+    assert!(original.to_string().contains("injected success event"));
+    assert!(rollback.contains(rollback_diagnostic));
+    let source = std::error::Error::source(error).expect("original error source");
+    assert!(source.to_string().contains("injected success event"));
 }
 
 fn database_path(name: &str) -> PathBuf {
@@ -706,6 +876,8 @@ fn failed_delegation_commit_leaves_no_child_state_and_allows_retry() {
         inner: sqlite,
         fail: Mutex::new(false),
         fail_derivation_success: Mutex::new(false),
+        fail_derivation_history: Mutex::new(false),
+        fail_rollback_after_success: Mutex::new(false),
     });
     let broker = Broker::recover(store.clone()).unwrap();
     let control = ControlPlane::new(&broker);
@@ -754,74 +926,31 @@ fn failed_delegation_commit_leaves_no_child_state_and_allows_retry() {
 
 #[tokio::test]
 async fn derivation_success_event_failure_rolls_back_everything() {
-    let path = database_path("derivation-success-event-failure");
-    let sqlite = SqliteStore::open(&path).unwrap();
-    let store = Arc::new(FailingStore {
-        inner: sqlite,
-        fail: Mutex::new(false),
-        fail_derivation_success: Mutex::new(false),
-    });
-    let broker = Arc::new(Broker::recover(store.clone()).unwrap());
-    let capability = broker.ids().capability().unwrap();
-    let calls = Arc::new(AtomicUsize::new(0));
-    let target = broker
-        .register(Arc::new(
-            TestProvider::new(capability, calls.clone()).without_approval(),
-        ))
-        .unwrap();
-    let control = ControlPlane::new(&broker);
-    let parent = control
-        .issue_grant(
-            PrincipalId::new(1),
-            Rights::INVOKE | Rights::DELEGATE,
-            limits(2),
-        )
-        .unwrap();
-    let parent_cap = control
-        .issue_cap(target, parent.clone(), TaskId::new(1))
-        .unwrap();
-    let mount_path = AgentPath::parse("/task/tools/editor").unwrap();
-    let parent_ns = NamespaceBuilder::new(TaskId::new(1), None)
-        .mount_capability(mount_path.as_str(), parent_cap)
-        .unwrap()
-        .build();
-    store.fail_derivation_success_event();
+    let (path, fixture) = DerivationFixture::new("derivation-success-event-failure");
+    fixture.store.fail_derivation_success_event();
 
-    let error = control
-        .derive_namespace(
-            &parent_ns,
-            TaskId::new(2),
-            &[ChildMount {
-                path: mount_path.clone(),
-                delegation: DelegationRequest {
-                    principal: PrincipalId::new(2),
-                    rights: Rights::INVOKE,
-                    expires_at: in_seconds(1800),
-                    ..Default::default()
-                },
-            }],
-        )
-        .unwrap_err();
+    let error = fixture.derive().unwrap_err();
 
     assert!(matches!(
         error,
         DeriveNamespaceError::Event(EventError::Storage(StoreError::InvalidRecord(ref message)))
             if message.contains("injected success event")
     ));
-    let entries = broker.events().entries();
-    let issued: Vec<_> = entries
+    let issued = fixture.issued_grants();
+    assert_eq!(issued.len(), 2);
+    for id in &issued {
+        let grant = fixture.broker.grant(*id).unwrap();
+        assert!(grant.is_revoked());
+        assert!(grant.cancellation().is_cancelled());
+    }
+    let entries = fixture.broker.events().entries();
+    let history: Vec<_> = entries
         .iter()
-        .filter_map(|entry| match entry.event {
-            Event::GrantDelegated { grant, .. } => Some(grant),
-            _ => None,
-        })
+        .filter(|entry| matches!(entry.event, Event::NamespaceDerivationFailed { .. }))
         .collect();
-    assert_eq!(issued.len(), 1);
-    let child_grant = broker.grant(issued[0]).unwrap();
-    assert!(child_grant.is_revoked());
-    assert!(child_grant.cancellation().is_cancelled());
-    assert!(entries.iter().any(|entry| matches!(
-        &entry.event,
+    assert_eq!(history.len(), 1);
+    assert!(matches!(
+        &history[0].event,
         Event::NamespaceDerivationFailed {
             task,
             parent_task,
@@ -833,31 +962,100 @@ async fn derivation_success_event_failure_rolls_back_everything() {
             && *parent_generation == 1
             && grants == &issued
             && error.contains("injected success event")
-    )));
+    ));
     assert!(!entries.iter().any(|entry| matches!(
         entry.event,
         Event::NamespaceConstructed { task, .. } | Event::NamespaceDerived { task, .. }
             if task == TaskId::new(2)
     )));
 
-    let child_snapshot: CapSnapshot = store
-        .entries(Namespace::Capabilities)
-        .unwrap()
-        .into_iter()
-        .map(|(_, value)| serde_json::from_slice::<CapSnapshot>(&value).unwrap())
-        .find(|snapshot| snapshot.grant == issued[0])
-        .expect("persisted child capability");
-    let error = broker
+    let token = fixture.child_token(issued[0]);
+    let error = fixture
+        .broker
         .invoke(
-            &child_snapshot.token,
+            &token,
             TaskId::new(2),
             serde_json::json!({"message": "must not execute"}),
         )
         .await
         .unwrap_err();
     assert_eq!(error, BrokerError::Denied("grant is revoked".into()));
-    assert_eq!(calls.load(Ordering::SeqCst), 0);
-    drop(broker);
+    assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
+    drop(fixture.broker);
+    drop(fixture.store);
+    remove_database(&path);
+}
+
+#[test]
+fn derivation_rollback_batch_failure_is_composite_and_atomic() {
+    let (path, fixture) = DerivationFixture::new("derivation-rollback-batch-failure");
+    fixture.store.fail_derivation_success_event();
+    fixture.store.fail_rollback_after_success();
+
+    let error = fixture.derive().unwrap_err();
+
+    assert_rollback_error(&error, "injected");
+    let issued = fixture.issued_grants();
+    assert_eq!(issued.len(), 2);
+    assert_grants_unrevoked(&fixture.broker, &issued);
+    let entries = fixture.broker.events().entries();
+    assert!(!entries.iter().any(|entry| matches!(
+        entry.event,
+        Event::GrantRevoked { .. } | Event::NamespaceDerivationFailed { .. }
+    )));
+    assert!(!entries.iter().any(|entry| matches!(
+        entry.event,
+        Event::NamespaceConstructed { task, .. } | Event::NamespaceDerived { task, .. }
+            if task == TaskId::new(2)
+    )));
+    drop(fixture.broker);
+    drop(fixture.store);
+
+    let store = SqliteStore::open(&path).unwrap();
+    let recovered = Broker::recover(store.clone()).unwrap();
+    assert_grants_unrevoked(&recovered, &issued);
+    assert!(!recovered.events().entries().iter().any(|entry| matches!(
+        entry.event,
+        Event::GrantRevoked { .. } | Event::NamespaceDerivationFailed { .. }
+    )));
+    drop(recovered);
+    drop(store);
+    remove_database(&path);
+}
+
+#[test]
+fn derivation_history_failure_is_composite_and_atomic() {
+    let (path, fixture) = DerivationFixture::new("derivation-history-failure");
+    fixture.store.fail_derivation_success_event();
+    fixture.store.fail_derivation_history_event();
+
+    let error = fixture.derive().unwrap_err();
+
+    assert_rollback_error(&error, "injected history event");
+    let issued = fixture.issued_grants();
+    assert_eq!(issued.len(), 2);
+    assert_grants_unrevoked(&fixture.broker, &issued);
+    let entries = fixture.broker.events().entries();
+    assert!(!entries.iter().any(|entry| matches!(
+        entry.event,
+        Event::GrantRevoked { .. } | Event::NamespaceDerivationFailed { .. }
+    )));
+    assert!(!entries.iter().any(|entry| matches!(
+        entry.event,
+        Event::NamespaceConstructed { task, .. } | Event::NamespaceDerived { task, .. }
+            if task == TaskId::new(2)
+    )));
+    drop(fixture.broker);
+    drop(fixture.store);
+
+    let store = SqliteStore::open(&path).unwrap();
+    let recovered = Broker::recover(store.clone()).unwrap();
+    assert_grants_unrevoked(&recovered, &issued);
+    assert!(!recovered.events().entries().iter().any(|entry| matches!(
+        entry.event,
+        Event::GrantRevoked { .. } | Event::NamespaceDerivationFailed { .. }
+    )));
+    drop(recovered);
     drop(store);
     remove_database(&path);
 }
@@ -870,6 +1068,8 @@ fn failed_revocation_commit_does_not_revoke_in_memory() {
         inner: sqlite,
         fail: Mutex::new(false),
         fail_derivation_success: Mutex::new(false),
+        fail_derivation_history: Mutex::new(false),
+        fail_rollback_after_success: Mutex::new(false),
     });
     let broker = Broker::recover(store.clone()).unwrap();
     let control = ControlPlane::new(&broker);
