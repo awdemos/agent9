@@ -131,6 +131,38 @@ fn events_and_artifacts_survive_reopen() {
 }
 
 #[test]
+fn dual_artifact_stores_cannot_reuse_ids() {
+    let database = TestDatabase::new("dual-artifact-stores");
+    let store = SqliteStore::open(database.path()).unwrap();
+    let first = ArtifactStore::recover(store.clone()).unwrap();
+    let second = ArtifactStore::recover(store.clone()).unwrap();
+
+    let shared = b"shared".to_vec();
+    let shared_id = first.put(shared.clone()).unwrap();
+    assert_eq!(second.put(shared.clone()).unwrap(), shared_id);
+    assert_eq!(first.put(shared.clone()).unwrap(), shared_id);
+    assert_eq!(first.get(shared_id).unwrap(), shared);
+    assert_eq!(second.get(shared_id).unwrap(), shared);
+
+    let first_id = first.put(b"first".to_vec()).unwrap();
+    let second_id = second.put(b"second".to_vec()).unwrap();
+    assert_eq!(shared_id, ArtifactId::new(0));
+    assert_eq!(first_id, ArtifactId::new(1));
+    assert_eq!(second_id, ArtifactId::new(2));
+    assert_eq!(first.get(first_id).unwrap(), b"first");
+    assert_eq!(second.get(second_id).unwrap(), b"second");
+
+    drop(first);
+    drop(second);
+    drop(store);
+    let reopened = SqliteStore::open(database.path()).unwrap();
+    let recovered = ArtifactStore::recover(reopened).unwrap();
+    assert_eq!(recovered.get(shared_id).unwrap(), shared);
+    assert_eq!(recovered.get(first_id).unwrap(), b"first");
+    assert_eq!(recovered.get(second_id).unwrap(), b"second");
+}
+
+#[test]
 fn append_with_commits_event_and_batch_atomically() {
     let database = TestDatabase::new("append-with");
     let store = SqliteStore::open(database.path()).unwrap();
@@ -189,6 +221,107 @@ fn append_many_with_commits_all_events_and_state_atomically() {
     assert_eq!(recovered.len(), 2);
     assert!(recovered.verify().is_ok());
     assert_eq!(recovered.entries()[1].hash, events.entries()[1].hash);
+}
+
+#[test]
+fn dual_event_logs_cannot_overwrite_history() {
+    let database = TestDatabase::new("dual-event-logs");
+    let store = SqliteStore::open(database.path()).unwrap();
+    let first = EventLog::recover(store.clone()).unwrap();
+    let stale = EventLog::recover(store.clone()).unwrap();
+    let logged = first
+        .append(Event::NamespaceConstructed {
+            task: TaskId::new(1),
+            generation: 1,
+        })
+        .unwrap();
+    let mut batch = WriteBatch::new();
+    batch.put(
+        Namespace::Meta,
+        b"stale-state".to_vec(),
+        b"rejected".to_vec(),
+    );
+
+    let error = stale
+        .append_with(
+            Event::NamespaceConstructed {
+                task: TaskId::new(2),
+                generation: 2,
+            },
+            batch,
+        )
+        .unwrap_err();
+
+    assert!(matches!(
+        error,
+        agent9_event::EventError::Storage(StoreError::RecordExists {
+            namespace: Namespace::Events,
+            ..
+        })
+    ));
+    assert_eq!(
+        store.read(Namespace::Events, &0_u64.to_be_bytes()).unwrap(),
+        Some(serde_json::to_vec(&logged).unwrap())
+    );
+    assert_eq!(store.read(Namespace::Meta, b"stale-state").unwrap(), None);
+    assert_eq!(stale.len(), 0);
+    let recovered = EventLog::recover(store).unwrap();
+    assert_eq!(recovered.entries()[0].hash, logged.hash);
+}
+
+#[test]
+fn event_batches_cannot_mutate_event_namespace() {
+    let delete_database = TestDatabase::new("event-batch-delete");
+    let store = SqliteStore::open(delete_database.path()).unwrap();
+    let events = EventLog::recover(store.clone()).unwrap();
+    let logged = events
+        .append(Event::NamespaceConstructed {
+            task: TaskId::new(3),
+            generation: 1,
+        })
+        .unwrap();
+    let persisted = serde_json::to_vec(&logged).unwrap();
+    let mut delete = WriteBatch::new();
+    delete.delete(Namespace::Events, 0_u64.to_be_bytes().to_vec());
+
+    let error = events.append_many_with(Vec::new(), delete).unwrap_err();
+
+    assert!(matches!(
+        error,
+        agent9_event::EventError::Storage(StoreError::InvalidRecord(_))
+    ));
+    assert_eq!(
+        store.read(Namespace::Events, &0_u64.to_be_bytes()).unwrap(),
+        Some(persisted)
+    );
+    assert_eq!(events.len(), 1);
+
+    let put_database = TestDatabase::new("event-batch-put");
+    let store = SqliteStore::open(put_database.path()).unwrap();
+    let events = EventLog::recover(store.clone()).unwrap();
+    let mut put = WriteBatch::new();
+    put.put(
+        Namespace::Events,
+        99_u64.to_be_bytes().to_vec(),
+        b"caller-controlled".to_vec(),
+    );
+
+    let error = events
+        .append_many_with(
+            vec![Event::NamespaceConstructed {
+                task: TaskId::new(4),
+                generation: 1,
+            }],
+            put,
+        )
+        .unwrap_err();
+
+    assert!(matches!(
+        error,
+        agent9_event::EventError::Storage(StoreError::InvalidRecord(_))
+    ));
+    assert!(store.entries(Namespace::Events).unwrap().is_empty());
+    assert_eq!(events.len(), 0);
 }
 
 #[test]
