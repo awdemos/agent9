@@ -496,7 +496,7 @@ async fn child_grants_cannot_escalate() {
 
 /// 3. Revoking a parent revokes descendants even if the agent already
 ///    resolved handles (unmounting removes names; revocation removes
-///    authority — and revocation must not depend on names at all).
+///    authority, and revocation must not depend on names at all).
 #[tokio::test]
 async fn revocation_cascades_and_beats_resolved_handles() {
     let b = broker();
@@ -550,8 +550,8 @@ async fn revocation_cascades_and_beats_resolved_handles() {
     );
 }
 
-/// 4. Approvals bind to principal + grant chain + capability version +
-///    canonical arguments + digest + expiry + nonce. Altered arguments
+/// 4. Approvals bind to principal + grant chain + capability identity and
+///    version + canonical arguments + digest + expiry + nonce. Altered arguments
 ///    produce a different digest and the approval does not carry.
 #[tokio::test]
 async fn approvals_cannot_be_replayed_with_altered_arguments() {
@@ -689,7 +689,7 @@ async fn concurrent_calls_cannot_overspend() {
             scopes: vec![],
         },
     );
-    // Make the slow provider charge $1 by reserving declared cost — instead
+    // Make the slow provider charge $1 by reserving declared cost. Instead
     // of changing the provider, reserve through the grant directly with the
     // same atomic path the broker uses, concurrently.
     let mut handles = Vec::new();
@@ -1401,8 +1401,8 @@ async fn early_denials_have_request_lineage() {
     assert_lineage(exhausted_start, exhausted.id(), "call budget");
 }
 
-/// Bonus: idempotency key replay returns the recorded outcome without
-/// re-executing.
+/// Bonus: idempotency key replay returns the recorded outcome and emits a
+/// terminal event without re-executing.
 #[tokio::test]
 async fn idempotency_key_replays_outcome() {
     let b = broker();
@@ -1431,7 +1431,7 @@ async fn idempotency_key_replays_outcome() {
         .invoke(cap.token_bytes(), task, args.clone())
         .await
         .unwrap();
-    // Same key, same grant: replay, no second execution.
+    // Same key, grant, capability, and request: replay, no second execution.
     let second = b.invoke(cap.token_bytes(), task, args).await.unwrap();
     assert_eq!(first.value, second.value);
 
@@ -1958,10 +1958,12 @@ async fn derived_namespace_limits_child_authority() {
     assert!(child_ns.resolve(&deploy_path).is_none());
     assert!(parent_ns.resolve(&editor_path).is_some());
     assert!(parent_ns.resolve(&deploy_path).is_some());
-    let child_token = match child_ns.resolve(&editor_path) {
-        Some(Mount::Capability(cap)) => *cap.token_bytes(),
+    let child_cap = match child_ns.resolve(&editor_path) {
+        Some(Mount::Capability(cap)) => cap,
         _ => panic!("child editor not mounted"),
     };
+    let child_grant = child_cap.grant().clone();
+    let child_token = *child_cap.token_bytes();
 
     let first = b
         .invoke(
@@ -1978,18 +1980,22 @@ async fn derived_namespace_limits_child_authority() {
             TaskId::new(2),
             serde_json::json!({"message": "two"}),
         )
-        .await;
-    assert!(matches!(second, Err(BrokerError::Denied(_))));
+        .await
+        .unwrap_err();
+    assert_eq!(second, BrokerError::Denied("call budget exhausted".into()));
 
     cp.revoke(&parent);
+    assert!(child_grant.is_revoked());
+    assert!(child_grant.cancellation().is_cancelled());
     let revoked = b
         .invoke(
             &child_token,
             TaskId::new(2),
             serde_json::json!({"message": "three"}),
         )
-        .await;
-    assert!(matches!(revoked, Err(BrokerError::Denied(_))));
+        .await
+        .unwrap_err();
+    assert_eq!(revoked, BrokerError::Denied("grant is revoked".into()));
     assert!(b.events().entries().iter().any(|entry| matches!(
         &entry.event,
         Event::NamespaceConstructed { task, generation: 1 } if *task == TaskId::new(2)

@@ -11,22 +11,68 @@ separate, unforgeable capability grant.**
 | crate | role |
 |---|---|
 | `agent9-types` | IDs, agent paths, descriptors, rights, limits |
-| `agent9-event` | append-only event log (hash-chained), content-addressed artifact store |
+| `agent9-event` | in-memory append-only hash-chained event log and content-addressed artifact store |
 | `agent9-capability` | `Capability` / `TypedCapability` traits, call context, typed adapter |
 | `agent9-grant` | grants, attenuation, cascading revocation, atomic budgets |
 | `agent9-namespace` | immutable snapshots, resolution, derived namespaces |
 | `agent9-broker` | authorization + invocation state machine, approvals, idempotency |
 | `agent9-provider` | in-process test/demo providers |
-| `agent9d` | control-plane + broker daemon demo binary |
+| `agent9d` | in-process control-plane and broker demo binary |
 
-## Status
+## Implemented delegation boundaries
 
-Slices 1-5 of DESIGN.md section 10: in-process providers, immutable namespace
-snapshots, broker-authenticated opaque tokens, grants with attenuation and
-cascading revocation, derived child namespaces, aggregate ancestor budgets,
-broker-mediated invocation with structured events, exact-chain approvals, and
-idempotency-key reservation. Security tests live in
-`crates/agent9-broker/tests/security.rs`.
+Slices 1-5 of DESIGN.md section 10 are implemented, including the secure
+delegation hardening covered by `crates/agent9-broker/tests/security.rs`.
+
+- Capability tokens are random 256-bit values resolved through the broker's
+  private registry. Each capability is bound to a task. Capability mounts
+  require `INVOKE` and a matching task, and invocation checks the task again.
+- Derived namespaces contain only selected parent mounts. Derivation checks
+  registered capability identity, target, grant, and provider before issuing a
+  child capability. Grants remain attenuated, with atomic reservations across
+  the complete ancestor chain.
+- Request digests bind capability ID, capability version, and canonical
+  arguments. Approvals match the principal, exact grant chain, capability
+  identity and version, digest, and expiry. Idempotency records are scoped by
+  grant, capability, and key, with request-digest conflict detection.
+- Malformed grant schemas return `BrokerError::InvalidGrantSchema`, and an
+  unrepresentable invocation deadline returns `BrokerError::InvalidTimeout`.
+  Both produce denial events without reserving invocation budget.
+- Invocation supervision continues settlement after caller abandonment.
+  Successful calls settle actual provider cost across the grant chain.
+  Buffered progress is drained during progress-channel shutdown, including
+  when a provider retains a cloned call context.
+- Each invocation has its own cancellation child token. Grant-scoped
+  cancellation selects matching in-flight calls without revoking the grant or
+  preventing later calls. Revocation cancels the live descendant grant tree.
+- Completed idempotency replays return the recorded success or error without
+  re-executing the provider. Each replay emits a terminal event for its new
+  invocation ID.
+- Every denial after token and provider resolution has a
+  `CapabilityRequested` and an `InvocationDenied` event joined by the same
+  invocation ID. Successful derivation emits `NamespaceConstructed` and
+  `NamespaceDerived`; failed derivation records rollback with `GrantRevoked`
+  and `NamespaceDerivationFailed`. Control-plane revocation emits
+  `GrantRevoked` for every grant in the live revocation tree.
+
+## Trust boundary and scope
+
+`ControlPlane`, provider registration through `Broker::register`, and approval
+insertion through `Broker::grant_approval` are trusted in-process APIs. Agents
+receive only namespaces and opaque tokens.
+
+The current implementation has no IPC transport, durable storage, provider
+sandboxing, or authenticated control-plane identities. Event logs and artifact
+stores are in memory, and providers run in process.
+
+## Demo
+
+The `agent9d` demo derives a child namespace with only the editor capability.
+It shows one successful child call, `Denied("call budget exhausted")` on the
+second call, an absent deploy mount, and `Denied("grant is revoked")` after
+parent revocation. It also checks the resolved child grant's revocation and
+cancellation state, prints full-tree revocation events, and verifies and
+prints the validity of the event hash chain.
 
 ## Build
 
