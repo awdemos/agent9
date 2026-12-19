@@ -5,8 +5,8 @@ use agent9_grant::{Grant, GrantSnapshot};
 use agent9_namespace::{CapRegistry, CapSnapshot};
 use agent9_store::{Namespace, Store, StoreError, WriteBatch};
 use agent9_types::{
-    ApprovalId, CapabilityId, Descriptor, GrantId, IdAllocator, IdGen, InvocationId, Money,
-    PrincipalId, TargetId, TaskId, TerminalState,
+    ApprovalId, ArtifactId, CapabilityId, Descriptor, GrantId, IdAllocator, IdGen, InvocationId,
+    Money, PrincipalId, TargetId, TaskId, TerminalState,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -47,6 +47,8 @@ pub(crate) enum IdempotencyOutcome {
     Completed {
         result: Result<Value, CallError>,
         terminal: TerminalState,
+        #[serde(default)]
+        artifacts: Vec<ArtifactId>,
     },
 }
 
@@ -274,6 +276,7 @@ pub(crate) fn reconcile_interrupted(
                 outcome: IdempotencyOutcome::Completed {
                     result: Err(error.clone()),
                     terminal: TerminalState::Unknown,
+                    artifacts: vec![],
                 },
             })
         });
@@ -351,6 +354,7 @@ mod tests {
             outcome: IdempotencyOutcome::Completed {
                 result: Ok(serde_json::json!({"winner": "second"})),
                 terminal: TerminalState::Succeeded,
+                artifacts: vec![],
             },
         };
         let mut batch = WriteBatch::new();
@@ -376,6 +380,7 @@ mod tests {
             IdempotencyOutcome::Completed {
                 result: Ok(Value::Object(_)),
                 terminal: TerminalState::Succeeded,
+                ..
             }
         ));
         let cached = idempotency.get(&(grant, capability, key)).unwrap();
@@ -398,5 +403,20 @@ mod tests {
             file.push(suffix);
             let _ = std::fs::remove_file(file);
         }
+    }
+
+    #[test]
+    fn legacy_completed_outcome_decodes_without_artifacts() {
+        let legacy = serde_json::json!({
+            "Completed": {
+                "result": {"Ok": {"legacy": true}},
+                "terminal": "Succeeded"
+            }
+        });
+
+        let decoded: IdempotencyOutcome = serde_json::from_value(legacy).unwrap();
+        let encoded = serde_json::to_value(decoded).unwrap();
+
+        assert_eq!(encoded["Completed"]["artifacts"], serde_json::json!([]));
     }
 }

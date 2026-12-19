@@ -118,6 +118,10 @@ impl PendingGrant {
         self.grant.snapshot()
     }
 
+    pub fn grant(&self) -> &Arc<Grant> {
+        &self.grant
+    }
+
     /// Link the prepared child without introducing another fallible step.
     /// A concurrently revoked parent produces a linked, revoked, and cancelled
     /// child. An expired parent still links the child, whose attenuated expiry

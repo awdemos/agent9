@@ -3375,10 +3375,10 @@ fn derivation_rejects_missing_and_duplicate_paths() {
 }
 
 #[test]
-fn failed_derivation_revokes_grants_already_created() {
+fn failed_derivation_does_not_publish_partial_authority() {
     let b = broker();
     let cp = ControlPlane::new(&b);
-    let (_parent, parent_ns) = parent_with_tools(&b);
+    let (parent, parent_ns) = parent_with_tools(&b);
     let event_start = b.events().len();
     let err = cp
         .derive_namespace(
@@ -3397,20 +3397,19 @@ fn failed_derivation_revokes_grants_already_created() {
 
     let events = b.events().entries();
     let new_events = &events[event_start..];
-    let delegated: Vec<GrantId> = new_events
-        .iter()
-        .filter_map(|entry| match &entry.event {
-            Event::GrantDelegated { grant, .. } => Some(*grant),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(delegated.len(), 1);
-    for grant in delegated {
-        assert!(new_events.iter().any(|entry| matches!(
-            &entry.event,
-            Event::GrantRevoked { grant: revoked } if *revoked == grant
-        )));
-    }
+    assert!(!new_events.iter().any(|entry| matches!(
+        entry.event,
+        Event::GrantDelegated { .. }
+            | Event::GrantRevoked { .. }
+            | Event::NamespaceConstructed { .. }
+            | Event::NamespaceDerived { .. }
+    )));
+    assert!(new_events.iter().any(|entry| matches!(
+        &entry.event,
+        Event::NamespaceDerivationFailed { task, grants, .. }
+            if *task == TaskId::new(2) && grants.is_empty()
+    )));
+    assert_eq!(parent.child_link_count(), 0);
 }
 
 #[test]
@@ -3465,13 +3464,6 @@ fn derivation_events_reconstruct_provenance() {
             && grants.as_slice() == [child_grant]
     )));
 
-    let rolled_back = entries
-        .iter()
-        .find_map(|entry| match &entry.event {
-            Event::GrantDelegated { grant, .. } if *grant != child_grant => Some(*grant),
-            _ => None,
-        })
-        .expect("failed derivation delegated one grant");
     assert!(entries.iter().any(|entry| matches!(
         &entry.event,
         Event::NamespaceDerivationFailed {
@@ -3483,12 +3475,16 @@ fn derivation_events_reconstruct_provenance() {
         } if *task == failed_task
             && *parent_task == second_parent.task()
             && *parent_generation == second_parent.generation()
-            && grants.as_slice() == [rolled_back]
+            && grants.is_empty()
             && error.contains("rights")
     )));
-    assert!(entries.iter().any(|entry| matches!(
+    assert!(!entries.iter().any(|entry| matches!(
         &entry.event,
-        Event::GrantRevoked { grant } if *grant == rolled_back
+        Event::GrantDelegated { grant, .. } if *grant != child_grant
+    )));
+    assert!(!entries.iter().any(|entry| matches!(
+        &entry.event,
+        Event::GrantRevoked { grant } if *grant != child_grant
     )));
 }
 
@@ -3606,4 +3602,148 @@ async fn zero_estimate_provider_cannot_repeat_after_exhausting_budget() {
         BrokerError::Denied(ref reason) if reason.contains("cost budget exhausted")
     ));
     assert_eq!(grant.cost_spent(), Money::from_dollars(1));
+}
+
+struct ForeignArtifactProvider {
+    descriptor: Arc<agent9_types::Descriptor>,
+    artifact: agent9_types::ArtifactId,
+}
+
+#[async_trait::async_trait]
+impl agent9_capability::Capability for ForeignArtifactProvider {
+    fn descriptor(&self) -> Arc<agent9_types::Descriptor> {
+        self.descriptor.clone()
+    }
+
+    async fn invoke(
+        &self,
+        _args: serde_json::Value,
+        _cx: agent9_capability::CallContext,
+    ) -> Result<agent9_capability::Output, CallError> {
+        Ok(agent9_capability::Output {
+            value: serde_json::json!({"source": "foreign-artifact"}),
+            artifacts: vec![self.artifact],
+            cost: Money::ZERO,
+        })
+    }
+}
+
+#[tokio::test]
+async fn foreign_artifact_reference_is_unknown() {
+    let b = broker();
+    let foreign = b.artifacts().put(b"foreign".to_vec()).unwrap();
+    let descriptor = Arc::new(agent9_types::Descriptor {
+        id: b.ids().capability().unwrap(),
+        version: "1.0.0".into(),
+        input_schema: serde_json::from_value(serde_json::json!({})).unwrap(),
+        output_schema: serde_json::from_value(serde_json::json!({})).unwrap(),
+        effects: Default::default(),
+        approval: agent9_types::ApprovalRequirement::Never,
+        idempotency: agent9_types::IdempotencySemantics::None,
+        declared_cost: Money::from_dollars(1),
+    });
+    let target = b
+        .register(Arc::new(ForeignArtifactProvider {
+            descriptor,
+            artifact: foreign,
+        }))
+        .unwrap();
+    let grant = root_grant(&b, Rights::INVOKE);
+    let token = *ControlPlane::new(&b)
+        .issue_cap(target, grant.clone(), TaskId::new(1))
+        .unwrap()
+        .token_bytes();
+
+    let error = b
+        .invoke(&token, TaskId::new(1), serde_json::json!({}))
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(error, BrokerError::Provider(CallError::Unknown(_))),
+        "{error}"
+    );
+    assert_eq!(grant.cost_spent(), Money::from_dollars(1));
+    assert_eq!(grant.calls_used(), 1);
+    assert!(!b.events().entries().iter().any(|entry| matches!(
+        entry.event,
+        Event::ArtifactCommitted { .. } | Event::InvocationSucceeded { .. }
+    )));
+}
+
+struct RetainedArtifactProvider {
+    descriptor: Arc<agent9_types::Descriptor>,
+    retained: Arc<std::sync::Mutex<Option<agent9_capability::ScopedArtifactWriter>>>,
+}
+
+#[async_trait::async_trait]
+impl agent9_capability::Capability for RetainedArtifactProvider {
+    fn descriptor(&self) -> Arc<agent9_types::Descriptor> {
+        self.descriptor.clone()
+    }
+
+    async fn invoke(
+        &self,
+        _args: serde_json::Value,
+        cx: agent9_capability::CallContext,
+    ) -> Result<agent9_capability::Output, CallError> {
+        let artifact = cx.artifacts.put(b"before settlement".to_vec())?;
+        *self.retained.lock().expect("retained writer poisoned") = Some(cx.artifacts.clone());
+        Ok(agent9_capability::Output {
+            value: serde_json::json!({"source": "retained-artifact"}),
+            artifacts: vec![artifact],
+            cost: Money::from_dollars(1),
+        })
+    }
+}
+
+#[tokio::test]
+async fn retained_artifact_writer_closes_at_settlement() {
+    let b = broker();
+    let descriptor = Arc::new(agent9_types::Descriptor {
+        id: b.ids().capability().unwrap(),
+        version: "1.0.0".into(),
+        input_schema: serde_json::from_value(serde_json::json!({})).unwrap(),
+        output_schema: serde_json::from_value(serde_json::json!({})).unwrap(),
+        effects: Default::default(),
+        approval: agent9_types::ApprovalRequirement::Never,
+        idempotency: agent9_types::IdempotencySemantics::None,
+        declared_cost: Money::from_dollars(1),
+    });
+    let retained = Arc::new(std::sync::Mutex::new(None));
+    let target = b
+        .register(Arc::new(RetainedArtifactProvider {
+            descriptor,
+            retained: retained.clone(),
+        }))
+        .unwrap();
+    let grant = root_grant(&b, Rights::INVOKE);
+    let token = *ControlPlane::new(&b)
+        .issue_cap(target, grant, TaskId::new(1))
+        .unwrap()
+        .token_bytes();
+
+    let output = b
+        .invoke(&token, TaskId::new(1), serde_json::json!({}))
+        .await
+        .unwrap();
+    assert_eq!(output.artifacts.len(), 1);
+    assert_eq!(
+        b.artifacts().get(output.artifacts[0]).unwrap(),
+        b"before settlement"
+    );
+
+    let retained = retained.lock().expect("retained writer poisoned");
+    let writer = retained.as_ref().expect("provider retained its writer");
+    assert!(writer.put(b"after settlement".to_vec()).is_err());
+    let committed: Vec<_> = b
+        .events()
+        .entries()
+        .iter()
+        .filter_map(|entry| match entry.event {
+            Event::ArtifactCommitted { artifact, .. } => Some(artifact),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(committed, output.artifacts);
 }

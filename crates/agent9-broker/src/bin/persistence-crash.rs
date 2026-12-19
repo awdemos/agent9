@@ -1,15 +1,17 @@
 #[cfg(feature = "test-util")]
-use agent9_broker::{Broker, ControlPlane};
+use agent9_broker::{Broker, ChildMount, ControlPlane};
 #[cfg(feature = "test-util")]
 use agent9_capability::{CallContext, CallError, Capability, Output};
 #[cfg(feature = "test-util")]
-use agent9_grant::in_seconds;
+use agent9_grant::{DelegationRequest, in_seconds};
+#[cfg(feature = "test-util")]
+use agent9_namespace::NamespaceBuilder;
 #[cfg(feature = "test-util")]
 use agent9_store::SqliteStore;
 #[cfg(feature = "test-util")]
 use agent9_types::{
-    ApprovalRequirement, CapabilityId, Descriptor, GrantLimits, IdempotencySemantics, Money,
-    PrincipalId, Rights, TaskId,
+    AgentPath, ApprovalRequirement, CapabilityId, Descriptor, GrantLimits, IdempotencySemantics,
+    Money, PrincipalId, Rights, TaskId,
 };
 #[cfg(feature = "test-util")]
 use serde_json::Value;
@@ -94,20 +96,62 @@ async fn main() {
         .register(Arc::new(CrashProvider::new(capability, output)))
         .unwrap();
     let control = ControlPlane::new(&broker);
+    let deriving = stage.starts_with("derivation-");
     let grant = control
         .issue_grant(
             PrincipalId::new(1),
-            Rights::INVOKE,
+            if deriving {
+                Rights::INVOKE | Rights::DELEGATE
+            } else {
+                Rights::INVOKE
+            },
             GrantLimits {
                 expires_at: in_seconds(3600),
                 max_calls: Some(10),
                 max_cost: Some(Money::from_dollars(10)),
-                max_delegation_depth: 0,
+                max_delegation_depth: u8::from(deriving),
                 argument_schema: None,
                 scopes: vec![],
             },
         )
         .unwrap();
+    if deriving {
+        let first_path = AgentPath::parse("/task/tools/first").unwrap();
+        let second_path = AgentPath::parse("/task/tools/second").unwrap();
+        let first = control
+            .issue_cap(target, grant.clone(), TaskId::new(1))
+            .unwrap();
+        let second = control.issue_cap(target, grant, TaskId::new(1)).unwrap();
+        let parent = NamespaceBuilder::new(TaskId::new(1), None)
+            .mount_capability(first_path.as_str(), first)
+            .unwrap()
+            .mount_capability(second_path.as_str(), second)
+            .unwrap()
+            .build();
+        let delegation = DelegationRequest {
+            principal: PrincipalId::new(2),
+            rights: Rights::INVOKE,
+            expires_at: in_seconds(1800),
+            ..Default::default()
+        };
+        control
+            .derive_namespace(
+                &parent,
+                TaskId::new(2),
+                &[
+                    ChildMount {
+                        path: first_path,
+                        delegation: delegation.clone(),
+                    },
+                    ChildMount {
+                        path: second_path,
+                        delegation,
+                    },
+                ],
+            )
+            .unwrap();
+        return;
+    }
     let cap = control.issue_cap(target, grant, TaskId::new(1)).unwrap();
     broker
         .invoke(
