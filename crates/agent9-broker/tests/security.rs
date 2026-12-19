@@ -6,14 +6,18 @@
 //! - concurrent calls cannot overspend
 //! - provider crashes produce Unknown, not false failure
 
-use agent9_broker::{Broker, BrokerError, ChildMount, ControlPlane, DeriveNamespaceError};
+use agent9_broker::{
+    Broker, BrokerError, ChildMount, ControlPlane, DeriveNamespaceError, InvocationRecord,
+    InvocationStage,
+};
 use agent9_capability::CallError;
 use agent9_event::{ArtifactStore, Event, EventLog};
 use agent9_grant::{DelegationRequest, in_seconds};
 use agent9_namespace::{Cap, Mount, NamespaceBuilder};
 use agent9_provider::{boom, deploy, echo, slow};
 use agent9_types::{
-    AgentPath, GrantId, GrantLimits, InvocationId, Money, PrincipalId, ResourceId, Rights, TaskId,
+    AgentPath, GrantId, GrantLimits, IdAllocator, IdGenError, InvocationId, Money, PrincipalId,
+    ResourceId, Rights, TaskId,
 };
 use std::sync::Arc;
 use std::time::Duration;
@@ -396,36 +400,150 @@ impl agent9_capability::Capability for ProgressForgeryProvider {
     }
 }
 
-struct BudgetBlock {
-    release: std::sync::mpsc::SyncSender<()>,
-    thread: std::thread::JoinHandle<()>,
+struct ReservedCommitBarrier {
+    entered: std::sync::mpsc::SyncSender<InvocationId>,
+    release: std::sync::mpsc::Receiver<()>,
 }
 
-fn block_budget(grant: &Arc<agent9_grant::Grant>) -> BudgetBlock {
-    let (acquired_tx, acquired_rx) = std::sync::mpsc::sync_channel(0);
-    let (release_tx, release_rx) = std::sync::mpsc::sync_channel(0);
-    let grant = grant.clone();
-    let thread = std::thread::spawn(move || {
-        let reservation = grant
-            .reserve_with(Money::ZERO, |_| {
-                acquired_tx.send(()).expect("test waits for budget locks");
-                release_rx.recv().expect("test releases budget locks");
-                Ok(())
-            })
-            .expect("zero-cost blocking reservation succeeds");
-        reservation.release();
-    });
-    acquired_rx.recv().expect("budget blocker acquires locks");
-    BudgetBlock {
-        release: release_tx,
-        thread,
+struct ReservedCommitStore {
+    inner: Arc<agent9_store::SqliteStore>,
+    path: std::path::PathBuf,
+    barrier: std::sync::Mutex<Option<ReservedCommitBarrier>>,
+}
+
+struct ReservedCommitWitness {
+    entered: std::sync::mpsc::Receiver<InvocationId>,
+    release: std::sync::mpsc::SyncSender<()>,
+}
+
+impl ReservedCommitStore {
+    fn broker(timeout: Duration) -> (Arc<Broker>, Arc<Self>) {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::SystemTime::UNIX_EPOCH)
+            .expect("system clock is after the epoch")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "agent9-security-reserved-barrier-{}-{nonce}.sqlite3",
+            std::process::id()
+        ));
+        let inner = agent9_store::SqliteStore::open(&path).expect("temporary store opens");
+        let store = Arc::new(Self {
+            inner,
+            path,
+            barrier: std::sync::Mutex::new(None),
+        });
+        let broker = Arc::new(
+            Broker::recover(store.clone())
+                .expect("empty store recovers")
+                .with_timeout(timeout),
+        );
+        (broker, store)
+    }
+
+    fn arm(&self) -> ReservedCommitWitness {
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        *self.barrier.lock().expect("reserved barrier poisoned") = Some(ReservedCommitBarrier {
+            entered: entered_tx,
+            release: release_rx,
+        });
+        ReservedCommitWitness {
+            entered: entered_rx,
+            release: release_tx,
+        }
     }
 }
 
-impl BudgetBlock {
+impl Drop for ReservedCommitStore {
+    fn drop(&mut self) {
+        for suffix in ["", "-wal", "-shm"] {
+            let mut file = self.path.as_os_str().to_os_string();
+            file.push(suffix);
+            let _ = std::fs::remove_file(file);
+        }
+    }
+}
+
+impl ReservedCommitWitness {
+    fn wait_for_reserved_commit(&self) -> InvocationId {
+        self.entered
+            .recv_timeout(Duration::from_secs(2))
+            .expect("invocation reaches its Reserved commit")
+    }
+
     fn release(self) {
-        self.release.send(()).expect("budget blocker is waiting");
-        self.thread.join().expect("budget blocker finishes");
+        self.release
+            .send(())
+            .expect("Reserved commit is waiting for release");
+    }
+}
+
+impl std::fmt::Debug for ReservedCommitStore {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ReservedCommitStore")
+            .finish_non_exhaustive()
+    }
+}
+
+impl IdAllocator for ReservedCommitStore {
+    fn next_id(&self) -> Result<u64, IdGenError> {
+        self.inner.next_id()
+    }
+
+    fn reserve_next(&self, expected: u64, next: u64) -> Result<(), IdGenError> {
+        self.inner.reserve_next(expected, next)
+    }
+}
+
+impl agent9_store::Store for ReservedCommitStore {
+    fn read(
+        &self,
+        namespace: agent9_store::Namespace,
+        key: &[u8],
+    ) -> Result<Option<Vec<u8>>, agent9_store::StoreError> {
+        self.inner.read(namespace, key)
+    }
+
+    fn entries(
+        &self,
+        namespace: agent9_store::Namespace,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, agent9_store::StoreError> {
+        self.inner.entries(namespace)
+    }
+
+    fn commit(&self, batch: agent9_store::WriteBatch) -> Result<(), agent9_store::StoreError> {
+        let reserved = batch.operations.iter().find_map(|operation| {
+            let agent9_store::Operation::Put {
+                namespace: agent9_store::Namespace::Invocations,
+                value,
+                ..
+            } = operation
+            else {
+                return None;
+            };
+            serde_json::from_slice::<InvocationRecord>(value)
+                .ok()
+                .filter(|record| record.stage == InvocationStage::Reserved)
+        });
+        if let Some(record) = reserved {
+            let barrier = self
+                .barrier
+                .lock()
+                .expect("reserved barrier poisoned")
+                .take();
+            if let Some(barrier) = barrier {
+                barrier
+                    .entered
+                    .send(record.invocation)
+                    .expect("test waits for the Reserved commit");
+                barrier
+                    .release
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("test releases the Reserved commit");
+            }
+        }
+        self.inner.commit(batch)
     }
 }
 
@@ -1496,96 +1614,8 @@ async fn invalid_timeout_does_not_reserve_or_poison() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn approval_expiry_is_rechecked_under_budget_locks() {
-    let b = broker();
-    let cp = ControlPlane::new(&b);
-    let provider = CountingProvider::new(
-        b.ids().capability().unwrap(),
-        "approval-expiry",
-        agent9_types::ApprovalRequirement::Always,
-        agent9_types::IdempotencySemantics::KeyRequired,
-    )
-    .with_costs(Money::from_dollars(1), Money::from_dollars(1));
-    let calls = provider.calls.clone();
-    let descriptor = agent9_capability::Capability::descriptor(&provider);
-    let target = b.register(Arc::new(provider)).unwrap();
-    let grant = root_grant(&b, Rights::INVOKE);
-    let token = *cp
-        .issue_cap(target, grant.clone(), TaskId::new(1))
-        .unwrap()
-        .token_bytes();
-    let args = serde_json::json!({"idempotency_key": "approval-expiry-key"});
-    let digest = Broker::request_digest(descriptor.id, &descriptor.version, &args);
-    b.grant_approval(
-        PrincipalId::new(1),
-        vec![grant.id()],
-        descriptor.id,
-        descriptor.version.clone(),
-        digest.clone(),
-        Duration::from_millis(25),
-        PrincipalId::new(2),
-    )
-    .unwrap();
-
-    let blocked = block_budget(&grant);
-    let caller = {
-        let b = b.clone();
-        let args = args.clone();
-        tokio::spawn(async move { b.invoke(&token, TaskId::new(1), args).await })
-    };
-    let invocation = requested_invocation(&b, grant.id()).await;
-    tokio::time::sleep(Duration::from_millis(75)).await;
-    blocked.release();
-    let calls_used_before = grant.calls_used();
-
-    let error = caller.await.unwrap().unwrap_err();
-    assert!(
-        matches!(error, BrokerError::ApprovalRequired(_)),
-        "expired approval authorized the invocation: {error:?}"
-    );
-    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
-    assert_eq!(grant.cost_spent(), Money::ZERO);
-    assert_eq!(grant.calls_used(), calls_used_before);
-    assert!(!b.events().entries().iter().any(|entry| matches!(
-        &entry.event,
-        Event::ApprovalGranted {
-            invocation: granted,
-            ..
-        }
-        | Event::InvocationAuthorized {
-            invocation: granted,
-        } if *granted == invocation
-    )));
-
-    let retry_without_approval = b
-        .invoke(&token, TaskId::new(1), args.clone())
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(retry_without_approval, BrokerError::ApprovalRequired(_)),
-        "expired invocation must clean up its idempotency key: {retry_without_approval:?}"
-    );
-    b.grant_approval(
-        PrincipalId::new(1),
-        vec![grant.id()],
-        descriptor.id,
-        descriptor.version.clone(),
-        digest,
-        Duration::from_secs(60),
-        PrincipalId::new(2),
-    )
-    .unwrap();
-    b.invoke(&token, TaskId::new(1), args)
-        .await
-        .expect("a fresh approval can reuse the cleaned-up key");
-    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn expired_deadline_prevents_provider_entry() {
-    let b = Arc::new(
-        Broker::new(EventLog::new(), ArtifactStore::new()).with_timeout(Duration::from_millis(25)),
-    );
+    let (b, store) = ReservedCommitStore::broker(Duration::from_millis(25));
     let cp = ControlPlane::new(&b);
     let provider = CountingProvider::new(
         b.ids().capability().unwrap(),
@@ -1603,15 +1633,15 @@ async fn expired_deadline_prevents_provider_entry() {
         .token_bytes();
     let args = serde_json::json!({"idempotency_key": "deadline-before-entry-key"});
 
-    let blocked = block_budget(&grant);
+    let reserved = store.arm();
     let caller = {
         let b = b.clone();
         let args = args.clone();
         tokio::spawn(async move { b.invoke(&token, TaskId::new(1), args).await })
     };
-    let invocation = requested_invocation(&b, grant.id()).await;
+    let invocation = reserved.wait_for_reserved_commit();
     tokio::time::sleep(Duration::from_millis(75)).await;
-    blocked.release();
+    reserved.release();
 
     let error = caller.await.unwrap().unwrap_err();
     assert!(

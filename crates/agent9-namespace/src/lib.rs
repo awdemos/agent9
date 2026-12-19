@@ -565,14 +565,28 @@ mod tests {
     fn cap_snapshot_debug_redacts_token() {
         let task = agent9_types::TaskId::new(9);
         let grant = grant(Rights::INVOKE);
-        let cap = Cap::new(TargetId::new(7), grant, task);
+        let cap = Cap::new(TargetId::new(7), grant.clone(), task);
         let snapshot = CapSnapshot {
             token: [0xa5; 32],
             ..cap.snapshot()
         };
-        let registry = CapRegistry::new();
-        registry.register(cap).unwrap();
+        let registry = CapRegistry::restore(
+            vec![CapSnapshot {
+                token: [0x5a; 32],
+                target: snapshot.target,
+                grant: snapshot.grant,
+                task: snapshot.task,
+            }],
+            &std::collections::HashMap::from([(snapshot.grant, grant)]),
+        )
+        .unwrap();
         let registry_token = registry.snapshots()[0].token;
+        let raw_tokens = [
+            format!("{:?}", snapshot.token),
+            format!("{:#?}", snapshot.token),
+            format!("{registry_token:?}"),
+            format!("{registry_token:#?}"),
+        ];
 
         for rendered in [
             format!("{snapshot:?}"),
@@ -582,7 +596,12 @@ mod tests {
             format!("{:?}", registry.snapshots()),
             format!("{:#?}", registry.snapshots()),
         ] {
-            assert!(!rendered.contains("165"), "raw token exposed: {rendered}");
+            for raw_token in &raw_tokens {
+                assert!(
+                    !rendered.contains(raw_token.as_str()),
+                    "raw token {raw_token} exposed: {rendered}"
+                );
+            }
             assert!(
                 rendered.contains("redacted"),
                 "token was not redacted: {rendered}"
