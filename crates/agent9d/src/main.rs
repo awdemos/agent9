@@ -1,18 +1,15 @@
-//! `agent9d`: control-plane and broker daemon (in-process demo slice).
+//! `agent9d`: in-process control-plane and broker delegation demo.
 //!
-//! Spec scenario (docs/superpowers/specs/2026-12-18-secure-delegation-design.md):
-//! parent namespace with editor and deploy; derive a child namespace
-//! containing only the editor; allow one child invocation; deny the second
-//! by call budget; show deploy is absent from the child; show parent
-//! revocation blocks the already-resolved child token. Print the event log
-//! and verify its hash chain.
+//! A parent namespace contains editor and deploy capabilities. The derived
+//! child receives only editor authority, one call, and loses access when the
+//! parent grant is revoked.
 
-use agent9_broker::{Broker, ControlPlane, DeriveSelection};
+use agent9_broker::{Broker, BrokerError, ChildMount, ControlPlane};
 use agent9_event::{ArtifactStore, EventLog};
 use agent9_grant::{DelegationRequest, in_seconds};
-use agent9_namespace::{Mount, NamespaceBuilder};
+use agent9_namespace::NamespaceBuilder;
 use agent9_provider::{deploy, echo};
-use agent9_types::{AgentPath, GrantLimits, Money, PrincipalId, ResourceId, Rights, TaskId};
+use agent9_types::{AgentPath, GrantLimits, Money, PrincipalId, Rights, TaskId};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -24,102 +21,100 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Broker::new(events.clone(), artifacts.clone()).with_timeout(Duration::from_secs(10)),
     );
     let cp = ControlPlane::new(&broker);
-
-    // Providers: broker-private targets. Agents never see these objects.
     let editor_target = broker.register(echo(broker.ids().capability()));
     let deploy_target = broker.register(deploy(broker.ids().capability()));
 
-    // Root grant: 2 calls, $1 budget, may delegate.
     let root = cp.issue_grant(
         PrincipalId::new(1),
         Rights::READ | Rights::INVOKE | Rights::MOUNT | Rights::DELEGATE,
         GrantLimits {
             expires_at: in_seconds(3600),
-            max_calls: Some(2),
-            max_cost: Some(Money::from_dollars(1)),
+            max_calls: Some(100),
+            max_cost: Some(Money::from_dollars(5)),
             max_delegation_depth: 2,
             argument_schema: None,
             scopes: vec![],
         },
     );
-
-    // Parent namespace. Deliberate omissions: no /task/credentials, no
-    // global service registry — omission beats an authz error.
-    let parent_task = TaskId::new(1);
-    let parent_ns = NamespaceBuilder::new(parent_task, None)
-        .mount_resource("/task/goal", ResourceId::new(1), root.clone())?
-        .mount_capability("/task/tools/editor", cp.mint(editor_target, root.clone()))?
-        .mount_capability("/task/tools/deploy", cp.mint(deploy_target, root.clone()))?
+    let editor_path = AgentPath::parse("/task/tools/editor")?;
+    let deploy_path = AgentPath::parse("/task/tools/deploy")?;
+    let parent_ns = NamespaceBuilder::new(TaskId::new(1), None)
+        .mount_capability(
+            editor_path.as_str(),
+            cp.issue_cap(editor_target, root.clone(), TaskId::new(1)),
+        )?
+        .mount_capability(
+            deploy_path.as_str(),
+            cp.issue_cap(deploy_target, root.clone(), TaskId::new(1)),
+        )?
         .build();
 
-    // Child namespace: only the editor, attenuated to one call.
     let child_task = TaskId::new(2);
     let child_ns = cp.derive_namespace(
         &parent_ns,
         child_task,
-        vec![DeriveSelection {
-            path: AgentPath::parse("/task/tools/editor")?,
-            request: DelegationRequest {
+        &[ChildMount {
+            path: editor_path.clone(),
+            delegation: DelegationRequest {
                 principal: PrincipalId::new(2),
                 rights: Rights::INVOKE,
                 expires_at: in_seconds(600),
                 max_calls: Some(1),
-                ..Default::default()
+                max_cost: Some(Money::from_dollars(1)),
+                argument_schema: None,
+                scopes: vec![],
             },
         }],
     )?;
-
-    let editor = AgentPath::parse("/task/tools/editor")?;
-    let child_cap = match child_ns.resolve(&editor) {
-        Some(Mount::Capability(c)) => c.clone(),
-        _ => panic!("editor not mounted in child"),
+    let child_cap = match child_ns.resolve(&editor_path) {
+        Some(agent9_namespace::Mount::Capability(cap)) => cap,
+        _ => panic!("child editor not mounted"),
     };
-    let child_token = child_cap.token_bytes();
+    let child_grant = child_cap.grant().clone();
+    let child_token = *child_cap.token_bytes();
 
-    // 1. Child invocation: allowed.
-    let out = broker
+    let first = broker
         .invoke(
-            child_token,
+            &child_token,
             child_task,
-            serde_json::json!({"message": "hello from child"}),
+            serde_json::json!({"message": "hello child"}),
         )
         .await?;
-    println!("child invoke 1: ok -> {out:?}");
+    println!("child first invoke: {}", first.value);
 
-    // 2. Second child invocation: denied by the child's one-call budget.
-    let err = broker
+    let second = broker
         .invoke(
-            child_token,
+            &child_token,
             child_task,
-            serde_json::json!({"message": "again"}),
+            serde_json::json!({"message": "second"}),
         )
         .await
         .unwrap_err();
-    println!("child invoke 2: {err}");
+    println!("child second invoke: {second:?}");
+    assert_eq!(second, BrokerError::Denied("call budget exhausted".into()));
 
-    // 3. Deploy is absent from the child namespace.
-    let deploy_absent = child_ns
-        .resolve(&AgentPath::parse("/task/tools/deploy")?)
-        .is_none();
-    println!("child sees deploy: {} (expected false)", !deploy_absent);
+    assert!(child_ns.resolve(&deploy_path).is_none());
+    println!("child deploy mount: absent");
 
-    // 4. Parent revocation blocks the already-resolved child token.
     cp.revoke(&root);
-    let err = broker
+    assert!(child_grant.is_revoked());
+    assert!(child_grant.cancellation().is_cancelled());
+    let after_revoke = broker
         .invoke(
-            child_token,
+            &child_token,
             child_task,
-            serde_json::json!({"message": "after revoke"}),
+            serde_json::json!({"message": "revoked"}),
         )
         .await
         .unwrap_err();
-    println!("child invoke after parent revoke: {err}");
+    println!("child after parent revoke: {after_revoke:?}");
+    assert_eq!(after_revoke, BrokerError::Denied("grant is revoked".into()));
 
     println!("\n--- event log ({} entries) ---", events.len());
-    for e in events.entries() {
-        println!("{:>3} {:?}", e.seq, e.event);
+    for event in events.entries() {
+        println!("{:>3} {:?}", event.seq, event.event);
     }
-    assert!(events.verify().is_ok());
-    println!("event chain verified");
+    events.verify()?;
+    println!("event chain: valid");
     Ok(())
 }

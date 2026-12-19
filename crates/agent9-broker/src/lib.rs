@@ -2,22 +2,21 @@
 //! (DESIGN.md sections 1 and 5).
 //!
 //! Pipeline per invocation:
-//! resolve → authenticate handle → check revocation/deadline → validate
-//! input schema → enforce grant argument constraints → canonical request
-//! digest → policy/approval → atomically reserve budget + idempotency key →
-//! log Requested/Authorized → execute with cancellation and deadline →
-//! commit artifacts → settle cost → log terminal outcome.
+//! resolve -> authenticate handle -> digest and log request -> task and grant
+//! pre-checks -> policy/approval -> grant argument constraints -> idempotency
+//! and budget reservation -> log Authorized -> execute with cancellation and
+//! deadline -> commit artifacts -> settle cost -> log terminal outcome.
 
 use agent9_capability::{CallContext, CallError, Capability, Output, ScopedArtifactWriter};
 use agent9_event::{ArtifactStore, Event, EventLog};
 use agent9_grant::GrantCheckError;
-use agent9_namespace::{Cap, CapRegistry, Mount, NamespaceBuilder, NamespaceSnapshot};
+use agent9_namespace::{Cap, CapRegistry};
 use agent9_types::{
-    AgentPath, ApprovalId, ApprovalRequirement, GrantId, IdGen, InvocationId, Money, PrincipalId,
-    TaskId, TerminalState,
+    ApprovalId, ApprovalRequirement, CapabilityId, GrantId, IdGen, InvocationId, Money,
+    PrincipalId, TaskId, TerminalState,
 };
 use serde_json::Value;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
@@ -29,20 +28,32 @@ pub enum BrokerError {
     Grant(#[from] GrantCheckError),
     #[error("denied: {0}")]
     Denied(String),
+    #[error("invalid grant schema: {0}")]
+    InvalidGrantSchema(String),
+    #[error("invocation timeout exceeds the supported deadline")]
+    InvalidTimeout,
+    #[error("approval expiry exceeds the supported system time")]
+    InvalidApprovalExpiry,
     #[error("approval required (id {0:?})")]
     ApprovalRequired(ApprovalId),
+    #[error("idempotency key conflicts with a different request")]
+    IdempotencyConflict,
+    #[error("idempotency request is in flight")]
+    IdempotencyInFlight,
     #[error("provider error: {0}")]
     Provider(#[from] CallError),
 }
 
 /// A bound approval. Bindings per DESIGN.md section 5: principal + grant
-/// chain + capability version + canonical arguments + request digest +
-/// expiry + nonce. Replaying an approval against altered arguments fails.
+/// chain + capability identity and version + canonical arguments + request
+/// digest + expiry + nonce. Replaying an approval against altered arguments
+/// fails.
 #[derive(Clone, Debug)]
 pub struct Approval {
     pub id: ApprovalId,
     pub principal: PrincipalId,
     pub grant_chain: Vec<GrantId>,
+    pub capability: CapabilityId,
     pub capability_version: String,
     pub request_digest: String,
     pub expires_at: SystemTime,
@@ -51,11 +62,28 @@ pub struct Approval {
 }
 
 #[derive(Clone, Debug)]
-struct IdempotencyRecord {
-    #[allow(dead_code)] // recorded for reconciliation tooling (slice 6)
-    invocation: InvocationId,
-    outcome: Result<Value, String>,
+enum IdempotencyOutcome {
+    InFlight,
+    Completed {
+        result: Result<Value, CallError>,
+        terminal: TerminalState,
+    },
 }
+
+#[derive(Clone, Debug)]
+struct IdempotencyRecord {
+    invocation: InvocationId,
+    request_digest: String,
+    outcome: IdempotencyOutcome,
+}
+
+struct InFlight {
+    cancellation: tokio_util::sync::CancellationToken,
+    grant_chain: Vec<GrantId>,
+}
+
+#[cfg(test)]
+type FinalizationHook = Arc<dyn Fn(&Broker) + Send + Sync>;
 
 pub struct Broker {
     ids: IdGen,
@@ -64,11 +92,14 @@ pub struct Broker {
     events: Arc<EventLog>,
     artifacts: Arc<ArtifactStore>,
     approvals: Mutex<HashMap<ApprovalId, Approval>>,
-    /// (grant, key) -> record. Lives for the grant's lifetime; a revoked
-    /// grant's keys die with it because reservations fail first.
-    idempotency: Mutex<HashMap<(GrantId, String), IdempotencyRecord>>,
+    control: Mutex<()>,
+    /// (grant, capability, key) -> record. Lives for the grant's lifetime; a
+    /// revoked grant's keys die with it because reservations fail first.
+    idempotency: Mutex<HashMap<(GrantId, CapabilityId, String), IdempotencyRecord>>,
+    #[cfg(test)]
+    finalization_hook: std::sync::OnceLock<FinalizationHook>,
     /// Invocations currently in flight, for cancellation fan-out.
-    in_flight: Mutex<HashMap<InvocationId, tokio_util::sync::CancellationToken>>,
+    in_flight: Mutex<HashMap<InvocationId, InFlight>>,
     default_timeout: Duration,
 }
 
@@ -81,7 +112,10 @@ impl Broker {
             events,
             artifacts,
             approvals: Mutex::new(HashMap::new()),
+            control: Mutex::new(()),
             idempotency: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            finalization_hook: std::sync::OnceLock::new(),
             in_flight: Mutex::new(HashMap::new()),
             default_timeout: Duration::from_secs(30),
         }
@@ -104,10 +138,6 @@ impl Broker {
         &self.artifacts
     }
 
-    pub fn registry(&self) -> &CapRegistry {
-        &self.registry
-    }
-
     /// Register a provider implementation. Returns the private target id;
     /// the caller binds it into a `Cap` and mounts that. Agents never see
     /// the provider object.
@@ -120,7 +150,7 @@ impl Broker {
         target
     }
 
-    pub fn provider(&self, target: agent9_types::TargetId) -> Option<Arc<dyn Capability>> {
+    fn provider(&self, target: agent9_types::TargetId) -> Option<Arc<dyn Capability>> {
         self.providers
             .lock()
             .expect("providers poisoned")
@@ -136,15 +166,23 @@ impl Broker {
     /// Issue an approval bound to a canonical request. The approver must be
     /// a distinct principal from the requester (checked by the caller /
     /// control plane; the broker records who decided).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "approval bindings are explicit at this trusted API"
+    )]
     pub fn grant_approval(
         &self,
         principal: PrincipalId,
         grant_chain: Vec<GrantId>,
+        capability: CapabilityId,
         capability_version: String,
         request_digest: String,
         ttl: Duration,
         decided_by: PrincipalId,
-    ) -> ApprovalId {
+    ) -> Result<ApprovalId, BrokerError> {
+        let expires_at = SystemTime::now()
+            .checked_add(ttl)
+            .ok_or(BrokerError::InvalidApprovalExpiry)?;
         let mut nonce = [0u8; 16];
         rand_fill(&mut nonce);
         let id = self.ids.approval();
@@ -152,9 +190,10 @@ impl Broker {
             id,
             principal,
             grant_chain,
+            capability,
             capability_version,
             request_digest,
-            expires_at: SystemTime::now() + ttl,
+            expires_at,
             nonce,
             decided_by,
         };
@@ -162,7 +201,7 @@ impl Broker {
             .lock()
             .expect("approvals poisoned")
             .insert(id, approval);
-        id
+        Ok(id)
     }
 
     fn check_approval(
@@ -171,9 +210,9 @@ impl Broker {
         principal: PrincipalId,
         grant: &agent9_grant::Grant,
         digest: &str,
-    ) -> Result<(), BrokerError> {
+    ) -> Result<Option<ApprovalId>, BrokerError> {
         let needed = match descriptor.approval {
-            ApprovalRequirement::Never => return Ok(()),
+            ApprovalRequirement::Never => return Ok(None),
             ApprovalRequirement::Always => true,
             ApprovalRequirement::WhenDestructive => descriptor.effects.potentially_irreversible,
             ApprovalRequirement::WhenCostExceeds => {
@@ -181,32 +220,39 @@ impl Broker {
             }
         };
         if !needed {
-            return Ok(());
+            return Ok(None);
         }
-        // Approvals bind to the *complete* grant chain (leaf first):
-        // a parent approval does not authorize a child merely because
-        // they share an ancestor.
-        let live_chain = grant.chain();
+        let grant_chain = grant.grant_chain();
         let approvals = self.approvals.lock().expect("approvals poisoned");
-        let ok = approvals.values().any(|a| {
-            a.principal == principal
-                && a.capability_version == descriptor.version
-                && a.request_digest == digest
-                && a.expires_at > SystemTime::now()
-                && a.grant_chain == live_chain
-        });
-        if ok {
-            Ok(())
+        let approval = approvals
+            .values()
+            .find(|a| {
+                a.principal == principal
+                    && a.capability == descriptor.id
+                    && a.capability_version == descriptor.version
+                    && a.request_digest == digest
+                    && a.expires_at > SystemTime::now()
+                    && a.grant_chain == grant_chain
+            })
+            .map(|approval| approval.id);
+        if let Some(approval) = approval {
+            Ok(Some(approval))
         } else {
             Err(BrokerError::ApprovalRequired(ApprovalId::new(0)))
         }
     }
 
-    /// Canonical digest of an invocation: blake3 over the sorted-key JSON
-    /// serialization of the arguments plus capability version. serde_json
+    /// Canonical digest of an invocation: blake3 over the capability identity,
+    /// version, and sorted-key JSON serialization of the arguments. serde_json
     /// maps are BTreeMap-ordered by default, so this is stable.
-    pub fn request_digest(capability_version: &str, args: &Value) -> String {
+    pub fn request_digest(
+        capability: CapabilityId,
+        capability_version: &str,
+        args: &Value,
+    ) -> String {
         let mut hasher = blake3::Hasher::new();
+        hasher.update(&capability.get().to_le_bytes());
+        hasher.update(&[0u8]);
         hasher.update(capability_version.as_bytes());
         hasher.update(&[0u8]);
         let payload = serde_json::to_vec(args).unwrap_or_default();
@@ -214,78 +260,105 @@ impl Broker {
         hasher.finalize().to_hex().to_string()
     }
 
-    /// Mint a capability for an existing provider target and grant:
-    /// generates the random token, registers it with the broker's private
-    /// registry, and returns the capability for namespace mounting.
-    /// Possession of a target id or an unregistered `Cap` authorizes
-    /// nothing.
-    pub fn mint_capability(
-        &self,
-        target: agent9_types::TargetId,
-        grant: Arc<agent9_grant::Grant>,
-    ) -> Cap {
-        let cap = Cap::new(target, grant);
-        self.registry.register(cap.clone());
-        cap
-    }
-
-    /// The one authorized invocation path. Accepts an opaque 256-bit
-    /// token; the broker resolves it through its private registry and
-    /// rejects unknown tokens. Every invocation still consults live grant
-    /// state, so a resolved token creates no permanent authority.
+    /// Resolve an opaque token and invoke through the live registered grant.
     pub async fn invoke(
-        &self,
+        self: &Arc<Self>,
         token: &[u8; 32],
         task_id: TaskId,
         args: Value,
     ) -> Result<Output, BrokerError> {
-        let (cap, _registered_target) = self
-            .registry
-            .resolve(token)
-            .ok_or(BrokerError::UnknownHandle)?;
-        self.invoke_resolved(&cap, task_id, args).await
+        let broker = self.clone();
+        let token = *token;
+        tokio::spawn(async move { broker.invoke_inner(token, task_id, args).await })
+            .await
+            .unwrap_or_else(|error| {
+                Err(BrokerError::Provider(CallError::Unknown(format!(
+                    "invocation supervisor failed: {error}"
+                ))))
+            })
     }
 
-    async fn invoke_resolved(
-        &self,
-        cap: &Cap,
+    async fn invoke_inner(
+        self: Arc<Self>,
+        token: [u8; 32],
         task_id: TaskId,
         args: Value,
     ) -> Result<Output, BrokerError> {
+        let (cap, _) = self
+            .registry
+            .resolve(&token)
+            .ok_or(BrokerError::UnknownHandle)?;
         let invocation = self.ids.invocation();
         let grant = cap.grant().clone();
-        let provider = self.lookup(cap)?;
+        let provider = self.lookup(&cap)?;
         let descriptor = provider.descriptor();
 
-        // 1. Revocation / deadline / rights / call budget (pre-check).
-        grant
-            .check_invoke()
-            .map_err(|e| self.deny(invocation, &e.to_string()))?;
-
-        // 2. Canonical digest + approval policy.
-        let digest = Self::request_digest(&descriptor.version, &args);
+        // 1. Canonical digest + request lineage.
+        let digest = Self::request_digest(descriptor.id, &descriptor.version, &args);
         self.events.append(Event::CapabilityRequested {
             invocation,
+            task: task_id,
             capability: descriptor.id,
             version: descriptor.version.clone(),
             principal: grant.principal(),
             grant: grant.id(),
             request_digest: digest.clone(),
         });
-        if let Err(e) = self.check_approval(&descriptor, grant.principal(), &grant, &digest) {
-            self.events.append(Event::InvocationDenied {
+
+        // 2. Revocation / deadline / rights / call budget + approval policy.
+        grant
+            .check_invoke()
+            .map_err(|e| self.deny(invocation, &e.to_string()))?;
+        if cap.task() != task_id {
+            return Err(self.deny(
                 invocation,
-                reason: e.to_string(),
-            });
-            return Err(e);
+                &format!(
+                    "capability task mismatch: expected {}, actual {}",
+                    cap.task(),
+                    task_id
+                ),
+            ));
         }
+        let approval = match self.check_approval(&descriptor, grant.principal(), &grant, &digest) {
+            Ok(approval) => approval,
+            Err(error) => {
+                self.events.append(Event::InvocationDenied {
+                    invocation,
+                    reason: error.to_string(),
+                });
+                return Err(error);
+            }
+        };
 
         // 3. Grant argument constraints (narrowing schemas on the grant).
-        if let Some(schema) = &grant.limits().argument_schema
-            && !jsonschema::is_valid(schema.as_value(), &args)
-        {
-            return Err(self.deny(invocation, "grant argument constraint violated"));
+        if let Some(schema) = &grant.limits().argument_schema {
+            let validator = match jsonschema::validator_for(schema.as_value()) {
+                Ok(validator) => validator,
+                Err(error) => {
+                    let error = BrokerError::InvalidGrantSchema(error.to_string());
+                    self.events.append(Event::InvocationDenied {
+                        invocation,
+                        reason: error.to_string(),
+                    });
+                    return Err(error);
+                }
+            };
+            if !validator.is_valid(&args) {
+                return Err(self.deny(invocation, "grant argument constraint violated"));
+            }
         }
+
+        let deadline = match tokio::time::Instant::now().checked_add(self.default_timeout) {
+            Some(deadline) => deadline,
+            None => {
+                let error = BrokerError::InvalidTimeout;
+                self.events.append(Event::InvocationDenied {
+                    invocation,
+                    reason: error.to_string(),
+                });
+                return Err(error);
+            }
+        };
 
         // 4. Idempotency: reserve the key atomically.
         let idem_key = match descriptor.idempotency {
@@ -295,22 +368,69 @@ impl Broker {
                     .and_then(Value::as_str)
                     .ok_or_else(|| self.deny(invocation, "missing idempotency_key"))?;
                 let mut table = self.idempotency.lock().expect("idempotency poisoned");
-                if let Some(record) = table.get(&(grant.id(), key.to_string())) {
-                    // Replay: return the recorded outcome, never re-execute.
-                    return match &record.outcome {
-                        Ok(v) => Ok(Output {
-                            value: v.clone(),
-                            artifacts: vec![],
-                            cost: Money::ZERO,
-                        }),
-                        Err(e) => Err(BrokerError::Provider(CallError::Provider(e.clone()))),
-                    };
+                let cache_key = (grant.id(), descriptor.id, key.to_string());
+                let mut replay_event = None;
+                let replay = if let Some(record) = table.get(&cache_key) {
+                    if record.request_digest != digest {
+                        Some(Err(BrokerError::IdempotencyConflict))
+                    } else {
+                        // Replay: return the recorded outcome, never re-execute.
+                        Some(match &record.outcome {
+                            IdempotencyOutcome::InFlight => Err(BrokerError::IdempotencyInFlight),
+                            IdempotencyOutcome::Completed {
+                                result: Ok(value),
+                                terminal,
+                            } => {
+                                replay_event = Some(Event::InvocationSucceeded {
+                                    invocation,
+                                    terminal: *terminal,
+                                });
+                                Ok(Output {
+                                    value: value.clone(),
+                                    artifacts: vec![],
+                                    cost: Money::ZERO,
+                                })
+                            }
+                            IdempotencyOutcome::Completed {
+                                result: Err(error),
+                                terminal,
+                            } => {
+                                replay_event = Some(Event::InvocationFailed {
+                                    invocation,
+                                    terminal: *terminal,
+                                    error: error.to_string(),
+                                });
+                                Err(BrokerError::Provider(error.clone()))
+                            }
+                        })
+                    }
+                } else {
+                    None
+                };
+                if let Some(result) = replay {
+                    drop(table);
+                    if let Some(event) = replay_event {
+                        self.events.append(event);
+                    }
+                    if let Err(error) = &result
+                        && matches!(
+                            error,
+                            BrokerError::IdempotencyConflict | BrokerError::IdempotencyInFlight
+                        )
+                    {
+                        self.events.append(Event::InvocationDenied {
+                            invocation,
+                            reason: error.to_string(),
+                        });
+                    }
+                    return result;
                 }
                 table.insert(
-                    (grant.id(), key.to_string()),
+                    cache_key,
                     IdempotencyRecord {
                         invocation,
-                        outcome: Err("in flight".into()),
+                        request_digest: digest.clone(),
+                        outcome: IdempotencyOutcome::InFlight,
                     },
                 );
                 Some(key.to_string())
@@ -318,39 +438,80 @@ impl Broker {
             agent9_types::IdempotencySemantics::None => None,
         };
 
-        // 5. Atomic budget reservation across the whole grant chain,
-        // root first (declared cost as estimate).
-        let reservation = grant
-            .reserve_chain(descriptor.declared_cost)
-            .map_err(|e| self.deny(invocation, &e.to_string()))?;
+        // 5. Atomic budget reservation (declared cost as estimate).
+        let reservation = match grant.reserve(descriptor.declared_cost) {
+            Ok(reservation) => reservation,
+            Err(error) => {
+                if let Some(key) = &idem_key {
+                    let cache_key = (grant.id(), descriptor.id, key.clone());
+                    let mut table = self.idempotency.lock().expect("idempotency poisoned");
+                    let remove = table.get(&cache_key).is_some_and(|record| {
+                        record.invocation == invocation
+                            && matches!(record.outcome, IdempotencyOutcome::InFlight)
+                    });
+                    if remove {
+                        table.remove(&cache_key);
+                    }
+                }
+                return Err(self.deny(invocation, &error.to_string()));
+            }
+        };
+        if let Some(approval) = approval {
+            self.events.append(Event::ApprovalGranted {
+                invocation,
+                approval,
+            });
+        }
         self.events
             .append(Event::InvocationAuthorized { invocation });
 
         // 6. Execute with deadline + cancellation.
-        let cancel = grant.cancellation();
+        let cancel = grant.cancellation().child_token();
         let (progress_tx, mut progress_rx) = tokio::sync::mpsc::unbounded_channel();
         let cx = CallContext {
             task_id,
             invocation_id: invocation,
-            deadline: tokio::time::Instant::now() + self.default_timeout,
+            deadline,
             cancellation: cancel.clone(),
             artifacts: ScopedArtifactWriter::new(self.artifacts.clone(), invocation),
             progress: progress_tx,
         };
-        self.in_flight
-            .lock()
-            .expect("in-flight poisoned")
-            .insert(invocation, cancel.clone());
+        self.in_flight.lock().expect("in-flight poisoned").insert(
+            invocation,
+            InFlight {
+                cancellation: cancel.clone(),
+                grant_chain: grant.grant_chain(),
+            },
+        );
         self.events.append(Event::InvocationStarted { invocation });
 
         // Drain provider progress notes into the event log.
         let events_for_progress = self.events.clone();
+        let (progress_shutdown_tx, progress_shutdown_rx) = tokio::sync::oneshot::channel();
         let progress_task = tokio::spawn(async move {
-            while let Some(note) = progress_rx.recv().await {
+            let mut shutdown = progress_shutdown_rx;
+            let record = |note: agent9_capability::ProgressNote| {
                 events_for_progress.append(Event::InvocationProgress {
                     invocation: note.invocation,
                     note: note.note,
                 });
+            };
+            loop {
+                tokio::select! {
+                    note = progress_rx.recv() => {
+                        match note {
+                            Some(note) => record(note),
+                            None => break,
+                        }
+                    }
+                    _ = &mut shutdown => {
+                        progress_rx.close();
+                        while let Some(note) = progress_rx.recv().await {
+                            record(note);
+                        }
+                        break;
+                    }
+                }
             }
         });
 
@@ -360,56 +521,30 @@ impl Broker {
         let provider_for_task = provider.clone();
         let cx_for_task = cx.clone();
         let (args_tx, args_rx) = tokio::sync::oneshot::channel();
-        let handle = tokio::spawn(async move {
+        let mut handle = tokio::spawn(async move {
             let args = args_rx.await.expect("broker sends args");
             provider_for_task.invoke(args, cx_for_task).await
         });
         let _ = args_tx.send(args);
-        // AbortHandle is Clone; the JoinHandle itself is moved into the
-        // forwarder so `select!` never borrows it.
         let abort = handle.abort_handle();
-        let (res_tx, res_rx) = tokio::sync::oneshot::channel();
-        tokio::spawn(async move {
-            let _ = res_tx.send(handle.await);
-        });
         let outcome = tokio::select! {
             biased;
+            joined = &mut handle => provider_join_result(joined, None),
             _ = cancel.cancelled() => {
                 abort.abort();
-                Err(CallError::Cancelled)
+                provider_join_result(handle.await, Some(CallError::Cancelled))
             }
-            r = tokio::time::timeout(cx.deadline.saturating_duration_since(tokio::time::Instant::now()), res_rx) => {
-                match r {
-                    Err(_) => {
-                        abort.abort();
-                        Err(CallError::Deadline)
-                    }
-                    Ok(Err(_recv)) => Err(CallError::Unknown("result channel closed".into())),
-                    Ok(Ok(joined)) => match joined {
-                        Ok(inner) => inner,
-                        Err(join_err) if join_err.is_panic() => {
-                            let panic = join_err.into_panic();
-                            let msg = panic
-                                .downcast_ref::<String>()
-                                .cloned()
-                                .or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string()))
-                                .unwrap_or_default();
-                            Err(CallError::Unknown(format!("provider panicked: {msg}")))
-                        }
-                        Err(join_err) => {
-                            Err(CallError::Unknown(format!("provider task failed: {join_err}")))
-                        }
-                    },
-                }
+            _ = tokio::time::sleep_until(cx.deadline) => {
+                abort.abort();
+                provider_join_result(handle.await, Some(CallError::Deadline))
             }
         };
         self.in_flight
             .lock()
             .expect("in-flight poisoned")
             .remove(&invocation);
-        // The provider task held the only clone that matters; drop our copy
-        // so the progress channel closes and the drain task can finish.
         drop(cx);
+        let _ = progress_shutdown_tx.send(());
         let _ = progress_task.await;
 
         // 7. Settle budget, log terminal outcome, record idempotency result.
@@ -438,36 +573,77 @@ impl Broker {
 
         match &result {
             Ok(output) => {
-                self.events.append(Event::InvocationSucceeded {
-                    invocation,
-                    terminal,
-                });
                 if let Some(key) = &idem_key {
+                    let cache_key = (grant.id(), descriptor.id, key.clone());
                     let mut table = self.idempotency.lock().expect("idempotency poisoned");
-                    table.insert(
-                        (grant.id(), key.clone()),
-                        IdempotencyRecord {
-                            invocation,
-                            outcome: Ok(output.value.clone()),
-                        },
-                    );
+                    #[cfg(test)]
+                    if let Some(hook) = self.finalization_hook.get() {
+                        hook(self.as_ref());
+                    }
+                    self.events.append(Event::InvocationSucceeded {
+                        invocation,
+                        terminal,
+                    });
+                    let replace = table.get(&cache_key).is_some_and(|record| {
+                        record.invocation == invocation
+                            && matches!(record.outcome, IdempotencyOutcome::InFlight)
+                    });
+                    if replace {
+                        table.insert(
+                            cache_key,
+                            IdempotencyRecord {
+                                invocation,
+                                request_digest: digest.clone(),
+                                outcome: IdempotencyOutcome::Completed {
+                                    result: Ok(output.value.clone()),
+                                    terminal,
+                                },
+                            },
+                        );
+                    }
+                } else {
+                    self.events.append(Event::InvocationSucceeded {
+                        invocation,
+                        terminal,
+                    });
                 }
             }
             Err(e) => {
-                self.events.append(Event::InvocationFailed {
-                    invocation,
-                    terminal,
-                    error: e.to_string(),
-                });
                 if let Some(key) = &idem_key {
+                    let cache_key = (grant.id(), descriptor.id, key.clone());
                     let mut table = self.idempotency.lock().expect("idempotency poisoned");
-                    table.insert(
-                        (grant.id(), key.clone()),
-                        IdempotencyRecord {
-                            invocation,
-                            outcome: Err(e.to_string()),
-                        },
-                    );
+                    #[cfg(test)]
+                    if let Some(hook) = self.finalization_hook.get() {
+                        hook(self.as_ref());
+                    }
+                    self.events.append(Event::InvocationFailed {
+                        invocation,
+                        terminal,
+                        error: e.to_string(),
+                    });
+                    let replace = table.get(&cache_key).is_some_and(|record| {
+                        record.invocation == invocation
+                            && matches!(record.outcome, IdempotencyOutcome::InFlight)
+                    });
+                    if replace {
+                        table.insert(
+                            cache_key,
+                            IdempotencyRecord {
+                                invocation,
+                                request_digest: digest.clone(),
+                                outcome: IdempotencyOutcome::Completed {
+                                    result: Err(e.clone()),
+                                    terminal,
+                                },
+                            },
+                        );
+                    }
+                } else {
+                    self.events.append(Event::InvocationFailed {
+                        invocation,
+                        terminal,
+                        error: e.to_string(),
+                    });
                 }
             }
         }
@@ -475,20 +651,19 @@ impl Broker {
         result.map_err(BrokerError::Provider)
     }
 
-    /// Cancel every in-flight invocation under a grant (used by revocation
-    /// tooling; the grant's own token already fires on revoke).
+    /// Cancel in-flight invocations whose grant chain contains the grant.
     pub fn cancel_in_flight(&self, grant_id: GrantId) {
         let tokens: Vec<_> = self
             .in_flight
             .lock()
             .expect("in-flight poisoned")
             .values()
-            .cloned()
+            .filter(|entry| entry.grant_chain.contains(&grant_id))
+            .map(|entry| entry.cancellation.clone())
             .collect();
-        for t in tokens {
-            t.cancel();
+        for token in tokens {
+            token.cancel();
         }
-        let _ = grant_id;
     }
 
     fn deny(&self, invocation: InvocationId, reason: &str) -> BrokerError {
@@ -500,9 +675,64 @@ impl Broker {
     }
 }
 
+fn provider_join_result(
+    joined: Result<Result<Output, CallError>, tokio::task::JoinError>,
+    aborted: Option<CallError>,
+) -> Result<Output, CallError> {
+    match joined {
+        Ok(result) => result,
+        Err(error) if error.is_panic() => {
+            let panic = error.into_panic();
+            let message = panic
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string()))
+                .unwrap_or_default();
+            Err(CallError::Unknown(format!("provider panicked: {message}")))
+        }
+        Err(error) if error.is_cancelled() => {
+            Err(aborted
+                .unwrap_or_else(|| CallError::Unknown(format!("provider task failed: {error}"))))
+        }
+        Err(error) => Err(CallError::Unknown(format!("provider task failed: {error}"))),
+    }
+}
+
 fn rand_fill(buf: &mut [u8; 16]) {
     use rand::Rng;
     rand::rng().fill_bytes(buf);
+}
+
+#[derive(Clone, Debug)]
+pub struct ChildMount {
+    pub path: agent9_types::AgentPath,
+    pub delegation: agent9_grant::DelegationRequest,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum DeriveNamespaceError {
+    #[error("parent mount not found: {0}")]
+    MissingMount(agent9_types::AgentPath),
+    #[error("parent capability is not registered with this broker: {0}")]
+    UnregisteredCapability(agent9_types::AgentPath),
+    #[error(transparent)]
+    Attenuation(#[from] agent9_grant::AttenuationError),
+    #[error(transparent)]
+    Namespace(#[from] agent9_namespace::NamespaceError),
+}
+
+fn validate_parent_capability_task(
+    parent_task: TaskId,
+    parent_cap: &Cap,
+) -> Result<(), DeriveNamespaceError> {
+    if parent_cap.task() != parent_task {
+        return Err(agent9_namespace::NamespaceError::TaskMismatch {
+            expected: parent_task,
+            actual: parent_cap.task(),
+        }
+        .into());
+    }
+    Ok(())
 }
 
 /// Control-plane helpers: issuance and delegation with event logging.
@@ -515,11 +745,16 @@ impl<'a> ControlPlane<'a> {
         ControlPlane { broker }
     }
 
-    /// Mint a capability for an existing provider target and grant:
-    /// registers the random token with the broker and returns the cap for
-    /// namespace mounting.
-    pub fn mint(&self, target: agent9_types::TargetId, grant: Arc<agent9_grant::Grant>) -> Cap {
-        self.broker.mint_capability(target, grant)
+    /// Mint and register a capability for a provider target and grant.
+    pub fn issue_cap(
+        &self,
+        target: agent9_types::TargetId,
+        grant: Arc<agent9_grant::Grant>,
+        task: TaskId,
+    ) -> Cap {
+        let cap = Cap::new(target, grant, task);
+        self.broker.registry.register(cap.clone());
+        cap
     }
 
     pub fn issue_grant(
@@ -543,6 +778,7 @@ impl<'a> ControlPlane<'a> {
         parent: &Arc<agent9_grant::Grant>,
         req: agent9_grant::DelegationRequest,
     ) -> Result<Arc<agent9_grant::Grant>, agent9_grant::AttenuationError> {
+        let _guard = self.broker.control.lock().expect("control poisoned");
         let id = self.broker.ids.grant();
         let child = parent.delegate(id, req)?;
         self.broker.events.append(Event::GrantDelegated {
@@ -552,141 +788,246 @@ impl<'a> ControlPlane<'a> {
         Ok(child)
     }
 
-    /// Convenience: request an approval bound to a canonical request.
-    #[allow(clippy::too_many_arguments)]
-    pub fn grant_approval(
+    /// Derive a child snapshot by delegating selected mounts from a parent.
+    pub fn derive_namespace(
         &self,
-        principal: PrincipalId,
-        grant_chain: Vec<GrantId>,
-        capability_version: String,
-        request_digest: String,
-        ttl: Duration,
-        decided_by: PrincipalId,
-    ) -> ApprovalId {
-        self.broker.grant_approval(
-            principal,
-            grant_chain,
-            capability_version,
-            request_digest,
-            ttl,
-            decided_by,
-        )
+        parent: &agent9_namespace::NamespaceSnapshot,
+        task: TaskId,
+        mounts: &[ChildMount],
+    ) -> Result<Arc<agent9_namespace::NamespaceSnapshot>, DeriveNamespaceError> {
+        let parent_task = parent.task();
+        let parent_generation = parent.generation();
+        let mut issued = Vec::new();
+        let result: Result<Arc<agent9_namespace::NamespaceSnapshot>, DeriveNamespaceError> =
+            (|| {
+                let mut builder = agent9_namespace::NamespaceBuilder::new(task, None);
+                for selected in mounts {
+                    let mount = parent
+                        .resolve(&selected.path)
+                        .ok_or_else(|| DeriveNamespaceError::MissingMount(selected.path.clone()))?;
+                    builder = match mount {
+                        agent9_namespace::Mount::Capability(parent_cap) => {
+                            validate_parent_capability_task(parent.task(), parent_cap)?;
+                            let (registered_cap, target) = self
+                                .broker
+                                .registry
+                                .resolve(parent_cap.token_bytes())
+                                .ok_or_else(|| {
+                                    DeriveNamespaceError::UnregisteredCapability(
+                                        selected.path.clone(),
+                                    )
+                                })?;
+                            if target != parent_cap.target()
+                                || registered_cap.target() != parent_cap.target()
+                                || !Arc::ptr_eq(registered_cap.grant(), parent_cap.grant())
+                                || self.broker.provider(target).is_none()
+                            {
+                                return Err(DeriveNamespaceError::UnregisteredCapability(
+                                    selected.path.clone(),
+                                ));
+                            }
+                            let grant =
+                                self.delegate(parent_cap.grant(), selected.delegation.clone())?;
+                            issued.push(grant.clone());
+                            let cap = self.issue_cap(parent_cap.target(), grant, task);
+                            builder.mount_capability(selected.path.as_str(), cap)?
+                        }
+                        agent9_namespace::Mount::Resource {
+                            resource,
+                            grant: parent_grant,
+                        } => {
+                            let grant = self.delegate(parent_grant, selected.delegation.clone())?;
+                            issued.push(grant.clone());
+                            builder.mount_resource(selected.path.as_str(), *resource, grant)?
+                        }
+                    };
+                }
+                Ok(builder.build())
+            })();
+        match result {
+            Ok(snapshot) => {
+                self.broker.events.append(Event::NamespaceConstructed {
+                    task,
+                    generation: snapshot.generation(),
+                });
+                self.broker.events.append(Event::NamespaceDerived {
+                    task,
+                    generation: snapshot.generation(),
+                    parent_task,
+                    parent_generation,
+                    grants: issued.iter().map(|grant| grant.id()).collect(),
+                });
+                Ok(snapshot)
+            }
+            Err(error) => {
+                let grants: Vec<_> = issued.iter().map(|grant| grant.id()).collect();
+                for grant in &issued {
+                    self.revoke(grant);
+                }
+                self.broker.events.append(Event::NamespaceDerivationFailed {
+                    task,
+                    parent_task,
+                    parent_generation,
+                    grants,
+                    error: error.to_string(),
+                });
+                Err(error)
+            }
+        }
     }
 
     pub fn revoke(&self, grant: &Arc<agent9_grant::Grant>) {
+        let _guard = self.broker.control.lock().expect("control poisoned");
+        let tree = grant.revocation_tree();
         grant.revoke();
-        self.revoke_tree(grant, &mut BTreeSet::new());
-    }
-
-    fn revoke_tree(&self, grant: &Arc<agent9_grant::Grant>, seen: &mut BTreeSet<GrantId>) {
-        if !seen.insert(grant.id()) {
-            return;
+        for grant in tree {
+            self.broker.events.append(Event::GrantRevoked { grant });
         }
-        self.broker
-            .events
-            .append(Event::GrantRevoked { grant: grant.id() });
-        // Children are weak-linked inside the grant tree; the broker logs
-        // revocation for the root it was asked about. Descendant state is
-        // already revoked by `Grant::revoke`'s cascade.
     }
-
-    /// Derive a child namespace from a parent snapshot: each selection
-    /// names an existing parent path plus a `DelegationRequest`. Absent
-    /// paths stay absent; the child snapshot has its own task identity and
-    /// starts at generation one. On any failure, child grants created by
-    /// that attempt are revoked and no snapshot is returned.
-    pub fn derive_namespace(
-        &self,
-        parent: &NamespaceSnapshot,
-        child_task: TaskId,
-        selections: Vec<DeriveSelection>,
-    ) -> Result<Arc<NamespaceSnapshot>, DeriveError> {
-        let mut created: Vec<Arc<agent9_grant::Grant>> = Vec::new();
-        let outcome = self.derive_inner(parent, child_task, selections, &mut created);
-        if outcome.is_err() {
-            for g in created {
-                g.revoke();
-            }
-        }
-        outcome
-    }
-
-    fn derive_inner(
-        &self,
-        parent: &NamespaceSnapshot,
-        child_task: TaskId,
-        selections: Vec<DeriveSelection>,
-        created: &mut Vec<Arc<agent9_grant::Grant>>,
-    ) -> Result<Arc<NamespaceSnapshot>, DeriveError> {
-        let mut builder = NamespaceBuilder::new(child_task, None);
-        for sel in selections {
-            let mount = parent
-                .resolve(&sel.path)
-                .ok_or_else(|| DeriveError::MissingMount(sel.path.clone()))?;
-            match mount {
-                Mount::Resource { resource, grant } => {
-                    let child = self
-                        .delegate(grant, sel.request.clone())
-                        .map_err(DeriveError::Attenuation)?;
-                    created.push(child.clone());
-                    builder = builder
-                        .mount_resource(sel.path.as_str(), *resource, child)
-                        .map_err(DeriveError::Namespace)?;
-                }
-                Mount::Capability(cap) => {
-                    let child = self
-                        .delegate(cap.grant_arc(), sel.request.clone())
-                        .map_err(DeriveError::Attenuation)?;
-                    created.push(child.clone());
-                    let new_cap = self.broker.mint_capability(cap.target(), child);
-                    builder = builder
-                        .mount_capability(sel.path.as_str(), new_cap)
-                        .map_err(DeriveError::Namespace)?;
-                }
-            }
-        }
-        let snap = builder.build();
-        self.broker.events.append(Event::NamespaceConstructed {
-            task: child_task,
-            generation: snap.generation(),
-        });
-        Ok(snap)
-    }
-}
-
-/// One mount to carry into a derived child namespace.
-#[derive(Clone, Debug)]
-pub struct DeriveSelection {
-    pub path: AgentPath,
-    pub request: agent9_grant::DelegationRequest,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
-pub enum DeriveError {
-    #[error("parent has no mount at {0}")]
-    MissingMount(AgentPath),
-    #[error("attenuation failed: {0}")]
-    Attenuation(#[from] agent9_grant::AttenuationError),
-    #[error("namespace construction failed: {0}")]
-    Namespace(#[from] agent9_namespace::NamespaceError),
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    struct BlockingProvider {
+        descriptor: Arc<agent9_types::Descriptor>,
+        started: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl Capability for BlockingProvider {
+        fn descriptor(&self) -> Arc<agent9_types::Descriptor> {
+            self.descriptor.clone()
+        }
+
+        async fn invoke(&self, _args: Value, _cx: CallContext) -> Result<Output, CallError> {
+            self.started.notify_one();
+            self.release.notified().await;
+            Ok(Output {
+                value: serde_json::json!({"source": "blocking"}),
+                artifacts: vec![],
+                cost: Money::ZERO,
+            })
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn terminal_visible_replay_is_finalized() {
+        let b = Arc::new(Broker::new(EventLog::new(), ArtifactStore::new()));
+        let finalization_reached = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reached = finalization_reached.clone();
+        assert!(
+            b.finalization_hook
+                .set(Arc::new(move |broker: &Broker| {
+                    reached.store(true, std::sync::atomic::Ordering::SeqCst);
+                    assert!(
+                        !broker
+                            .events()
+                            .entries()
+                            .iter()
+                            .any(|entry| matches!(entry.event, Event::InvocationSucceeded { .. })),
+                        "terminal event published before idempotency finalization"
+                    );
+                }))
+                .is_ok(),
+            "finalization hook is installed once"
+        );
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let provider = BlockingProvider {
+            descriptor: Arc::new(agent9_types::Descriptor {
+                id: b.ids().capability(),
+                version: "0.1.0".into(),
+                input_schema: serde_json::from_value(serde_json::json!({})).unwrap(),
+                output_schema: serde_json::from_value(serde_json::json!({})).unwrap(),
+                effects: Default::default(),
+                approval: ApprovalRequirement::Never,
+                idempotency: agent9_types::IdempotencySemantics::KeyRequired,
+                declared_cost: Money::ZERO,
+            }),
+            started: started.clone(),
+            release: release.clone(),
+        };
+        let target = b.register(Arc::new(provider));
+        let grant = ControlPlane::new(&b).issue_grant(
+            PrincipalId::new(1),
+            agent9_types::Rights::INVOKE,
+            agent9_types::GrantLimits {
+                expires_at: SystemTime::now() + Duration::from_secs(60),
+                max_calls: Some(10),
+                max_cost: Some(Money::from_dollars(1)),
+                max_delegation_depth: 0,
+                argument_schema: None,
+                scopes: vec![],
+            },
+        );
+        let token = *ControlPlane::new(&b)
+            .issue_cap(target, grant, TaskId::new(1))
+            .token_bytes();
+        let args = serde_json::json!({"idempotency_key": "terminal-lock"});
+        let original = {
+            let b = b.clone();
+            let args = args.clone();
+            tokio::spawn(async move { b.invoke(&token, TaskId::new(1), args).await })
+        };
+        started.notified().await;
+        release.notify_one();
+        original.await.unwrap().unwrap();
+        assert!(
+            finalization_reached.load(std::sync::atomic::Ordering::SeqCst),
+            "locked finalization hook did not run"
+        );
+        let replay = b.invoke(&token, TaskId::new(1), args).await.unwrap();
+        assert_eq!(replay.value["source"], "blocking");
+    }
+
+    #[test]
+    fn derivation_rejects_inconsistent_parent_capability() {
+        let b = Broker::new(EventLog::new(), ArtifactStore::new());
+        let grant = ControlPlane::new(&b).issue_grant(
+            PrincipalId::new(1),
+            agent9_types::Rights::INVOKE,
+            agent9_types::GrantLimits {
+                expires_at: SystemTime::now() + Duration::from_secs(60),
+                max_calls: None,
+                max_cost: None,
+                max_delegation_depth: 0,
+                argument_schema: None,
+                scopes: vec![],
+            },
+        );
+        let cap = Cap::new(agent9_types::TargetId::new(1), grant, TaskId::new(1));
+
+        let error = validate_parent_capability_task(TaskId::new(2), &cap).unwrap_err();
+        assert_eq!(
+            error,
+            DeriveNamespaceError::Namespace(agent9_namespace::NamespaceError::TaskMismatch {
+                expected: TaskId::new(2),
+                actual: TaskId::new(1),
+            })
+        );
+        assert!(
+            !b.events()
+                .entries()
+                .iter()
+                .any(|entry| matches!(entry.event, Event::GrantDelegated { .. }))
+        );
+    }
+
     #[test]
     fn digest_is_stable_across_key_order() {
         let a: Value = serde_json::from_str(r#"{"b":1,"a":2}"#).unwrap();
         let b: Value = serde_json::from_str(r#"{"a":2,"b":1}"#).unwrap();
         assert_eq!(
-            Broker::request_digest("1.0", &a),
-            Broker::request_digest("1.0", &b)
+            Broker::request_digest(CapabilityId::new(1), "1.0", &a),
+            Broker::request_digest(CapabilityId::new(1), "1.0", &b)
         );
         let c: Value = serde_json::from_str(r#"{"a":3,"b":1}"#).unwrap();
         assert_ne!(
-            Broker::request_digest("1.0", &a),
-            Broker::request_digest("1.0", &c)
+            Broker::request_digest(CapabilityId::new(1), "1.0", &a),
+            Broker::request_digest(CapabilityId::new(1), "1.0", &c)
         );
     }
 
@@ -694,8 +1035,8 @@ mod tests {
     fn digest_binds_version() {
         let a: Value = serde_json::from_str(r#"{"x":1}"#).unwrap();
         assert_ne!(
-            Broker::request_digest("1.0", &a),
-            Broker::request_digest("2.0", &a)
+            Broker::request_digest(CapabilityId::new(1), "1.0", &a),
+            Broker::request_digest(CapabilityId::new(1), "2.0", &a)
         );
     }
 }

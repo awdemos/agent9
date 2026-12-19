@@ -51,6 +51,13 @@ impl ResourcePattern {
     pub fn covers(&self, other: &ResourcePattern) -> bool {
         let p: Vec<&str> = self.0.split('/').skip(1).collect();
         let o: Vec<&str> = other.0.split('/').skip(1).collect();
+        if p != o
+            && o.iter()
+                .enumerate()
+                .any(|(index, segment)| *segment == "**" && index + 1 < o.len())
+        {
+            return false;
+        }
         seg_covers(&p, &o)
     }
 }
@@ -73,8 +80,8 @@ fn glob(pat: &str, val: &str) -> bool {
 fn seg_match(p: &[&str], r: &[&str]) -> bool {
     match (p.first(), r.first()) {
         (None, None) => true,
-        (None, Some(_)) | (Some(_), None) => false,
         (Some(&"**"), _) => (0..=r.len()).any(|i| seg_match(&p[1..], &r[i..])),
+        (None, Some(_)) | (Some(_), None) => false,
         (Some(&ps), Some(&rs)) => glob(ps, rs) && seg_match(&p[1..], &r[1..]),
     }
 }
@@ -82,10 +89,12 @@ fn seg_match(p: &[&str], r: &[&str]) -> bool {
 fn seg_covers(p: &[&str], o: &[&str]) -> bool {
     match (p.first(), o.first()) {
         (None, None) => true,
-        (None, Some(_)) | (Some(_), None) => false,
         (Some(&"**"), _) => (0..=o.len()).any(|i| seg_covers(&p[1..], &o[i..])),
+        (None, Some(_)) | (Some(_), None) => false,
         (Some(&ps), Some(&os)) => {
-            if os.contains('*') {
+            if os == "**" {
+                false
+            } else if os.contains('*') {
                 // Child is broader in this segment; only a full '*' parent
                 // may cover it.
                 ps == "*" && seg_covers(&p[1..], &o[1..])
@@ -138,6 +147,42 @@ mod tests {
         assert!(!p("/repo/*").covers(&p("/repo/agent9/**")));
         assert!(p("/repo/**").covers(&p("/repo/agent9/**")));
         assert!(!p("/repo/*").covers(&p("/other/*")));
+    }
+
+    #[test]
+    fn single_segment_wildcard_does_not_cover_recursive_wildcard() {
+        assert!(!p("/repo/*").covers(&p("/repo/**")));
+        assert!(p("/repo/**").covers(&p("/repo/**")));
+        assert!(!p("/repo/*").matches("/repo/a/b"));
+        assert!(p("/repo/**").matches("/repo/a/b"));
+    }
+
+    #[test]
+    fn recursive_wildcard_accepts_zero_segments() {
+        assert_eq!(
+            (
+                p("/repo/**").matches("/repo"),
+                p("/repo/**").covers(&p("/repo"))
+            ),
+            (true, true)
+        );
+    }
+
+    #[test]
+    fn nonterminal_recursive_wildcard_does_not_cover_sibling_branch() {
+        let parent = p("/repo/**/admin/**");
+        let child = p("/repo/**/settings/**");
+        assert_eq!(
+            (
+                child.matches("/repo/settings"),
+                parent.matches("/repo/settings"),
+                parent.covers(&child)
+            ),
+            (true, false, false)
+        );
+        assert!(!p("/repo/**").covers(&p("/repo/**/settings/**")));
+        assert!(child.covers(&child));
+        assert!(p("/repo/**").covers(&p("/repo/agent9/**")));
     }
 
     #[test]

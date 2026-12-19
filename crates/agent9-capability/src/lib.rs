@@ -200,7 +200,7 @@ impl<T: TypedCapability> Capability for TypedAdapter<T> {
         Ok(Output {
             value,
             artifacts: vec![],
-            cost: Money::ZERO,
+            cost: self.descriptor.declared_cost,
         })
     }
 }
