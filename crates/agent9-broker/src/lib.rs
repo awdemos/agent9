@@ -1213,6 +1213,12 @@ pub enum DeriveNamespaceError {
     Event(#[from] EventError),
     #[error(transparent)]
     Storage(#[from] StoreError),
+    #[error("derivation failed: {original}; rollback failed: {rollback}")]
+    Rollback {
+        #[source]
+        original: Box<DeriveNamespaceError>,
+        rollback: String,
+    },
 }
 
 impl PartialEq for DeriveNamespaceError {
@@ -1228,6 +1234,16 @@ impl PartialEq for DeriveNamespaceError {
             (Self::Id(left), Self::Id(right)) => left == right,
             (Self::Event(left), Self::Event(right)) => left.to_string() == right.to_string(),
             (Self::Storage(left), Self::Storage(right)) => left.to_string() == right.to_string(),
+            (
+                Self::Rollback {
+                    original: left_original,
+                    rollback: left_rollback,
+                },
+                Self::Rollback {
+                    original: right_original,
+                    rollback: right_rollback,
+                },
+            ) => left_original == right_original && left_rollback == right_rollback,
             _ => false,
         }
     }
@@ -1381,7 +1397,9 @@ impl<'a> ControlPlane<'a> {
     ///
     /// Returns mount, capability, attenuation, namespace, ID, event, or storage
     /// errors. Grants committed before a later failure are revoked and recorded
-    /// as derivation rollback history.
+    /// as derivation rollback history in one atomic batch. If that batch fails,
+    /// `Rollback` preserves the original error as its source and includes the
+    /// rollback diagnostics without publishing partial revocation or history.
     pub fn derive_namespace(
         &self,
         parent: &agent9_namespace::NamespaceSnapshot,
@@ -1458,18 +1476,43 @@ impl<'a> ControlPlane<'a> {
             Ok(snapshot) => Ok(snapshot),
             Err(error) => {
                 let grants: Vec<_> = issued.iter().map(|grant| grant.id()).collect();
-                for grant in &issued {
-                    self.revoke(grant)?;
-                }
-                self.broker
-                    .events
-                    .append(Event::NamespaceDerivationFailed {
+                let mut rollback_event_error = None;
+                let rollback = agent9_grant::Grant::revoke_many_with(&issued, |snapshots| {
+                    let mut batch = WriteBatch::new();
+                    if self.broker.store.is_some() {
+                        for snapshot in snapshots {
+                            persistence::put_grant(&mut batch, snapshot)?;
+                        }
+                    }
+                    let mut events: Vec<_> = snapshots
+                        .iter()
+                        .map(|snapshot| Event::GrantRevoked { grant: snapshot.id })
+                        .collect();
+                    events.push(Event::NamespaceDerivationFailed {
                         task,
                         parent_task,
                         parent_generation,
                         grants,
                         error: error.to_string(),
-                    })?;
+                    });
+                    if let Err(event_error) = self.broker.events.append_many_with(events, batch) {
+                        rollback_event_error = Some(event_error);
+                        return Err(StoreError::InvalidRecord(
+                            "derivation rollback event commit failed".into(),
+                        ));
+                    }
+                    Ok(())
+                });
+                if let Err(rollback_error) = rollback {
+                    let rollback = rollback_event_error.map_or_else(
+                        || rollback_error.to_string(),
+                        |event_error| event_error.to_string(),
+                    );
+                    return Err(DeriveNamespaceError::Rollback {
+                        original: Box::new(error),
+                        rollback,
+                    });
+                }
                 Err(error)
             }
         }
