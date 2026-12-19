@@ -108,21 +108,20 @@ impl PendingGrant {
         self.grant.snapshot()
     }
 
-    pub fn commit(self) -> Result<Arc<Grant>, AttenuationError> {
-        let mut children = self
-            .parent
+    /// Link the prepared child without introducing another fallible step.
+    /// A concurrently revoked parent produces a linked, revoked, and cancelled
+    /// child. An expired parent still links the child, whose attenuated expiry
+    /// rejects later invocation.
+    pub fn commit(self) -> Arc<Grant> {
+        self.parent
             .children
             .lock()
-            .unwrap_or_else(|error| error.into_inner());
+            .unwrap_or_else(|error| error.into_inner())
+            .push(Arc::downgrade(&self.grant));
         if self.parent.is_revoked() {
-            return Err(AttenuationError::ParentRevoked);
+            self.grant.revoke();
         }
-        if self.parent.is_expired() {
-            return Err(AttenuationError::ParentExpired);
-        }
-        children.push(Arc::downgrade(&self.grant));
-        drop(children);
-        Ok(self.grant)
+        self.grant
     }
 }
 
@@ -322,9 +321,12 @@ impl Grant {
         id: GrantId,
         req: DelegationRequest,
     ) -> Result<Arc<Grant>, AttenuationError> {
-        self.prepare_delegate(id, req)?.commit()
+        Ok(self.prepare_delegate(id, req)?.commit())
     }
 
+    /// Validate and construct a child without linking it to the parent.
+    /// Finalization links every prepared child and propagates concurrent
+    /// revocation instead of returning a new attenuation error.
     pub fn prepare_delegate(
         self: &Arc<Self>,
         id: GrantId,
@@ -1044,7 +1046,7 @@ mod tests {
     }
 
     #[test]
-    fn pending_delegation_rechecks_revocation_before_linking() {
+    fn pending_delegation_links_revoked_child_without_new_error() {
         let parent = root(Rights::INVOKE | Rights::DELEGATE);
         let pending = parent
             .prepare_delegate(GrantId::new(2), req(Rights::INVOKE))
@@ -1052,11 +1054,35 @@ mod tests {
         assert_eq!(parent.child_link_count(), 0);
 
         parent.revoke();
+        let child = pending.commit();
+        assert!(child.is_revoked());
+        assert!(child.cancellation().is_cancelled());
+        assert_eq!(parent.child_link_count(), 1);
+    }
+
+    #[test]
+    fn pending_delegation_links_child_after_parent_expiry() {
+        let mut parent_limits = limits(None, None, 1);
+        parent_limits.expires_at = SystemTime::now() + Duration::from_millis(50);
+        let parent = Grant::issue(
+            GrantId::new(1),
+            PrincipalId::new(1),
+            Rights::INVOKE | Rights::DELEGATE,
+            parent_limits,
+        );
+        let mut request = req(Rights::INVOKE);
+        request.expires_at = parent.limits().expires_at;
+        let pending = parent.prepare_delegate(GrantId::new(2), request).unwrap();
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(parent.is_expired());
+
+        let child = pending.commit();
+        assert_eq!(child.limits().expires_at, parent.limits().expires_at);
         assert!(matches!(
-            pending.commit(),
-            Err(AttenuationError::ParentRevoked)
+            child.check_invoke(),
+            Err(GrantCheckError::Expired)
         ));
-        assert_eq!(parent.child_link_count(), 0);
+        assert_eq!(parent.child_link_count(), 1);
     }
 
     #[test]

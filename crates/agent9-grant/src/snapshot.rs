@@ -62,6 +62,9 @@ impl Grant {
         snapshots
     }
 
+    /// Restore ancestry in increasing depth order. Revoked parents propagate
+    /// revocation and cancellation to every restored descendant, including a
+    /// descendant whose own snapshot was committed before the revocation.
     pub fn restore_snapshots(
         mut snapshots: Vec<GrantSnapshot>,
     ) -> Result<HashMap<GrantId, Arc<Grant>>, GrantRestoreError> {
@@ -97,15 +100,17 @@ impl Grant {
                     actual: u16::from(snapshot.depth),
                 });
             }
+            let revoked =
+                snapshot.revoked || parent.as_ref().is_some_and(|parent| parent.is_revoked());
             let state = Arc::new(GrantState {
-                revoked: AtomicBool::new(snapshot.revoked),
+                revoked: AtomicBool::new(revoked),
                 calls_used: AtomicU64::new(snapshot.calls_used),
                 cost_spent_micros: AtomicU64::new(snapshot.cost_spent.micros),
                 cost_overflowed: AtomicBool::new(snapshot.cost_overflowed),
                 budget_lock: Mutex::new(()),
                 cancel: CancellationToken::new(),
             });
-            if snapshot.revoked {
+            if revoked {
                 state.cancel.cancel();
             }
             let grant = Arc::new(Grant {
