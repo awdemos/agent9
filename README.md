@@ -27,14 +27,26 @@ delegation hardening covered by `crates/agent9-broker/tests/security.rs`.
 - Capability tokens are random 256-bit values resolved through the broker's
   private registry. Each capability is bound to a task. Capability mounts
   require `INVOKE` and a matching task, and invocation checks the task again.
-- Derived namespaces contain only selected parent mounts. Derivation checks
-  registered capability identity, target, grant, and provider before issuing a
-  child capability. Grants remain attenuated, with atomic reservations across
-  the complete ancestor chain.
-- Request digests bind capability ID, capability version, and canonical
-  arguments. Approvals match the principal, exact grant chain, capability
-  identity and version, digest, and expiry. Idempotency records are scoped by
+  A builder with a base snapshot preserves the base task across generations.
+- Derived namespaces contain only selected parent mounts. Derivation rejects
+  inconsistent parent capability task identity and checks registered capability
+  identity, target, grant, and provider before issuing a child capability.
+  Grants remain attenuated, with atomic reservations across the complete
+  ancestor chain.
+- `Broker::grant_approval` returns `Result<ApprovalId, BrokerError>`. Excessive
+  TTL returns `BrokerError::InvalidApprovalExpiry` without insertion. Request
+  digests bind capability ID, capability version, and canonical arguments.
+  Approvals match the principal, exact grant chain, capability identity and
+  version, digest, and expiry. An approval-gated invocation that reaches
+  authorization emits one `ApprovalGranted` with the selected approval ID
+  immediately before `InvocationAuthorized`. Idempotency records are scoped by
   grant, capability, and key, with request-digest conflict detection.
+- Parent schema trees containing plain `$ref` require exact inheritance to
+  prevent duplicate-anchor and resource rebinding. The same equality safeguard
+  covers dynamic references and unevaluated keywords. Scope containment
+  conservatively rejects non-identical child patterns containing nonterminal
+  `**`; identical patterns and terminal recursive children such as
+  `/repo/agent9/**` retain prior behavior.
 - Malformed grant schemas return `BrokerError::InvalidGrantSchema`, and an
   unrepresentable invocation deadline returns `BrokerError::InvalidTimeout`.
   Both produce denial events without reserving invocation budget.

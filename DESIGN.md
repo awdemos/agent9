@@ -260,12 +260,13 @@ There is deliberately no:
 
 Omission is stronger than returning an authorization error from a universally visible service: the agent cannot even discover those interfaces through its environment.
 
-Namespaces should be **immutable snapshots with generations**. Mounting or unmounting creates a new snapshot, so an in-flight resolution cannot observe a half-mutated tree.
+Namespaces should be **immutable snapshots with generations**. Mounting or unmounting creates a new snapshot, so an in-flight resolution cannot observe a half-mutated tree. A builder with a base snapshot preserves the base task across generations; its task argument is used only when no base is supplied.
 
 Capability mounts require `INVOKE` and a capability task matching the snapshot
 task. The broker repeats the task check at invocation, so a child token cannot
 be exercised under its parent's task ID. Derivation also rejects missing and
-duplicate paths and authenticates selected parent capabilities against the
+duplicate paths, rejects parent capabilities whose task differs from the parent
+snapshot task, and authenticates selected parent capabilities against the
 broker's registry before delegating them.
 
 However:
@@ -287,6 +288,16 @@ child.remaining_budget       ≤ parent.remaining_budget
 child.approval_policy        must not be weaker
 child.delegation_depth       < configured maximum
 ```
+
+Argument-schema narrowing is conservative. A parent schema tree containing
+plain `$ref` requires exact inheritance, preventing duplicate anchors or
+resource IDs from rebinding references during narrowing. The same equality
+safeguard covers `$dynamicRef`, `$recursiveRef`, `unevaluatedProperties`, and
+`unevaluatedItems` in parent schema trees.
+
+Scope containment rejects a non-identical child pattern containing a
+nonterminal `**`. Identical patterns and terminal recursive children such as
+`/repo/agent9/**` retain their prior containment behavior.
 
 For example, a general deployment capability could be attenuated into:
 
@@ -336,12 +347,17 @@ resolve registered token and provider
   → compile and enforce grant argument constraints
   → construct the invocation deadline
   → reserve idempotency key and ancestor-chain budget
+  → append ApprovalGranted when an approval was selected
   → append InvocationAuthorized and InvocationStarted
   → execute provider with scoped artifacts, cancellation, and deadline
   → close and drain provider progress
   → settle cost
   → append the terminal outcome and record the idempotency outcome
 ```
+
+`Broker::grant_approval` returns `Result<ApprovalId, BrokerError>`. If the TTL
+cannot be added to the current system time, it returns
+`BrokerError::InvalidApprovalExpiry` without inserting an approval.
 
 The canonical request digest covers capability ID, capability version, and
 canonical arguments. Approvals are issued with:
@@ -354,7 +370,9 @@ principal + exact grant chain + capability identity and version
 Approval matching compares the principal, complete grant chain, capability
 identity and version, request digest, and expiry. Approval for "deploy staging"
 cannot be reused for a modified production request, another capability, or a
-child grant chain.
+child grant chain. An approval-gated invocation that reaches authorization
+emits one `ApprovalGranted` with the selected approval ID immediately before
+`InvocationAuthorized`.
 
 Idempotency records are keyed by grant ID, capability ID, and key, and retain
 the request digest. A different request with the same key conflicts, while an
