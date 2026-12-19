@@ -169,6 +169,10 @@ fn limits(depth: u8) -> GrantLimits {
     }
 }
 
+fn foreign_grant(id: GrantId) -> Arc<Grant> {
+    Grant::issue(id, PrincipalId::new(999), Rights::all(), limits(3))
+}
+
 fn database_path(name: &str) -> PathBuf {
     let nonce = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -406,6 +410,117 @@ async fn restart_restores_authority_and_idempotency() {
 }
 
 #[test]
+fn issue_cap_requires_the_exact_broker_owned_grant() {
+    let path = database_path("capability-grant-identity");
+    let store = SqliteStore::open(&path).unwrap();
+    let broker = Broker::recover(store.clone()).unwrap();
+    let capability = broker.ids().capability().unwrap();
+    let target = broker
+        .register(Arc::new(TestProvider::new(
+            capability,
+            Arc::new(AtomicUsize::new(0)),
+        )))
+        .unwrap();
+    let control = ControlPlane::new(&broker);
+    let grant = control
+        .issue_grant(PrincipalId::new(1), Rights::INVOKE, limits(0))
+        .unwrap();
+    let events_before = broker.events().len();
+    let unknown = foreign_grant(GrantId::new(999));
+    let same_id = foreign_grant(grant.id());
+
+    let unknown_error = control
+        .issue_cap(target, unknown, TaskId::new(1))
+        .unwrap_err();
+    assert!(matches!(
+        unknown_error,
+        DeriveNamespaceError::Broker(BrokerError::UnregisteredGrant(id)) if id == GrantId::new(999)
+    ));
+    let same_id_error = control
+        .issue_cap(target, same_id, TaskId::new(1))
+        .unwrap_err();
+    assert!(matches!(
+        same_id_error,
+        DeriveNamespaceError::Broker(BrokerError::UnregisteredGrant(id)) if id == grant.id()
+    ));
+    assert!(store.entries(Namespace::Capabilities).unwrap().is_empty());
+    assert_eq!(broker.capability_count(), 0);
+    assert_eq!(store.entries(Namespace::Grants).unwrap().len(), 1);
+    assert_eq!(broker.events().len(), events_before);
+
+    let cap = control
+        .issue_cap(target, grant.clone(), TaskId::new(1))
+        .unwrap();
+    let token = *cap.token_bytes();
+    drop(broker);
+    drop(store);
+    let store = SqliteStore::open(&path).unwrap();
+    let recovered = Broker::recover(store.clone()).unwrap();
+    let restored = recovered.capability(&token).unwrap();
+    assert_eq!(restored.target(), target);
+    assert_eq!(restored.grant_id(), grant.id());
+    assert_eq!(restored.grant().principal(), PrincipalId::new(1));
+    drop(recovered);
+    drop(store);
+    remove_database(&path);
+}
+
+#[test]
+fn delegate_requires_the_exact_broker_owned_grant() {
+    let path = database_path("delegation-grant-identity");
+    let store = SqliteStore::open(&path).unwrap();
+    let broker = Broker::recover(store.clone()).unwrap();
+    let control = ControlPlane::new(&broker);
+    let parent = control
+        .issue_grant(
+            PrincipalId::new(1),
+            Rights::INVOKE | Rights::DELEGATE,
+            limits(2),
+        )
+        .unwrap();
+    let events_before = broker.events().len();
+    let request = DelegationRequest {
+        principal: PrincipalId::new(2),
+        rights: Rights::INVOKE,
+        expires_at: in_seconds(1800),
+        ..Default::default()
+    };
+    let unknown = foreign_grant(GrantId::new(999));
+    let same_id = foreign_grant(parent.id());
+
+    let unknown_error = control.delegate(&unknown, request.clone()).unwrap_err();
+    assert!(matches!(
+        unknown_error,
+        DeriveNamespaceError::Broker(BrokerError::UnregisteredGrant(id)) if id == GrantId::new(999)
+    ));
+    let same_id_error = control.delegate(&same_id, request.clone()).unwrap_err();
+    assert!(matches!(
+        same_id_error,
+        DeriveNamespaceError::Broker(BrokerError::UnregisteredGrant(id)) if id == parent.id()
+    ));
+    for foreign in [unknown, same_id] {
+        assert_eq!(foreign.child_link_count(), 0);
+    }
+    assert_eq!(parent.child_link_count(), 0);
+    assert_eq!(store.entries(Namespace::Grants).unwrap().len(), 1);
+    assert_eq!(broker.events().len(), events_before);
+
+    let child = control.delegate(&parent, request).unwrap();
+    assert_eq!(parent.child_link_count(), 1);
+    drop(broker);
+    drop(store);
+    let store = SqliteStore::open(&path).unwrap();
+    let recovered = Broker::recover(store.clone()).unwrap();
+    let restored_child = recovered.grant(child.id()).unwrap();
+    assert_eq!(restored_child.parent(), Some(parent.id()));
+    assert_eq!(restored_child.principal(), PrincipalId::new(2));
+    assert_eq!(restored_child.rights(), Rights::INVOKE);
+    drop(recovered);
+    drop(store);
+    remove_database(&path);
+}
+
+#[test]
 fn delegation_finalizes_revocation_during_commit_and_recovers_same_state() {
     let path = database_path("delegation-revocation-finalization");
     let sqlite = SqliteStore::open(&path).unwrap();
@@ -616,6 +731,64 @@ fn failed_revocation_commit_does_not_revoke_in_memory() {
     assert!(!child.cancellation().is_cancelled());
     assert_eq!(broker.events().len(), events_before);
     drop(broker);
+    drop(store);
+    remove_database(&path);
+}
+
+#[tokio::test]
+async fn expired_approval_remains_expired_after_reopen() {
+    let path = database_path("expired-approval");
+    let store = SqliteStore::open(&path).unwrap();
+    let broker = Arc::new(Broker::recover(store.clone()).unwrap());
+    let capability = broker.ids().capability().unwrap();
+    let target = broker
+        .register(Arc::new(TestProvider::new(
+            capability,
+            Arc::new(AtomicUsize::new(0)),
+        )))
+        .unwrap();
+    let grant = ControlPlane::new(&broker)
+        .issue_grant(PrincipalId::new(1), Rights::INVOKE, limits(0))
+        .unwrap();
+    let token = *ControlPlane::new(&broker)
+        .issue_cap(target, grant.clone(), TaskId::new(1))
+        .unwrap()
+        .token_bytes();
+    let args = serde_json::json!({
+        "idempotency_key": "fresh-after-restart",
+        "message": "requires approval"
+    });
+    let digest = Broker::request_digest(capability, "1.2.3", &args);
+    broker
+        .grant_approval(
+            grant.principal(),
+            grant.grant_chain(),
+            capability,
+            "1.2.3".into(),
+            digest,
+            Duration::ZERO,
+            PrincipalId::new(999),
+        )
+        .unwrap();
+    drop(broker);
+    drop(store);
+
+    let store = SqliteStore::open(&path).unwrap();
+    let recovered = Arc::new(Broker::recover(store.clone()).unwrap());
+    let calls = Arc::new(AtomicUsize::new(0));
+    recovered
+        .rebind_provider(
+            target,
+            Arc::new(TestProvider::new(capability, calls.clone())),
+        )
+        .unwrap();
+    let error = recovered
+        .invoke(&token, TaskId::new(1), args)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, BrokerError::ApprovalRequired(_)));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    drop(recovered);
     drop(store);
     remove_database(&path);
 }

@@ -56,6 +56,8 @@ pub enum BrokerError {
     Storage(#[from] StoreError),
     #[error("provider descriptor does not match the persisted target")]
     ProviderBindingMismatch,
+    #[error("grant is not registered with this broker: {0}")]
+    UnregisteredGrant(GrantId),
 }
 
 impl PartialEq for BrokerError {
@@ -71,6 +73,7 @@ impl PartialEq for BrokerError {
             (Self::Denied(left), Self::Denied(right)) => left == right,
             (Self::InvalidGrantSchema(left), Self::InvalidGrantSchema(right)) => left == right,
             (Self::ApprovalRequired(left), Self::ApprovalRequired(right)) => left == right,
+            (Self::UnregisteredGrant(left), Self::UnregisteredGrant(right)) => left == right,
             (Self::Provider(left), Self::Provider(right)) => left == right,
             (Self::Id(left), Self::Id(right)) => left == right,
             (Self::Event(left), Self::Event(right)) => left.to_string() == right.to_string(),
@@ -193,8 +196,24 @@ impl Broker {
             .cloned()
     }
 
+    fn require_owned_grant(&self, grant: &Arc<Grant>) -> Result<(), BrokerError> {
+        let grants = self.grants.lock().expect("grants poisoned");
+        if grants
+            .get(&grant.id())
+            .is_some_and(|registered| Arc::ptr_eq(registered, grant))
+        {
+            Ok(())
+        } else {
+            Err(BrokerError::UnregisteredGrant(grant.id()))
+        }
+    }
+
     pub fn capability(&self, token: &[u8; 32]) -> Option<Cap> {
         self.registry.resolve(token).map(|(cap, _)| cap)
+    }
+
+    pub fn capability_count(&self) -> usize {
+        self.registry.snapshots().len()
     }
 
     pub fn rebind_provider(
@@ -950,6 +969,8 @@ pub enum DeriveNamespaceError {
     #[error(transparent)]
     Namespace(#[from] agent9_namespace::NamespaceError),
     #[error(transparent)]
+    Broker(#[from] BrokerError),
+    #[error(transparent)]
     Id(#[from] IdGenError),
     #[error(transparent)]
     Event(#[from] EventError),
@@ -966,6 +987,7 @@ impl PartialEq for DeriveNamespaceError {
             }
             (Self::Attenuation(left), Self::Attenuation(right)) => left == right,
             (Self::Namespace(left), Self::Namespace(right)) => left == right,
+            (Self::Broker(left), Self::Broker(right)) => left == right,
             (Self::Id(left), Self::Id(right)) => left == right,
             (Self::Event(left), Self::Event(right)) => left.to_string() == right.to_string(),
             (Self::Storage(left), Self::Storage(right)) => left.to_string() == right.to_string(),
@@ -1008,6 +1030,7 @@ impl<'a> ControlPlane<'a> {
         task: TaskId,
     ) -> Result<Cap, DeriveNamespaceError> {
         let _guard = self.broker.control.lock().expect("control poisoned");
+        self.broker.require_owned_grant(&grant)?;
         let cap = Cap::new(target, grant, task);
         if self.broker.registry.resolve(cap.token_bytes()).is_some() {
             return Err(agent9_namespace::NamespaceError::DuplicateToken.into());
@@ -1074,6 +1097,7 @@ impl<'a> ControlPlane<'a> {
         req: agent9_grant::DelegationRequest,
     ) -> Result<Arc<agent9_grant::Grant>, DeriveNamespaceError> {
         let _guard = self.broker.control.lock().expect("control poisoned");
+        self.broker.require_owned_grant(parent)?;
         let id = self.broker.ids.grant()?;
         let pending = parent.prepare_delegate(id, req)?;
         let mut batch = WriteBatch::new();
