@@ -13,7 +13,7 @@ use agent9_grant::{DelegationRequest, in_seconds};
 use agent9_namespace::{Cap, Mount, NamespaceBuilder};
 use agent9_provider::{boom, deploy, echo, slow};
 use agent9_types::{
-    AgentPath, GrantId, GrantLimits, Money, PrincipalId, ResourceId, Rights, TaskId,
+    AgentPath, GrantId, GrantLimits, InvocationId, Money, PrincipalId, ResourceId, Rights, TaskId,
 };
 use std::sync::Arc;
 use std::time::Duration;
@@ -237,6 +237,7 @@ struct CountingProvider {
     cost: Money,
     started: Option<Arc<tokio::sync::Notify>>,
     release: Option<Arc<tokio::sync::Notify>>,
+    completed: Option<std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
 }
 
 impl CountingProvider {
@@ -263,6 +264,7 @@ impl CountingProvider {
             cost: Money::ZERO,
             started: None,
             release: None,
+            completed: None,
         }
     }
 
@@ -300,6 +302,12 @@ impl CountingProvider {
         self.cost = actual;
         self
     }
+
+    fn with_completion_witness(mut self) -> (Self, tokio::sync::oneshot::Receiver<()>) {
+        let (completed, witness) = tokio::sync::oneshot::channel();
+        self.completed = Some(std::sync::Mutex::new(Some(completed)));
+        (self, witness)
+    }
 }
 
 #[async_trait::async_trait]
@@ -320,15 +328,130 @@ impl agent9_capability::Capability for CountingProvider {
         if let Some(release) = &self.release {
             release.notified().await;
         }
-        if let Some(error) = &self.error {
-            return Err(error.clone());
+        let result = if let Some(error) = &self.error {
+            Err(error.clone())
+        } else {
+            Ok(agent9_capability::Output {
+                value: serde_json::json!({"source": self.output, "calls": calls}),
+                artifacts: vec![],
+                cost: self.cost,
+            })
+        };
+        if let Some(completed) = &self.completed {
+            completed
+                .lock()
+                .expect("completion witness poisoned")
+                .take()
+                .expect("provider completes once")
+                .send(())
+                .expect("completion witness is awaited");
         }
+        result
+    }
+}
+
+struct ProgressForgeryProvider {
+    descriptor: Arc<agent9_types::Descriptor>,
+}
+
+impl ProgressForgeryProvider {
+    fn new(id: agent9_types::CapabilityId) -> Self {
+        Self {
+            descriptor: Arc::new(agent9_types::Descriptor {
+                id,
+                version: "0.1.0".into(),
+                input_schema: serde_json::from_value(serde_json::json!({})).unwrap(),
+                output_schema: serde_json::from_value(serde_json::json!({})).unwrap(),
+                effects: Default::default(),
+                approval: agent9_types::ApprovalRequirement::Never,
+                idempotency: agent9_types::IdempotencySemantics::None,
+                declared_cost: Money::ZERO,
+            }),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl agent9_capability::Capability for ProgressForgeryProvider {
+    fn descriptor(&self) -> Arc<agent9_types::Descriptor> {
+        self.descriptor.clone()
+    }
+
+    async fn invoke(
+        &self,
+        _args: serde_json::Value,
+        cx: agent9_capability::CallContext,
+    ) -> Result<agent9_capability::Output, agent9_capability::CallError> {
+        cx.progress
+            .send(agent9_capability::ProgressNote {
+                invocation: InvocationId::new(u64::MAX),
+                note: "provider-controlled progress".into(),
+            })
+            .expect("broker progress channel is open");
         Ok(agent9_capability::Output {
-            value: serde_json::json!({"source": self.output, "calls": calls}),
+            value: serde_json::json!({"source": "progress-forgery"}),
             artifacts: vec![],
-            cost: self.cost,
+            cost: Money::ZERO,
         })
     }
+}
+
+struct BudgetBlock {
+    release: std::sync::mpsc::SyncSender<()>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+fn block_budget(grant: &Arc<agent9_grant::Grant>) -> BudgetBlock {
+    let (acquired_tx, acquired_rx) = std::sync::mpsc::sync_channel(0);
+    let (release_tx, release_rx) = std::sync::mpsc::sync_channel(0);
+    let grant = grant.clone();
+    let thread = std::thread::spawn(move || {
+        let reservation = grant
+            .reserve_with(Money::ZERO, |_| {
+                acquired_tx.send(()).expect("test waits for budget locks");
+                release_rx.recv().expect("test releases budget locks");
+                Ok(())
+            })
+            .expect("zero-cost blocking reservation succeeds");
+        reservation.release();
+    });
+    acquired_rx.recv().expect("budget blocker acquires locks");
+    BudgetBlock {
+        release: release_tx,
+        thread,
+    }
+}
+
+impl BudgetBlock {
+    fn release(self) {
+        self.release.send(()).expect("budget blocker is waiting");
+        self.thread.join().expect("budget blocker finishes");
+    }
+}
+
+async fn requested_invocation(b: &Broker, grant: GrantId) -> InvocationId {
+    tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            if let Some(invocation) =
+                b.events()
+                    .entries()
+                    .iter()
+                    .find_map(|entry| match &entry.event {
+                        Event::CapabilityRequested {
+                            invocation,
+                            grant: requested,
+                            ..
+                        } if *requested == grant => Some(*invocation),
+                        _ => None,
+                    })
+            {
+                return invocation;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("invocation emits its request while budget locks are held")
 }
 
 #[tokio::test]
@@ -1295,9 +1418,9 @@ async fn provider_crash_is_unknown_not_failed() {
     assert!(b.events().verify().is_ok());
 }
 
-/// Bonus: deadline enforcement cancels the provider task.
+/// Deadline enforcement aborts the provider task without claiming a definite outcome.
 #[tokio::test]
-async fn deadline_cancels_provider() {
+async fn deadline_abort_is_unknown() {
     let b = Arc::new(
         Broker::new(EventLog::new(), ArtifactStore::new()).with_timeout(Duration::from_millis(50)),
     );
@@ -1315,7 +1438,7 @@ async fn deadline_cancels_provider() {
         .await
         .unwrap_err();
     assert!(
-        matches!(err, BrokerError::Provider(CallError::Deadline)),
+        matches!(err, BrokerError::Provider(CallError::Unknown(_))),
         "{err}"
     );
 }
@@ -1372,12 +1495,302 @@ async fn invalid_timeout_does_not_reserve_or_poison() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn approval_expiry_is_rechecked_under_budget_locks() {
+    let b = broker();
+    let cp = ControlPlane::new(&b);
+    let provider = CountingProvider::new(
+        b.ids().capability().unwrap(),
+        "approval-expiry",
+        agent9_types::ApprovalRequirement::Always,
+        agent9_types::IdempotencySemantics::KeyRequired,
+    )
+    .with_costs(Money::from_dollars(1), Money::from_dollars(1));
+    let calls = provider.calls.clone();
+    let descriptor = agent9_capability::Capability::descriptor(&provider);
+    let target = b.register(Arc::new(provider)).unwrap();
+    let grant = root_grant(&b, Rights::INVOKE);
+    let token = *cp
+        .issue_cap(target, grant.clone(), TaskId::new(1))
+        .unwrap()
+        .token_bytes();
+    let args = serde_json::json!({"idempotency_key": "approval-expiry-key"});
+    let digest = Broker::request_digest(descriptor.id, &descriptor.version, &args);
+    b.grant_approval(
+        PrincipalId::new(1),
+        vec![grant.id()],
+        descriptor.id,
+        descriptor.version.clone(),
+        digest.clone(),
+        Duration::from_millis(25),
+        PrincipalId::new(2),
+    )
+    .unwrap();
+
+    let blocked = block_budget(&grant);
+    let caller = {
+        let b = b.clone();
+        let args = args.clone();
+        tokio::spawn(async move { b.invoke(&token, TaskId::new(1), args).await })
+    };
+    let invocation = requested_invocation(&b, grant.id()).await;
+    tokio::time::sleep(Duration::from_millis(75)).await;
+    blocked.release();
+    let calls_used_before = grant.calls_used();
+
+    let error = caller.await.unwrap().unwrap_err();
+    assert!(
+        matches!(error, BrokerError::ApprovalRequired(_)),
+        "expired approval authorized the invocation: {error:?}"
+    );
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(grant.cost_spent(), Money::ZERO);
+    assert_eq!(grant.calls_used(), calls_used_before);
+    assert!(!b.events().entries().iter().any(|entry| matches!(
+        &entry.event,
+        Event::ApprovalGranted {
+            invocation: granted,
+            ..
+        }
+        | Event::InvocationAuthorized {
+            invocation: granted,
+        } if *granted == invocation
+    )));
+
+    let retry_without_approval = b
+        .invoke(&token, TaskId::new(1), args.clone())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(retry_without_approval, BrokerError::ApprovalRequired(_)),
+        "expired invocation must clean up its idempotency key: {retry_without_approval:?}"
+    );
+    b.grant_approval(
+        PrincipalId::new(1),
+        vec![grant.id()],
+        descriptor.id,
+        descriptor.version.clone(),
+        digest,
+        Duration::from_secs(60),
+        PrincipalId::new(2),
+    )
+    .unwrap();
+    b.invoke(&token, TaskId::new(1), args)
+        .await
+        .expect("a fresh approval can reuse the cleaned-up key");
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn expired_deadline_prevents_provider_entry() {
+    let b = Arc::new(
+        Broker::new(EventLog::new(), ArtifactStore::new()).with_timeout(Duration::from_millis(25)),
+    );
+    let cp = ControlPlane::new(&b);
+    let provider = CountingProvider::new(
+        b.ids().capability().unwrap(),
+        "deadline-before-entry",
+        agent9_types::ApprovalRequirement::Never,
+        agent9_types::IdempotencySemantics::KeyRequired,
+    )
+    .with_costs(Money::from_dollars(1), Money::from_dollars(1));
+    let calls = provider.calls.clone();
+    let target = b.register(Arc::new(provider)).unwrap();
+    let grant = root_grant(&b, Rights::INVOKE);
+    let token = *cp
+        .issue_cap(target, grant.clone(), TaskId::new(1))
+        .unwrap()
+        .token_bytes();
+    let args = serde_json::json!({"idempotency_key": "deadline-before-entry-key"});
+
+    let blocked = block_budget(&grant);
+    let caller = {
+        let b = b.clone();
+        let args = args.clone();
+        tokio::spawn(async move { b.invoke(&token, TaskId::new(1), args).await })
+    };
+    let invocation = requested_invocation(&b, grant.id()).await;
+    tokio::time::sleep(Duration::from_millis(75)).await;
+    blocked.release();
+
+    let error = caller.await.unwrap().unwrap_err();
+    assert!(
+        matches!(error, BrokerError::Provider(CallError::Deadline)),
+        "expired invocation entered the provider: {error:?}"
+    );
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(grant.cost_spent(), Money::ZERO);
+    assert!(!b.events().entries().iter().any(|entry| matches!(
+        &entry.event,
+        Event::InvocationStarted {
+            invocation: started,
+        } if *started == invocation
+    )));
+
+    b.invoke(
+        &token,
+        TaskId::new(1),
+        serde_json::json!({"idempotency_key": "valid-deadline-key"}),
+    )
+    .await
+    .expect("a valid deadline still permits provider execution");
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[derive(Clone, Copy)]
+enum AbortTrigger {
+    Cancellation,
+    Deadline,
+}
+
+async fn assert_aborted_started_provider_is_unknown(trigger: AbortTrigger) {
+    let b = broker();
+    let b = match trigger {
+        AbortTrigger::Cancellation => b,
+        AbortTrigger::Deadline => Arc::new(
+            Broker::new(EventLog::new(), ArtifactStore::new())
+                .with_timeout(Duration::from_millis(25)),
+        ),
+    };
+    let cp = ControlPlane::new(&b);
+    let (provider, started, _release) = CountingProvider::blocking(b.ids().capability().unwrap());
+    let provider = provider.with_costs(Money::from_dollars(2), Money::ZERO);
+    let external_effects = provider.calls.clone();
+    let target = b.register(Arc::new(provider)).unwrap();
+    let grant = root_grant(&b, Rights::INVOKE);
+    let token = *cp
+        .issue_cap(target, grant.clone(), TaskId::new(1))
+        .unwrap()
+        .token_bytes();
+    let key = match trigger {
+        AbortTrigger::Cancellation => "abort-cancellation",
+        AbortTrigger::Deadline => "abort-deadline",
+    };
+    let args = serde_json::json!({"idempotency_key": key});
+    let caller = {
+        let b = b.clone();
+        let args = args.clone();
+        tokio::spawn(async move { b.invoke(&token, TaskId::new(1), args).await })
+    };
+    started.notified().await;
+    let invocation = requested_invocation(&b, grant.id()).await;
+    assert_eq!(
+        external_effects.load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+
+    if matches!(trigger, AbortTrigger::Cancellation) {
+        b.cancel_in_flight(grant.id());
+    }
+    let error = tokio::time::timeout(Duration::from_secs(1), caller)
+        .await
+        .expect("aborted provider invocation settles")
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        matches!(error, BrokerError::Provider(CallError::Unknown(_))),
+        "aborted external effect was reported as definite: {error:?}"
+    );
+    assert_eq!(grant.cost_spent(), Money::from_dollars(2));
+    assert!(b.events().entries().iter().any(|entry| matches!(
+        &entry.event,
+        Event::InvocationFailed {
+            invocation: failed,
+            terminal: agent9_types::TerminalState::Unknown,
+            ..
+        } if *failed == invocation
+    )));
+
+    let replay = b.invoke(&token, TaskId::new(1), args).await.unwrap_err();
+    assert!(
+        matches!(replay, BrokerError::Provider(CallError::Unknown(_))),
+        "keyed replay lost the unknown outcome: {replay:?}"
+    );
+    assert_eq!(
+        external_effects.load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+    assert_eq!(grant.cost_spent(), Money::from_dollars(2));
+}
+
+#[tokio::test]
+async fn aborted_started_provider_is_unknown() {
+    assert_aborted_started_provider_is_unknown(AbortTrigger::Cancellation).await;
+}
+
+#[tokio::test]
+async fn aborted_started_provider_is_unknown_on_deadline() {
+    assert_aborted_started_provider_is_unknown(AbortTrigger::Deadline).await;
+}
+
+#[tokio::test]
+async fn provider_returned_cancellation_remains_cancelled() {
+    let b = broker();
+    let cp = ControlPlane::new(&b);
+    let mut provider = CountingProvider::new(
+        b.ids().capability().unwrap(),
+        "provider-cancelled",
+        agent9_types::ApprovalRequirement::Never,
+        agent9_types::IdempotencySemantics::KeyRequired,
+    );
+    provider.error = Some(CallError::Cancelled);
+    let target = b.register(Arc::new(provider)).unwrap();
+    let grant = root_grant(&b, Rights::INVOKE);
+    let token = *cp
+        .issue_cap(target, grant, TaskId::new(1))
+        .unwrap()
+        .token_bytes();
+
+    let error = b
+        .invoke(
+            &token,
+            TaskId::new(1),
+            serde_json::json!({"idempotency_key": "provider-cancelled-key"}),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(error, BrokerError::Provider(CallError::Cancelled)));
+}
+
+#[tokio::test]
+async fn provider_cannot_forge_progress_attribution() {
+    let b = broker();
+    let cp = ControlPlane::new(&b);
+    let target = b
+        .register(Arc::new(ProgressForgeryProvider::new(
+            b.ids().capability().unwrap(),
+        )))
+        .unwrap();
+    let grant = root_grant(&b, Rights::INVOKE);
+    let token = *cp
+        .issue_cap(target, grant.clone(), TaskId::new(1))
+        .unwrap()
+        .token_bytes();
+
+    b.invoke(&token, TaskId::new(1), serde_json::json!({}))
+        .await
+        .unwrap();
+    let invocation = requested_invocation(&b, grant.id()).await;
+    let entries = b.events().entries();
+    let progress: Vec<_> = entries
+        .iter()
+        .filter_map(|entry| match &entry.event {
+            Event::InvocationProgress { invocation, note } => Some((*invocation, note)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(progress.len(), 1);
+    assert_eq!(progress[0].0, invocation);
+    assert_eq!(progress[0].1, "provider-controlled progress");
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn completed_provider_result_wins_cancellation() {
     let b = broker();
     let cp = ControlPlane::new(&b);
     let (provider, started, release) = CountingProvider::blocking(b.ids().capability().unwrap());
     let provider = provider.with_costs(Money::from_dollars(1), Money::from_dollars(2));
+    let (provider, completed) = provider.with_completion_witness();
     let target = b.register(Arc::new(provider)).unwrap();
     let grant = root_grant(&b, Rights::INVOKE);
     let token = *cp
@@ -1397,6 +1810,8 @@ async fn completed_provider_result_wins_cancellation() {
     };
     started.notified().await;
     release.notify_one();
+    completed.await.expect("provider reports completion");
+    tokio::task::yield_now().await;
     b.cancel_in_flight(grant.id());
 
     let output = caller
@@ -1421,6 +1836,7 @@ async fn completed_provider_error_wins_cancellation() {
     let (mut provider, started, release) =
         CountingProvider::blocking(b.ids().capability().unwrap());
     provider.error = Some(CallError::Provider("completed provider error".into()));
+    let (provider, completed) = provider.with_completion_witness();
     let target = b.register(Arc::new(provider)).unwrap();
     let grant = root_grant(&b, Rights::INVOKE);
     let token = *cp
@@ -1440,6 +1856,8 @@ async fn completed_provider_error_wins_cancellation() {
     };
     started.notified().await;
     release.notify_one();
+    completed.await.expect("provider reports completion");
+    tokio::task::yield_now().await;
     b.cancel_in_flight(grant.id());
 
     let error = caller.await.unwrap().unwrap_err();
@@ -1751,7 +2169,7 @@ async fn cancellation_is_grant_scoped() {
     b.cancel_in_flight(grant_a.id());
     let cancelled = call_a.await.unwrap();
     assert!(
-        matches!(cancelled, Err(BrokerError::Provider(CallError::Cancelled))),
+        matches!(cancelled, Err(BrokerError::Provider(CallError::Unknown(_)))),
         "{cancelled:?}"
     );
 
@@ -1806,7 +2224,7 @@ async fn cancellation_is_grant_scoped() {
     assert!(
         matches!(
             ancestor_cancelled,
-            Err(BrokerError::Provider(CallError::Cancelled))
+            Err(BrokerError::Provider(CallError::Unknown(_)))
         ),
         "{ancestor_cancelled:?}"
     );
