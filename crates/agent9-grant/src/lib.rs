@@ -889,6 +889,8 @@ pub fn in_seconds(secs: u64) -> SystemTime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
+    use serde_json::{Value, json};
 
     fn limits(calls: Option<u64>, cost: Option<Money>, depth: u8) -> GrantLimits {
         GrantLimits {
@@ -916,6 +918,140 @@ mod tests {
             rights,
             expires_at: in_seconds(60),
             ..Default::default()
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    struct SchemaPair {
+        parent: schemars::Schema,
+        child: schemars::Schema,
+    }
+
+    fn schema_pair(parent: Value, child: Value) -> SchemaPair {
+        SchemaPair {
+            parent: serde_json::from_value(parent).unwrap(),
+            child: serde_json::from_value(child).unwrap(),
+        }
+    }
+
+    fn supported_schema_pairs() -> impl Strategy<Value = SchemaPair> {
+        let exact_object = json!({
+            "type": "object",
+            "additionalProperties": false
+        });
+        let exact_array = json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "array",
+            "items": false
+        });
+        let exact_local_reference = json!({
+            "$defs": {"text": {"type": "string"}},
+            "$ref": "#/$defs/text"
+        });
+        prop::sample::select(vec![
+            schema_pair(json!(true), json!(false)),
+            schema_pair(
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "environment": {
+                            "type": "string",
+                            "enum": ["staging", "production"]
+                        }
+                    },
+                    "required": ["environment"]
+                }),
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "environment": {"type": "string", "const": "staging"}
+                    },
+                    "required": ["environment"]
+                }),
+            ),
+            schema_pair(exact_object.clone(), exact_object),
+            schema_pair(exact_array.clone(), exact_array),
+            schema_pair(exact_local_reference.clone(), exact_local_reference),
+        ])
+    }
+
+    fn supported_json_instances() -> impl Strategy<Value = Value> {
+        prop::sample::select(vec![
+            json!(null),
+            json!(true),
+            json!(42),
+            json!("staging"),
+            json!(["safe", "unexpected"]),
+            json!({"environment": "staging"}),
+            json!({"environment": "production"}),
+            json!({"environment": "staging", "privileged": true}),
+        ])
+    }
+
+    proptest! {
+        #[test]
+        fn accepted_schema_narrowing_never_broadens_instances(
+            pair in supported_schema_pairs(),
+            instance in supported_json_instances(),
+        ) {
+            let parent = Grant::issue(
+                GrantId::new(1), PrincipalId::new(1), Rights::INVOKE | Rights::DELEGATE,
+                GrantLimits {
+                    expires_at: in_seconds(3600),
+                    max_calls: None,
+                    max_cost: None,
+                    max_delegation_depth: 3,
+                    argument_schema: Some(pair.parent.clone()),
+                    scopes: vec![],
+                },
+            );
+            let child_request = DelegationRequest {
+                principal: PrincipalId::new(2),
+                rights: Rights::INVOKE,
+                expires_at: parent.limits().expires_at,
+                argument_schema: Some(pair.child.clone()),
+                ..Default::default()
+            };
+            if parent.delegate(GrantId::new(2), child_request).is_ok() {
+                let parent_validator = jsonschema::validator_for(pair.parent.as_value()).unwrap();
+                let child_validator = jsonschema::validator_for(pair.child.as_value()).unwrap();
+                prop_assert!(!child_validator.is_valid(&instance) || parent_validator.is_valid(&instance));
+            }
+        }
+
+        #[test]
+        fn reservation_boundaries_are_conservative(first: u64, second: u64) {
+            let grant = Grant::issue(
+                GrantId::new(1),
+                PrincipalId::new(1),
+                Rights::INVOKE,
+                limits(None, None, 0),
+            );
+            let first_reservation = grant.reserve(Money { micros: first }).unwrap();
+            let prior_calls = grant.calls_used();
+            let prior_cost = grant.cost_spent();
+            prop_assert_eq!(prior_calls, 1);
+            prop_assert_eq!(prior_cost, Money { micros: first });
+
+            if let Some(total) = first.checked_add(second) {
+                let second_reservation = grant.reserve(Money { micros: second });
+                prop_assert!(second_reservation.is_ok());
+                prop_assert_eq!(grant.calls_used(), prior_calls + 1);
+                prop_assert_eq!(grant.cost_spent(), Money { micros: total });
+                second_reservation.unwrap().release();
+                prop_assert_eq!(grant.calls_used(), prior_calls + 1);
+                prop_assert_eq!(grant.cost_spent(), prior_cost);
+            } else {
+                let second_reservation = grant.reserve(Money { micros: second });
+                prop_assert!(matches!(
+                    second_reservation,
+                    Err(GrantCheckError::CostExhausted)
+                ));
+                prop_assert_eq!(grant.calls_used(), prior_calls);
+                prop_assert_eq!(grant.cost_spent(), prior_cost);
+            }
+            first_reservation.release();
+            prop_assert_eq!(grant.cost_spent(), Money::ZERO);
         }
     }
 
