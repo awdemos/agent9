@@ -479,6 +479,7 @@ fn delegate_requires_the_exact_broker_owned_grant() {
         )
         .unwrap();
     let events_before = broker.events().len();
+    let grants_before = store.entries(Namespace::Grants).unwrap();
     let request = DelegationRequest {
         principal: PrincipalId::new(2),
         rights: Rights::INVOKE,
@@ -498,11 +499,25 @@ fn delegate_requires_the_exact_broker_owned_grant() {
         same_id_error,
         DeriveNamespaceError::Broker(BrokerError::UnregisteredGrant(id)) if id == parent.id()
     ));
-    for foreign in [unknown, same_id] {
+    let same_id_revoke_error = control.revoke(&same_id).unwrap_err();
+    assert!(matches!(
+        same_id_revoke_error,
+        DeriveNamespaceError::Broker(BrokerError::UnregisteredGrant(id)) if id == parent.id()
+    ));
+    let unknown_revoke_error = control.revoke(&unknown).unwrap_err();
+    assert!(matches!(
+        unknown_revoke_error,
+        DeriveNamespaceError::Broker(BrokerError::UnregisteredGrant(id)) if id == GrantId::new(999)
+    ));
+    for foreign in [&unknown, &same_id] {
         assert_eq!(foreign.child_link_count(), 0);
+        assert!(!foreign.is_revoked());
+        assert!(!foreign.cancellation().is_cancelled());
     }
     assert_eq!(parent.child_link_count(), 0);
-    assert_eq!(store.entries(Namespace::Grants).unwrap().len(), 1);
+    assert!(!parent.is_revoked());
+    assert!(!parent.cancellation().is_cancelled());
+    assert_eq!(store.entries(Namespace::Grants).unwrap(), grants_before);
     assert_eq!(broker.events().len(), events_before);
 
     let child = control.delegate(&parent, request).unwrap();

@@ -1212,6 +1212,7 @@ impl<'a> ControlPlane<'a> {
 
     pub fn revoke(&self, grant: &Arc<agent9_grant::Grant>) -> Result<(), DeriveNamespaceError> {
         let _guard = self.broker.control.lock().expect("control poisoned");
+        self.broker.require_owned_grant(grant)?;
         let tree = grant.revocation_tree();
         let mut batch = WriteBatch::new();
         if self.broker.store.is_some() {
