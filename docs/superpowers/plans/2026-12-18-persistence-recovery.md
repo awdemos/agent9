@@ -281,7 +281,7 @@ The first test must:
 2. Issue a parent and child grant, capability, and exact-chain approval.
 3. Reserve and settle cost, complete one keyed invocation, and revoke a separate grant tree.
 4. Drop the broker and recover with Broker::recover(store).
-5. Assert parent/child rights, limits, depth, calls, cost, revocation and cancellation.
+5. Assert parent/child rights, limits, depth, revocation and cancellation. Task 4 asserts calls and exact cost.
 6. Assert the original token, target, grant, and task are identical.
 7. Rebind echo and invoke with the original token.
 8. Assert successful and structured-error idempotency replay without re-execution.
