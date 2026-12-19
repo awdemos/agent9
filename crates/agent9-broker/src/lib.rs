@@ -32,6 +32,8 @@ pub enum BrokerError {
     InvalidGrantSchema(String),
     #[error("invocation timeout exceeds the supported deadline")]
     InvalidTimeout,
+    #[error("approval expiry exceeds the supported system time")]
+    InvalidApprovalExpiry,
     #[error("approval required (id {0:?})")]
     ApprovalRequired(ApprovalId),
     #[error("idempotency key conflicts with a different request")]
@@ -170,7 +172,10 @@ impl Broker {
         request_digest: String,
         ttl: Duration,
         decided_by: PrincipalId,
-    ) -> ApprovalId {
+    ) -> Result<ApprovalId, BrokerError> {
+        let expires_at = SystemTime::now()
+            .checked_add(ttl)
+            .ok_or(BrokerError::InvalidApprovalExpiry)?;
         let mut nonce = [0u8; 16];
         rand_fill(&mut nonce);
         let id = self.ids.approval();
@@ -181,7 +186,7 @@ impl Broker {
             capability,
             capability_version,
             request_digest,
-            expires_at: SystemTime::now() + ttl,
+            expires_at,
             nonce,
             decided_by,
         };
@@ -189,7 +194,7 @@ impl Broker {
             .lock()
             .expect("approvals poisoned")
             .insert(id, approval);
-        id
+        Ok(id)
     }
 
     fn check_approval(
@@ -198,9 +203,9 @@ impl Broker {
         principal: PrincipalId,
         grant: &agent9_grant::Grant,
         digest: &str,
-    ) -> Result<(), BrokerError> {
+    ) -> Result<Option<ApprovalId>, BrokerError> {
         let needed = match descriptor.approval {
-            ApprovalRequirement::Never => return Ok(()),
+            ApprovalRequirement::Never => return Ok(None),
             ApprovalRequirement::Always => true,
             ApprovalRequirement::WhenDestructive => descriptor.effects.potentially_irreversible,
             ApprovalRequirement::WhenCostExceeds => {
@@ -208,20 +213,23 @@ impl Broker {
             }
         };
         if !needed {
-            return Ok(());
+            return Ok(None);
         }
         let grant_chain = grant.grant_chain();
         let approvals = self.approvals.lock().expect("approvals poisoned");
-        let ok = approvals.values().any(|a| {
-            a.principal == principal
-                && a.capability == descriptor.id
-                && a.capability_version == descriptor.version
-                && a.request_digest == digest
-                && a.expires_at > SystemTime::now()
-                && a.grant_chain == grant_chain
-        });
-        if ok {
-            Ok(())
+        let approval = approvals
+            .values()
+            .find(|a| {
+                a.principal == principal
+                    && a.capability == descriptor.id
+                    && a.capability_version == descriptor.version
+                    && a.request_digest == digest
+                    && a.expires_at > SystemTime::now()
+                    && a.grant_chain == grant_chain
+            })
+            .map(|approval| approval.id);
+        if let Some(approval) = approval {
+            Ok(Some(approval))
         } else {
             Err(BrokerError::ApprovalRequired(ApprovalId::new(0)))
         }
@@ -304,13 +312,16 @@ impl Broker {
                 ),
             ));
         }
-        if let Err(e) = self.check_approval(&descriptor, grant.principal(), &grant, &digest) {
-            self.events.append(Event::InvocationDenied {
-                invocation,
-                reason: e.to_string(),
-            });
-            return Err(e);
-        }
+        let approval = match self.check_approval(&descriptor, grant.principal(), &grant, &digest) {
+            Ok(approval) => approval,
+            Err(error) => {
+                self.events.append(Event::InvocationDenied {
+                    invocation,
+                    reason: error.to_string(),
+                });
+                return Err(error);
+            }
+        };
 
         // 3. Grant argument constraints (narrowing schemas on the grant).
         if let Some(schema) = &grant.limits().argument_schema {
@@ -438,6 +449,12 @@ impl Broker {
                 return Err(self.deny(invocation, &error.to_string()));
             }
         };
+        if let Some(approval) = approval {
+            self.events.append(Event::ApprovalGranted {
+                invocation,
+                approval,
+            });
+        }
         self.events
             .append(Event::InvocationAuthorized { invocation });
 
@@ -689,6 +706,20 @@ pub enum DeriveNamespaceError {
     Namespace(#[from] agent9_namespace::NamespaceError),
 }
 
+fn validate_parent_capability_task(
+    parent_task: TaskId,
+    parent_cap: &Cap,
+) -> Result<(), DeriveNamespaceError> {
+    if parent_cap.task() != parent_task {
+        return Err(agent9_namespace::NamespaceError::TaskMismatch {
+            expected: parent_task,
+            actual: parent_cap.task(),
+        }
+        .into());
+    }
+    Ok(())
+}
+
 /// Control-plane helpers: issuance and delegation with event logging.
 pub struct ControlPlane<'a> {
     broker: &'a Broker,
@@ -761,6 +792,7 @@ impl<'a> ControlPlane<'a> {
                         .ok_or_else(|| DeriveNamespaceError::MissingMount(selected.path.clone()))?;
                     builder = match mount {
                         agent9_namespace::Mount::Capability(parent_cap) => {
+                            validate_parent_capability_task(parent.task(), parent_cap)?;
                             let (registered_cap, target) = self
                                 .broker
                                 .registry
@@ -944,6 +976,39 @@ mod tests {
         original.await.unwrap().unwrap();
         let replay = b.invoke(&token, TaskId::new(1), args).await.unwrap();
         assert_eq!(replay.value["source"], "blocking");
+    }
+
+    #[test]
+    fn derivation_rejects_inconsistent_parent_capability() {
+        let b = Broker::new(EventLog::new(), ArtifactStore::new());
+        let grant = ControlPlane::new(&b).issue_grant(
+            PrincipalId::new(1),
+            agent9_types::Rights::INVOKE,
+            agent9_types::GrantLimits {
+                expires_at: SystemTime::now() + Duration::from_secs(60),
+                max_calls: None,
+                max_cost: None,
+                max_delegation_depth: 0,
+                argument_schema: None,
+                scopes: vec![],
+            },
+        );
+        let cap = Cap::new(agent9_types::TargetId::new(1), grant, TaskId::new(1));
+
+        let error = validate_parent_capability_task(TaskId::new(2), &cap).unwrap_err();
+        assert_eq!(
+            error,
+            DeriveNamespaceError::Namespace(agent9_namespace::NamespaceError::TaskMismatch {
+                expected: TaskId::new(2),
+                actual: TaskId::new(1),
+            })
+        );
+        assert!(
+            !b.events()
+                .entries()
+                .iter()
+                .any(|entry| matches!(entry.event, Event::GrantDelegated { .. }))
+        );
     }
 
     #[test]

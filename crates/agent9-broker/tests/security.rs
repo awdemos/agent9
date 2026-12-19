@@ -627,15 +627,17 @@ async fn approvals_cannot_be_replayed_with_altered_arguments() {
     assert!(matches!(err, BrokerError::ApprovalRequired(_)), "{err}");
 
     // Approve the *staging* request specifically.
-    let id = b.grant_approval(
-        g.principal(),
-        vec![g.id()],
-        capability,
-        "0.1.0".into(),
-        digest.clone(),
-        Duration::from_secs(60),
-        PrincipalId::new(99),
-    );
+    let id = b
+        .grant_approval(
+            g.principal(),
+            vec![g.id()],
+            capability,
+            "0.1.0".into(),
+            digest.clone(),
+            Duration::from_secs(60),
+            PrincipalId::new(99),
+        )
+        .unwrap();
     assert!(id.get() > 0);
 
     // Same approved request: allowed.
@@ -654,6 +656,61 @@ async fn approvals_cannot_be_replayed_with_altered_arguments() {
         .await
         .unwrap_err();
     assert!(matches!(err, BrokerError::ApprovalRequired(_)), "{err}");
+}
+
+#[tokio::test]
+async fn excessive_approval_ttl_does_not_insert_or_block_valid_approval() {
+    let b = broker();
+    let cp = ControlPlane::new(&b);
+    let capability = b.ids().capability();
+    let provider = Arc::new(CountingProvider::new(
+        capability,
+        "approval-ttl",
+        agent9_types::ApprovalRequirement::Always,
+        agent9_types::IdempotencySemantics::None,
+    ));
+    let calls = provider.calls.clone();
+    let target = b.register(provider);
+    let grant = root_grant(&b, Rights::INVOKE);
+    let cap = cp.issue_cap(target, grant.clone(), TaskId::new(1));
+    let args = serde_json::json!({"request": "approval-ttl"});
+    let digest = Broker::request_digest(capability, "0.1.0", &args);
+
+    let excessive = b.grant_approval(
+        grant.principal(),
+        vec![grant.id()],
+        capability,
+        "0.1.0".into(),
+        digest.clone(),
+        Duration::MAX,
+        PrincipalId::new(99),
+    );
+    assert_eq!(excessive, Err(BrokerError::InvalidApprovalExpiry));
+    let denied = b
+        .invoke(cap.token_bytes(), TaskId::new(1), args.clone())
+        .await
+        .unwrap_err();
+    assert!(matches!(denied, BrokerError::ApprovalRequired(_)));
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    let approval = b
+        .grant_approval(
+            grant.principal(),
+            vec![grant.id()],
+            capability,
+            "0.1.0".into(),
+            digest,
+            Duration::from_secs(60),
+            PrincipalId::new(99),
+        )
+        .unwrap();
+    assert!(approval.get() > 0);
+    let output = b
+        .invoke(cap.token_bytes(), TaskId::new(1), args)
+        .await
+        .unwrap();
+    assert_eq!(output.value["source"], "approval-ttl");
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
@@ -692,7 +749,8 @@ async fn approval_does_not_cross_capabilities() {
         Broker::request_digest(capability_a, "0.1.0", &args),
         Duration::from_secs(60),
         PrincipalId::new(99),
-    );
+    )
+    .unwrap();
     let out_a = b
         .invoke(cap_a.token_bytes(), task, args.clone())
         .await
@@ -715,10 +773,88 @@ async fn approval_does_not_cross_capabilities() {
         Broker::request_digest(capability_b, "0.1.0", &args),
         Duration::from_secs(60),
         PrincipalId::new(99),
-    );
+    )
+    .unwrap();
     let out_b = b.invoke(cap_b.token_bytes(), task, args).await.unwrap();
     assert_eq!(out_b.value["source"], "approval-b");
     assert_eq!(calls_b.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn approval_granted_records_selected_approval_once() {
+    let b = broker();
+    let cp = ControlPlane::new(&b);
+    let capability = b.ids().capability();
+    let provider = Arc::new(CountingProvider::new(
+        capability,
+        "approval-provenance",
+        agent9_types::ApprovalRequirement::Always,
+        agent9_types::IdempotencySemantics::None,
+    ));
+    let target = b.register(provider);
+    let grant = root_grant(&b, Rights::INVOKE);
+    let cap = cp.issue_cap(target, grant.clone(), TaskId::new(1));
+    let args = serde_json::json!({"request": "approval-provenance"});
+    let digest = Broker::request_digest(capability, "0.1.0", &args);
+    let first = b
+        .grant_approval(
+            grant.principal(),
+            vec![grant.id()],
+            capability,
+            "0.1.0".into(),
+            digest.clone(),
+            Duration::from_secs(60),
+            PrincipalId::new(99),
+        )
+        .unwrap();
+    let second = b
+        .grant_approval(
+            grant.principal(),
+            vec![grant.id()],
+            capability,
+            "0.1.0".into(),
+            digest,
+            Duration::from_secs(60),
+            PrincipalId::new(100),
+        )
+        .unwrap();
+    assert_ne!(first, second);
+
+    let event_start = b.events().len();
+    b.invoke(cap.token_bytes(), TaskId::new(1), args)
+        .await
+        .unwrap();
+    let entries = b.events().entries();
+    let requested = entries[event_start..]
+        .iter()
+        .find_map(|entry| match &entry.event {
+            Event::CapabilityRequested { invocation, .. } => Some(*invocation),
+            _ => None,
+        })
+        .expect("approved invocation has a request event");
+    let granted: Vec<_> = entries
+        .iter()
+        .enumerate()
+        .filter_map(|(index, entry)| match &entry.event {
+            Event::ApprovalGranted {
+                invocation,
+                approval,
+            } if *invocation == requested => Some((index, *approval)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(granted.len(), 1);
+    assert!(granted[0].1 == first || granted[0].1 == second);
+    let authorized = entries
+        .iter()
+        .position(|entry| {
+            matches!(
+                &entry.event,
+                Event::InvocationAuthorized { invocation } if *invocation == requested
+            )
+        })
+        .expect("approved invocation is authorized");
+    assert_eq!(granted[0].0 + 1, authorized);
 }
 
 /// 5. Concurrent calls cannot overspend: budget reservation is atomic.
@@ -1476,7 +1612,8 @@ async fn idempotency_key_replays_outcome() {
         digest,
         Duration::from_secs(60),
         PrincipalId::new(99),
-    );
+    )
+    .unwrap();
     let first = b
         .invoke(cap.token_bytes(), task, args.clone())
         .await
@@ -1837,15 +1974,17 @@ async fn parent_approval_does_not_authorize_child() {
         "idempotency_key": "exact-chain"
     });
 
-    let approval = b.grant_approval(
-        parent.principal(),
-        vec![parent.id()],
-        capability,
-        "0.1.0".into(),
-        Broker::request_digest(capability, "0.1.0", &staging),
-        Duration::from_secs(60),
-        PrincipalId::new(99),
-    );
+    let approval = b
+        .grant_approval(
+            parent.principal(),
+            vec![parent.id()],
+            capability,
+            "0.1.0".into(),
+            Broker::request_digest(capability, "0.1.0", &staging),
+            Duration::from_secs(60),
+            PrincipalId::new(99),
+        )
+        .unwrap();
     assert!(approval.get() > 0);
     let err = b
         .invoke(child_cap.token_bytes(), task, staging.clone())
@@ -1861,7 +2000,8 @@ async fn parent_approval_does_not_authorize_child() {
         Broker::request_digest(capability, "0.1.0", &staging),
         Duration::from_secs(60),
         PrincipalId::new(99),
-    );
+    )
+    .unwrap();
     let out = b
         .invoke(child_cap.token_bytes(), task, staging)
         .await
