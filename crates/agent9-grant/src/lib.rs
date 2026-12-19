@@ -1018,6 +1018,8 @@ mod tests {
     fn supported_json_instances() -> impl Strategy<Value = Value> {
         prop::sample::select(vec![
             json!(null),
+            json!({}),
+            json!([]),
             json!(true),
             json!(42),
             json!("staging"),
