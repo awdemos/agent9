@@ -133,7 +133,15 @@ impl EventLog {
         let mut entries = store
             .entries(Namespace::Events)?
             .into_iter()
-            .map(|(_, value)| serde_json::from_slice::<LoggedEvent>(&value))
+            .map(|(key, value)| -> Result<LoggedEvent, EventError> {
+                let entry = serde_json::from_slice::<LoggedEvent>(&value)?;
+                if key != entry.seq.to_be_bytes() {
+                    return Err(
+                        StoreError::InvalidRecord("event sequence key mismatch".into()).into(),
+                    );
+                }
+                Ok(entry)
+            })
             .collect::<Result<Vec<_>, _>>()?;
         entries.sort_by_key(|entry| entry.seq);
         let head = entries.last().map_or([0; 32], |entry| entry.hash);
@@ -258,6 +266,9 @@ impl ArtifactStore {
             let digest = blake3::hash(&record.bytes).to_hex().to_string();
             if record.digest != digest {
                 return Err(StoreError::InvalidRecord("artifact digest mismatch".into()).into());
+            }
+            if digest_index.contains_key(&record.digest) {
+                return Err(StoreError::InvalidRecord("duplicate artifact digest".into()).into());
             }
             digest_index.insert(record.digest, record.id);
             inner.insert(record.id, record.bytes);
