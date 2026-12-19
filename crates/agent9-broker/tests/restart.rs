@@ -942,7 +942,7 @@ fn rebind_rejects_idempotency_and_approval_changes() {
     remove_database(&path);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancellation_during_started_commit_prevents_provider_execution() {
     let path = database_path("started-cancellation");
     let sqlite = SqliteStore::open(&path).unwrap();
