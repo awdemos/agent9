@@ -114,9 +114,38 @@ impl fmt::Display for ResourcePattern {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
 
     fn p(s: &str) -> ResourcePattern {
         ResourcePattern::parse(s).unwrap()
+    }
+
+    fn resource_segment() -> impl Strategy<Value = String> {
+        prop_oneof!["[a-z]{1,4}", Just("*".to_string()), Just("**".to_string())]
+    }
+
+    fn resource_pattern() -> impl Strategy<Value = ResourcePattern> {
+        prop::collection::vec(resource_segment(), 1..5).prop_map(|segments| {
+            ResourcePattern::parse(&format!("/{}", segments.join("/"))).unwrap()
+        })
+    }
+
+    fn concrete_resource_path() -> impl Strategy<Value = String> {
+        prop::collection::vec("[a-z]{1,4}", 1..5)
+            .prop_map(|segments| format!("/{}", segments.join("/")))
+    }
+
+    proptest! {
+        #[test]
+        fn covered_scopes_never_broaden_paths(
+            parent in resource_pattern(),
+            child in resource_pattern(),
+            path in concrete_resource_path(),
+        ) {
+            if parent.covers(&child) {
+                prop_assert!(!child.matches(&path) || parent.matches(&path));
+            }
+        }
     }
 
     #[test]
@@ -133,6 +162,27 @@ mod tests {
     fn glob_is_segment_boundaried() {
         assert!(!p("/repo/*").matches("/repo/a/b"));
         assert!(p("/*/x").matches("/repo/x"));
+    }
+
+    #[test]
+    fn embedded_glob_coverage_preserves_path_implication() {
+        let parent = p("/repo/a*");
+        let child = p("/repo/ab");
+        let path = "/repo/ab";
+        assert!(parent.covers(&child));
+        assert!(child.matches(path));
+        assert!(parent.matches(path));
+        assert!(!child.matches(path) || parent.matches(path));
+    }
+
+    #[test]
+    fn literal_parent_mismatch_rejects_coverage() {
+        let parent = p("/repo/ac");
+        let child = p("/repo/a*");
+        let path = "/repo/ab";
+        assert!(child.matches(path));
+        assert!(!parent.matches(path));
+        assert!(!parent.covers(&child));
     }
 
     #[test]

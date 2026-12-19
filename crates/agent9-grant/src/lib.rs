@@ -1,10 +1,15 @@
-//! Grants, attenuation, cascading revocation, and atomic budgets
-//! (DESIGN.md sections 2 and 4).
+//! Grants, attenuation, cascading revocation, and store-first atomic budgets.
 //!
-//! A grant is the unit of authority. Children may only narrow: rights,
-//! expiry, argument constraints, scopes, budget, delegation depth.
-//! Revocation cascades down the grant tree independently of namespaces —
-//! unmounting removes a name, revocation removes authority.
+//! A grant is the unit of authority. Children may only narrow rights, expiry,
+//! argument constraints, scopes, budget, and delegation depth. Reservation and
+//! settlement commit exact ancestor snapshots before publishing counters.
+//! Revocation shares their budget locks and commits before publishing
+//! revocation and cancellation. Revocation cascades independently of
+//! namespaces: unmounting removes a name, revocation removes authority.
+
+mod snapshot;
+
+pub use snapshot::{GrantRestoreError, GrantSnapshot};
 
 use agent9_types::{GrantId, GrantLimits, Money, PrincipalId, ResourcePattern, Rights};
 use schemars::Schema;
@@ -49,6 +54,14 @@ pub enum GrantCheckError {
     MissingRight,
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum GrantTransactionError {
+    #[error(transparent)]
+    Check(#[from] GrantCheckError),
+    #[error(transparent)]
+    Store(#[from] agent9_store::StoreError),
+}
+
 struct GrantState {
     revoked: AtomicBool,
     calls_used: AtomicU64,
@@ -91,6 +104,43 @@ pub struct Grant {
     /// Strong-enough links for cascading revocation. Weak so the tree does
     /// not leak children that were dropped. Arc so `Grant` stays Clone.
     children: Arc<Mutex<Vec<Weak<Grant>>>>,
+    tree_lock: Arc<Mutex<()>>,
+}
+
+#[derive(Debug)]
+pub struct PendingGrant {
+    parent: Arc<Grant>,
+    grant: Arc<Grant>,
+}
+
+impl PendingGrant {
+    pub fn snapshot(&self) -> GrantSnapshot {
+        self.grant.snapshot()
+    }
+
+    /// Link the prepared child without introducing another fallible step.
+    /// A concurrently revoked parent produces a linked, revoked, and cancelled
+    /// child. An expired parent still links the child, whose attenuated expiry
+    /// rejects later invocation.
+    pub fn commit(self) -> Arc<Grant> {
+        let revoked = {
+            let _guard = self
+                .parent
+                .tree_lock
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            self.parent
+                .children
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .push(Arc::downgrade(&self.grant));
+            self.parent.is_revoked()
+        };
+        if revoked {
+            self.grant.revoke();
+        }
+        self.grant
+    }
 }
 
 impl std::fmt::Debug for Grant {
@@ -156,6 +206,7 @@ impl Grant {
                 cancel: CancellationToken::new(),
             }),
             children: Arc::new(Mutex::new(Vec::new())),
+            tree_lock: Arc::new(Mutex::new(())),
         })
     }
 
@@ -217,8 +268,7 @@ impl Grant {
         self.limits.expires_at <= SystemTime::now()
     }
 
-    /// Check invoke-time conditions without consuming budget.
-    pub fn check_invoke(&self) -> Result<(), GrantCheckError> {
+    pub fn check_authority(&self) -> Result<(), GrantCheckError> {
         if self.is_revoked() {
             return Err(GrantCheckError::Revoked);
         }
@@ -228,6 +278,12 @@ impl Grant {
         if !self.rights.contains(Rights::INVOKE) {
             return Err(GrantCheckError::MissingRight);
         }
+        Ok(())
+    }
+
+    /// Check invoke-time conditions without consuming budget.
+    pub fn check_invoke(&self) -> Result<(), GrantCheckError> {
+        self.check_authority()?;
         if self.remaining_calls() == Some(0) {
             return Err(GrantCheckError::CallsExhausted);
         }
@@ -238,48 +294,89 @@ impl Grant {
     }
 
     /// Reserve a call and estimated cost at this grant and every ancestor.
-    /// Ancestors are reserved root first, and a local failure releases the
-    /// ancestor estimates. Dropping the reservation leaves estimates charged.
+    /// Dropping the reservation leaves estimates charged.
     pub fn reserve(&self, estimated_cost: Money) -> Result<Reservation, GrantCheckError> {
-        self.check_invoke()?;
-        let parent = match &self.parent {
-            Some(parent) => Some(Box::new(parent.reserve(estimated_cost)?)),
-            None => None,
-        };
-        match self.reserve_local(estimated_cost) {
-            Ok(()) => Ok(Reservation {
-                grant: self.clone(),
-                estimated: estimated_cost,
-                parent,
-            }),
-            Err(error) => {
-                if let Some(parent) = parent {
-                    parent.release();
-                }
-                Err(error)
+        match self.reserve_with(estimated_cost, |_| Ok(())) {
+            Ok(reservation) => Ok(reservation),
+            Err(GrantTransactionError::Check(error)) => Err(error),
+            Err(GrantTransactionError::Store(error)) => {
+                panic!("in-memory reservation failed: {error}")
             }
         }
     }
 
-    fn reserve_local(&self, estimated_cost: Money) -> Result<(), GrantCheckError> {
-        let _guard = self
-            .state
-            .budget_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        self.check_invoke()?;
-        if let Some(remaining) = self.remaining_cost()
-            && estimated_cost.micros > remaining.micros
-        {
-            return Err(GrantCheckError::CostExhausted);
+    /// Reserves exact ancestor snapshots and commits before publishing them.
+    ///
+    /// # Errors
+    ///
+    /// Returns an authority, budget, arithmetic, or commit error without
+    /// changing any in-memory counter in the chain.
+    pub fn reserve_with(
+        &self,
+        estimated_cost: Money,
+        commit: impl FnOnce(&[GrantSnapshot]) -> Result<(), agent9_store::StoreError>,
+    ) -> Result<Reservation, GrantTransactionError> {
+        let chain = self.chain_root_to_leaf();
+        let mut guards = Vec::with_capacity(chain.len());
+        for grant in &chain {
+            guards.push(
+                grant
+                    .state
+                    .budget_lock
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner()),
+            );
         }
-        let spent = self.state.cost_spent_micros.load(Ordering::Acquire);
-        let Some(total) = spent.checked_add(estimated_cost.micros) else {
-            return Err(GrantCheckError::CostExhausted);
-        };
-        self.state.calls_used.fetch_add(1, Ordering::AcqRel);
-        self.state.cost_spent_micros.store(total, Ordering::Release);
-        Ok(())
+
+        let mut planned = Vec::with_capacity(chain.len());
+        for grant in &chain {
+            grant.check_invoke()?;
+            if let Some(remaining) = grant.remaining_cost()
+                && estimated_cost.micros > remaining.micros
+            {
+                return Err(GrantCheckError::CostExhausted.into());
+            }
+            let mut snapshot = grant.snapshot();
+            snapshot.calls_used = snapshot
+                .calls_used
+                .checked_add(1)
+                .ok_or(GrantCheckError::CallsExhausted)?;
+            snapshot.cost_spent.micros = snapshot
+                .cost_spent
+                .micros
+                .checked_add(estimated_cost.micros)
+                .ok_or(GrantCheckError::CostExhausted)?;
+            planned.push(snapshot);
+        }
+
+        commit(&planned)?;
+        for (grant, snapshot) in chain.iter().zip(&planned) {
+            grant
+                .state
+                .calls_used
+                .store(snapshot.calls_used, Ordering::Release);
+            grant
+                .state
+                .cost_spent_micros
+                .store(snapshot.cost_spent.micros, Ordering::Release);
+        }
+        drop(guards);
+
+        Ok(Reservation {
+            grants: chain,
+            estimated: estimated_cost,
+        })
+    }
+
+    fn chain_root_to_leaf(&self) -> Vec<Grant> {
+        let mut chain = vec![self.clone()];
+        let mut current = self;
+        while let Some(parent) = &current.parent {
+            chain.push((**parent).clone());
+            current = parent;
+        }
+        chain.reverse();
+        chain
     }
 
     /// Derive a strictly-narrower child grant. Enforces every attenuation
@@ -289,6 +386,17 @@ impl Grant {
         id: GrantId,
         req: DelegationRequest,
     ) -> Result<Arc<Grant>, AttenuationError> {
+        Ok(self.prepare_delegate(id, req)?.commit())
+    }
+
+    /// Validate and construct a child without linking it to the parent.
+    /// Finalization links every prepared child and propagates concurrent
+    /// revocation instead of returning a new attenuation error.
+    pub fn prepare_delegate(
+        self: &Arc<Self>,
+        id: GrantId,
+        req: DelegationRequest,
+    ) -> Result<PendingGrant, AttenuationError> {
         if !self.rights.contains(Rights::DELEGATE) {
             return Err(AttenuationError::NoDelegateRight);
         }
@@ -363,31 +471,37 @@ impl Grant {
                 cancel: CancellationToken::new(),
             }),
             children: Arc::new(Mutex::new(Vec::new())),
+            tree_lock: self.tree_lock.clone(),
         });
-        let mut children = self.children.lock().unwrap_or_else(|e| e.into_inner());
-        if self.is_revoked() {
-            return Err(AttenuationError::ParentRevoked);
-        }
-        if self.is_expired() {
-            return Err(AttenuationError::ParentExpired);
-        }
-        children.push(Arc::downgrade(&child));
-        drop(children);
-        Ok(child)
+        Ok(PendingGrant {
+            parent: self.clone(),
+            grant: child,
+        })
+    }
+
+    pub fn child_link_count(&self) -> usize {
+        self.children
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .len()
     }
 
     /// Return this grant's ID and the IDs of its live descendants.
     pub fn revocation_tree(&self) -> Vec<GrantId> {
+        self.live_tree().iter().map(|grant| grant.id()).collect()
+    }
+
+    fn live_tree(&self) -> Vec<Grant> {
         let mut tree = Vec::new();
-        self.collect_revocation_tree(&mut VisitedGrants::default(), &mut tree);
+        self.collect_live_tree(&mut VisitedGrants::default(), &mut tree);
         tree
     }
 
-    fn collect_revocation_tree(&self, visited: &mut VisitedGrants, tree: &mut Vec<GrantId>) {
+    fn collect_live_tree(&self, visited: &mut VisitedGrants, tree: &mut Vec<Grant>) {
         if !visited.insert(&self.state) {
             return;
         }
-        tree.push(self.id);
+        tree.push(self.clone());
         let children = self
             .children
             .lock()
@@ -397,7 +511,7 @@ impl Grant {
             if let Some(child) = weak.upgrade()
                 && !child.is_revoked()
             {
-                child.collect_revocation_tree(visited, tree);
+                child.collect_live_tree(visited, tree);
             }
         }
     }
@@ -405,25 +519,136 @@ impl Grant {
     /// Revoke this grant and, recursively, every live descendant. Cancels
     /// in-flight work through each grant's cancellation token.
     pub fn revoke(&self) {
-        self.revoke_recursive(&mut VisitedGrants::default());
+        if let Err(error) = self.revoke_with(|_| Ok(())) {
+            panic!("in-memory revocation failed: {error}");
+        }
     }
 
-    fn revoke_recursive(&self, visited: &mut VisitedGrants) {
-        if !visited.insert(&self.state) {
-            return;
-        }
-        self.state.revoked.store(true, Ordering::Release);
-        self.state.cancel.cancel();
-        let children = self
-            .children
+    /// Commits exact tree snapshots before publishing revocation and cancellation.
+    ///
+    /// # Errors
+    ///
+    /// Returns the commit error without changing in-memory revocation, counters,
+    /// or cancellation.
+    pub fn revoke_with(
+        &self,
+        commit: impl FnOnce(&[GrantSnapshot]) -> Result<(), agent9_store::StoreError>,
+    ) -> Result<(), agent9_store::StoreError> {
+        let _tree_guard = self
+            .tree_lock
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        for weak in children {
-            if let Some(child) = weak.upgrade() {
-                child.revoke_recursive(visited);
-            }
+            .unwrap_or_else(|error| error.into_inner());
+        let tree = self.live_tree();
+        let mut guards = Vec::with_capacity(tree.len());
+        for grant in &tree {
+            guards.push(
+                grant
+                    .state
+                    .budget_lock
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner()),
+            );
         }
+        let planned: Vec<_> = tree
+            .iter()
+            .map(|grant| {
+                let mut snapshot = grant.snapshot();
+                snapshot.revoked = true;
+                snapshot
+            })
+            .collect();
+
+        commit(&planned)?;
+        for (grant, snapshot) in tree.iter().zip(&planned) {
+            grant.state.revoked.store(true, Ordering::Release);
+            grant
+                .state
+                .calls_used
+                .store(snapshot.calls_used, Ordering::Release);
+            grant
+                .state
+                .cost_spent_micros
+                .store(snapshot.cost_spent.micros, Ordering::Release);
+            grant
+                .state
+                .cost_overflowed
+                .store(snapshot.cost_overflowed, Ordering::Release);
+            grant.state.cancel.cancel();
+        }
+        drop(guards);
+        Ok(())
+    }
+
+    /// Commits deterministic snapshots for multiple live grant trees before
+    /// publishing revocation and cancellation across every tree.
+    ///
+    /// Tree locks are deduplicated and acquired in tree-identity order, while
+    /// snapshots and budget locks follow depth and grant ID order. A failed
+    /// commit leaves every grant unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns the commit error without changing in-memory revocation, counters,
+    /// or cancellation.
+    pub fn revoke_many_with(
+        grants: &[Arc<Grant>],
+        commit: impl FnOnce(&[GrantSnapshot]) -> Result<(), agent9_store::StoreError>,
+    ) -> Result<(), agent9_store::StoreError> {
+        let mut roots = grants.to_vec();
+        roots.sort_by_key(|grant| (grant.depth, grant.id));
+        let mut tree_locks: Vec<_> = roots.iter().map(|grant| grant.tree_lock.clone()).collect();
+        tree_locks.sort_by_key(Arc::as_ptr);
+        tree_locks.dedup_by(|left, right| Arc::ptr_eq(left, right));
+        let tree_guards: Vec<_> = tree_locks
+            .iter()
+            .map(|tree_lock| tree_lock.lock().unwrap_or_else(|error| error.into_inner()))
+            .collect();
+
+        let mut tree = Vec::new();
+        let mut visited = VisitedGrants::default();
+        for grant in &roots {
+            grant.collect_live_tree(&mut visited, &mut tree);
+        }
+        tree.sort_by_key(|grant| (grant.depth, grant.id));
+        let mut guards = Vec::with_capacity(tree.len());
+        for grant in &tree {
+            guards.push(
+                grant
+                    .state
+                    .budget_lock
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner()),
+            );
+        }
+        let planned: Vec<_> = tree
+            .iter()
+            .map(|grant| {
+                let mut snapshot = grant.snapshot();
+                snapshot.revoked = true;
+                snapshot
+            })
+            .collect();
+
+        commit(&planned)?;
+        for (grant, snapshot) in tree.iter().zip(&planned) {
+            grant.state.revoked.store(true, Ordering::Release);
+            grant
+                .state
+                .calls_used
+                .store(snapshot.calls_used, Ordering::Release);
+            grant
+                .state
+                .cost_spent_micros
+                .store(snapshot.cost_spent.micros, Ordering::Release);
+            grant
+                .state
+                .cost_overflowed
+                .store(snapshot.cost_overflowed, Ordering::Release);
+            grant.state.cancel.cancel();
+        }
+        drop(guards);
+        drop(tree_guards);
+        Ok(())
     }
 }
 
@@ -431,64 +656,99 @@ impl Grant {
 /// actual cost at every level; `release` refunds every estimate. Consumed
 /// call attempts are never refunded.
 pub struct Reservation {
-    grant: Grant,
+    grants: Vec<Grant>,
     estimated: Money,
-    parent: Option<Box<Reservation>>,
 }
 
 impl Reservation {
     pub fn grant(&self) -> &Grant {
-        &self.grant
+        self.grants.last().expect("reservation has a leaf grant")
     }
 
     pub fn settle(self, actual: Money) {
-        let Reservation {
-            grant,
-            estimated,
-            parent,
-        } = self;
-        adjust_cost(&grant, estimated, actual);
-        if let Some(parent) = parent {
-            parent.settle(actual);
+        match self.settle_with(actual, |_| Ok(())) {
+            Ok(()) => {}
+            Err(GrantTransactionError::Check(error)) => {
+                panic!("in-memory settlement failed: {error}")
+            }
+            Err(GrantTransactionError::Store(error)) => {
+                panic!("in-memory settlement failed: {error}")
+            }
         }
+    }
+
+    /// Commits the estimate-to-actual adjustment before publishing counters.
+    ///
+    /// # Errors
+    ///
+    /// Returns a commit error and preserves the previously published estimates
+    /// and overflow state.
+    pub fn settle_with(
+        self,
+        actual: Money,
+        commit: impl FnOnce(&[GrantSnapshot]) -> Result<(), agent9_store::StoreError>,
+    ) -> Result<(), GrantTransactionError> {
+        let mut guards = Vec::with_capacity(self.grants.len());
+        for grant in &self.grants {
+            guards.push(
+                grant
+                    .state
+                    .budget_lock
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner()),
+            );
+        }
+        let planned: Vec<_> = self
+            .grants
+            .iter()
+            .map(|grant| adjusted_snapshot(grant, self.estimated, actual))
+            .collect();
+
+        commit(&planned)?;
+        for (grant, snapshot) in self.grants.iter().zip(&planned) {
+            grant
+                .state
+                .cost_spent_micros
+                .store(snapshot.cost_spent.micros, Ordering::Release);
+            grant
+                .state
+                .cost_overflowed
+                .store(snapshot.cost_overflowed, Ordering::Release);
+        }
+        drop(guards);
+        Ok(())
     }
 
     pub fn release(self) {
-        let Reservation {
-            grant,
-            estimated,
-            parent,
-        } = self;
-        adjust_cost(&grant, estimated, Money::ZERO);
-        if let Some(parent) = parent {
-            parent.release();
-        }
+        self.settle(Money::ZERO);
+    }
+
+    /// Releases estimated cost without refunding the consumed call attempt.
+    ///
+    /// # Errors
+    ///
+    /// Returns a commit error and preserves the published estimates.
+    pub fn release_with(
+        self,
+        commit: impl FnOnce(&[GrantSnapshot]) -> Result<(), agent9_store::StoreError>,
+    ) -> Result<(), GrantTransactionError> {
+        self.settle_with(Money::ZERO, commit)
     }
 }
 
-fn adjust_cost(grant: &Grant, estimated: Money, actual: Money) {
-    let _guard = grant
-        .state
-        .budget_lock
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    if grant.state.cost_overflowed.load(Ordering::Acquire) {
-        return;
+fn adjusted_snapshot(grant: &Grant, estimated: Money, actual: Money) -> GrantSnapshot {
+    let mut snapshot = grant.snapshot();
+    if snapshot.cost_overflowed {
+        return snapshot;
     }
-    let spent = grant.state.cost_spent_micros.load(Ordering::Acquire);
-    let unreserved = spent.saturating_sub(estimated.micros);
+    let unreserved = snapshot.cost_spent.micros.saturating_sub(estimated.micros);
     if let Some(total) = unreserved.checked_add(actual.micros) {
-        grant
-            .state
-            .cost_spent_micros
-            .store(total, Ordering::Release);
+        snapshot.cost_spent.micros = total;
     } else {
-        grant
-            .state
-            .cost_spent_micros
-            .store(u64::MAX, Ordering::Release);
-        grant.state.cost_overflowed.store(true, Ordering::Release);
+        snapshot.cost_spent.micros = u64::MAX;
+        snapshot.cost_overflowed = true;
     }
+    snapshot
 }
 
 /// Conservative argument-schema narrowing check:
@@ -725,6 +985,8 @@ pub fn in_seconds(secs: u64) -> SystemTime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
+    use serde_json::{Value, json};
 
     fn limits(calls: Option<u64>, cost: Option<Money>, depth: u8) -> GrantLimits {
         GrantLimits {
@@ -753,6 +1015,308 @@ mod tests {
             expires_at: in_seconds(60),
             ..Default::default()
         }
+    }
+
+    #[derive(Clone, Debug)]
+    struct SchemaPair {
+        parent: schemars::Schema,
+        child: schemars::Schema,
+        should_delegate: bool,
+    }
+
+    fn schema_pair(parent: Value, child: Value, should_delegate: bool) -> SchemaPair {
+        SchemaPair {
+            parent: serde_json::from_value(parent).unwrap(),
+            child: serde_json::from_value(child).unwrap(),
+            should_delegate,
+        }
+    }
+
+    fn supported_schema_pairs() -> impl Strategy<Value = SchemaPair> {
+        let exact_object = json!({
+            "type": "object",
+            "additionalProperties": false
+        });
+        let exact_array = json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "array",
+            "items": false
+        });
+        let exact_local_reference = json!({
+            "$defs": {"text": {"type": "string"}},
+            "$ref": "#/$defs/text"
+        });
+        prop::sample::select(vec![
+            schema_pair(json!(true), json!(false), true),
+            schema_pair(json!(false), json!(true), false),
+            schema_pair(
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "environment": {
+                            "type": "string",
+                            "enum": ["staging", "production"]
+                        }
+                    },
+                    "required": ["environment"]
+                }),
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "environment": {"type": "string", "const": "staging"}
+                    },
+                    "required": ["environment"]
+                }),
+                true,
+            ),
+            schema_pair(
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "environment": {"type": "string", "enum": ["staging"]}
+                    },
+                    "required": ["environment"]
+                }),
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "environment": {"type": "string", "const": "production"}
+                    },
+                    "required": ["environment"]
+                }),
+                false,
+            ),
+            schema_pair(
+                exact_object.clone(),
+                json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "patternProperties": {".*": true}
+                }),
+                false,
+            ),
+            schema_pair(exact_object.clone(), exact_object, true),
+            schema_pair(
+                exact_array.clone(),
+                json!({
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "type": "array",
+                    "items": false,
+                    "prefixItems": [true]
+                }),
+                false,
+            ),
+            schema_pair(exact_array.clone(), exact_array, true),
+            schema_pair(exact_local_reference.clone(), exact_local_reference, true),
+        ])
+    }
+
+    fn supported_json_instances() -> impl Strategy<Value = Value> {
+        prop::sample::select(vec![
+            json!(null),
+            json!({}),
+            json!([]),
+            json!(true),
+            json!(42),
+            json!("staging"),
+            json!(["safe", "unexpected"]),
+            json!([42]),
+            json!({"environment": "staging"}),
+            json!({"environment": "production"}),
+            json!({"environment": "staging", "privileged": true}),
+        ])
+    }
+
+    proptest! {
+        #[test]
+        fn accepted_schema_narrowing_never_broadens_instances(
+            pair in supported_schema_pairs(),
+            instance in supported_json_instances(),
+        ) {
+            let parent = Grant::issue(
+                GrantId::new(1), PrincipalId::new(1), Rights::INVOKE | Rights::DELEGATE,
+                GrantLimits {
+                    expires_at: in_seconds(3600),
+                    max_calls: None,
+                    max_cost: None,
+                    max_delegation_depth: 3,
+                    argument_schema: Some(pair.parent.clone()),
+                    scopes: vec![],
+                },
+            );
+            let child_request = DelegationRequest {
+                principal: PrincipalId::new(2),
+                rights: Rights::INVOKE,
+                expires_at: parent.limits().expires_at,
+                argument_schema: Some(pair.child.clone()),
+                ..Default::default()
+            };
+            let delegation = parent.delegate(GrantId::new(2), child_request);
+            if pair.should_delegate {
+                prop_assert!(
+                    delegation.is_ok(),
+                    "expected schema delegation to succeed: {:?}",
+                    delegation.as_ref().err()
+                );
+            } else {
+                prop_assert!(
+                    matches!(&delegation, Err(AttenuationError::ArgumentSchemaEscalation)),
+                    "expected ArgumentSchemaEscalation, got {:?}",
+                    delegation
+                );
+            }
+            if delegation.is_ok() {
+                let parent_validator = jsonschema::validator_for(pair.parent.as_value()).unwrap();
+                let child_validator = jsonschema::validator_for(pair.child.as_value()).unwrap();
+                prop_assert!(!child_validator.is_valid(&instance) || parent_validator.is_valid(&instance));
+            }
+        }
+
+        #[test]
+        fn reservation_boundaries_are_conservative(first: u64, second: u64) {
+            let grant = Grant::issue(
+                GrantId::new(1),
+                PrincipalId::new(1),
+                Rights::INVOKE,
+                limits(None, None, 0),
+            );
+            let first_reservation = grant.reserve(Money { micros: first }).unwrap();
+            let prior_calls = grant.calls_used();
+            let prior_cost = grant.cost_spent();
+            prop_assert_eq!(prior_calls, 1);
+            prop_assert_eq!(prior_cost, Money { micros: first });
+
+            if let Some(total) = first.checked_add(second) {
+                let second_reservation = grant.reserve(Money { micros: second });
+                prop_assert!(second_reservation.is_ok());
+                prop_assert_eq!(grant.calls_used(), prior_calls + 1);
+                prop_assert_eq!(grant.cost_spent(), Money { micros: total });
+                second_reservation.unwrap().release();
+                prop_assert_eq!(grant.calls_used(), prior_calls + 1);
+                prop_assert_eq!(grant.cost_spent(), prior_cost);
+            } else {
+                let second_reservation = grant.reserve(Money { micros: second });
+                prop_assert!(matches!(
+                    second_reservation,
+                    Err(GrantCheckError::CostExhausted)
+                ));
+                prop_assert_eq!(grant.calls_used(), prior_calls);
+                prop_assert_eq!(grant.cost_spent(), prior_cost);
+            }
+            first_reservation.release();
+            prop_assert_eq!(grant.cost_spent(), Money::ZERO);
+        }
+    }
+
+    #[test]
+    fn snapshots_roundtrip_and_restore_revoked_cancellation() {
+        let parent = root(Rights::INVOKE | Rights::DELEGATE);
+        let child = parent
+            .delegate(GrantId::new(2), req(Rights::INVOKE))
+            .unwrap();
+        child
+            .reserve(Money::from_dollars(1))
+            .unwrap()
+            .settle(Money { micros: 250_000 });
+        let revoked = Grant::issue(
+            GrantId::new(3),
+            PrincipalId::new(3),
+            Rights::INVOKE,
+            limits(None, None, 0),
+        );
+        revoked.revoke();
+
+        let mut snapshots = child.snapshot_chain();
+        snapshots.push(revoked.snapshot());
+        snapshots.reverse();
+        let encoded = serde_json::to_vec(&snapshots).unwrap();
+        let decoded = serde_json::from_slice(&encoded).unwrap();
+        let restored = Grant::restore_snapshots(decoded).unwrap();
+        let restored_parent = restored.get(&parent.id()).unwrap();
+        let restored_child = restored.get(&child.id()).unwrap();
+        let restored_revoked = restored.get(&revoked.id()).unwrap();
+
+        assert_eq!(restored_parent.rights(), parent.rights());
+        assert_eq!(
+            restored_parent.limits().max_calls,
+            parent.limits().max_calls
+        );
+        assert_eq!(restored_child.parent(), Some(parent.id()));
+        assert_eq!(restored_child.depth(), 1);
+        assert_eq!(restored_child.calls_used(), 1);
+        assert_eq!(restored_child.cost_spent(), Money { micros: 250_000 });
+        assert!(restored_revoked.is_revoked());
+        assert!(restored_revoked.cancellation().is_cancelled());
+        restored_parent.revoke();
+        assert!(restored_child.is_revoked());
+        assert!(restored_child.cancellation().is_cancelled());
+    }
+
+    #[test]
+    fn snapshots_reject_duplicate_ids() {
+        let grant = root(Rights::INVOKE);
+        let error = Grant::restore_snapshots(vec![grant.snapshot(), grant.snapshot()]).unwrap_err();
+        assert_eq!(error, GrantRestoreError::DuplicateId(grant.id()));
+    }
+
+    #[test]
+    fn snapshots_reject_missing_parents() {
+        let parent = root(Rights::INVOKE | Rights::DELEGATE);
+        let child = parent
+            .delegate(GrantId::new(2), req(Rights::INVOKE))
+            .unwrap();
+        let error = Grant::restore_snapshots(vec![child.snapshot()]).unwrap_err();
+        assert_eq!(
+            error,
+            GrantRestoreError::MissingParent {
+                grant: child.id(),
+                parent: parent.id(),
+            }
+        );
+    }
+
+    #[test]
+    fn snapshots_reject_invalid_depth() {
+        let grant = root(Rights::INVOKE);
+        let mut snapshot = grant.snapshot();
+        snapshot.depth = 1;
+        let error = Grant::restore_snapshots(vec![snapshot]).unwrap_err();
+        assert_eq!(
+            error,
+            GrantRestoreError::InvalidDepth {
+                grant: grant.id(),
+                expected: 0,
+                actual: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn snapshots_reject_unrepresentable_parent_depth() {
+        let grant = root(Rights::INVOKE);
+        let mut snapshots = vec![grant.snapshot()];
+        for depth in 1..=u8::MAX {
+            let mut snapshot = grant.snapshot();
+            snapshot.id = GrantId::new(u64::from(depth) + 1);
+            snapshot.parent = Some(GrantId::new(u64::from(depth)));
+            snapshot.depth = depth;
+            snapshots.push(snapshot);
+        }
+        let mut child = grant.snapshot();
+        child.id = GrantId::new(257);
+        child.parent = Some(GrantId::new(256));
+        child.depth = u8::MAX;
+        snapshots.push(child);
+
+        let error = Grant::restore_snapshots(snapshots).unwrap_err();
+        assert!(matches!(
+            error,
+            GrantRestoreError::InvalidDepth {
+                grant,
+                expected,
+                actual,
+            } if grant == GrantId::new(257) && expected == 256 && actual == 255
+        ));
     }
 
     #[test]
@@ -891,6 +1455,46 @@ mod tests {
     }
 
     #[test]
+    fn pending_delegation_links_revoked_child_without_new_error() {
+        let parent = root(Rights::INVOKE | Rights::DELEGATE);
+        let pending = parent
+            .prepare_delegate(GrantId::new(2), req(Rights::INVOKE))
+            .unwrap();
+        assert_eq!(parent.child_link_count(), 0);
+
+        parent.revoke();
+        let child = pending.commit();
+        assert!(child.is_revoked());
+        assert!(child.cancellation().is_cancelled());
+        assert_eq!(parent.child_link_count(), 1);
+    }
+
+    #[test]
+    fn pending_delegation_links_child_after_parent_expiry() {
+        let mut parent_limits = limits(None, None, 1);
+        parent_limits.expires_at = SystemTime::now() + Duration::from_millis(50);
+        let parent = Grant::issue(
+            GrantId::new(1),
+            PrincipalId::new(1),
+            Rights::INVOKE | Rights::DELEGATE,
+            parent_limits,
+        );
+        let mut request = req(Rights::INVOKE);
+        request.expires_at = parent.limits().expires_at;
+        let pending = parent.prepare_delegate(GrantId::new(2), request).unwrap();
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(parent.is_expired());
+
+        let child = pending.commit();
+        assert_eq!(child.limits().expires_at, parent.limits().expires_at);
+        assert!(matches!(
+            child.check_invoke(),
+            Err(GrantCheckError::Expired)
+        ));
+        assert_eq!(parent.child_link_count(), 1);
+    }
+
+    #[test]
     fn delegation_racing_revocation_never_returns_live_child() {
         for iteration in 0..1000 {
             let parent = root(Rights::INVOKE | Rights::DELEGATE);
@@ -909,6 +1513,106 @@ mod tests {
                 assert!(child.is_revoked(), "live child at iteration {iteration}");
                 assert!(child.cancellation().is_cancelled());
             }
+        }
+    }
+
+    #[test]
+    fn revoke_many_with_orders_trees_and_preserves_state_on_failure() {
+        let first = Grant::issue(
+            GrantId::new(10),
+            PrincipalId::new(1),
+            Rights::INVOKE | Rights::DELEGATE,
+            limits(None, None, 2),
+        );
+        let child = first
+            .delegate(GrantId::new(11), req(Rights::INVOKE))
+            .unwrap();
+        let second = Grant::issue(
+            GrantId::new(2),
+            PrincipalId::new(2),
+            Rights::INVOKE,
+            limits(None, None, 0),
+        );
+        let grants = vec![first.clone(), second.clone()];
+
+        let error = Grant::revoke_many_with(&grants, |_| {
+            Err(agent9_store::StoreError::InvalidRecord("injected".into()))
+        })
+        .unwrap_err();
+        assert!(matches!(error, agent9_store::StoreError::InvalidRecord(_)));
+        for grant in [&first, &child, &second] {
+            assert!(!grant.is_revoked());
+            assert!(!grant.cancellation().is_cancelled());
+        }
+
+        let planned = std::sync::Mutex::new(Vec::new());
+        Grant::revoke_many_with(&grants, |snapshots| {
+            *planned.lock().unwrap() = snapshots.to_vec();
+            Ok(())
+        })
+        .unwrap();
+        let planned = planned.into_inner().unwrap();
+        let ids: Vec<_> = planned.iter().map(|snapshot| snapshot.id).collect();
+        assert_eq!(
+            ids,
+            vec![GrantId::new(2), GrantId::new(10), GrantId::new(11)]
+        );
+        assert!(planned.iter().all(|snapshot| snapshot.revoked));
+        for grant in [&first, &child, &second] {
+            assert!(grant.is_revoked());
+            assert!(grant.cancellation().is_cancelled());
+        }
+    }
+
+    #[test]
+    fn opposing_tree_representatives_complete_without_deadlock() {
+        for iteration in 0..500 {
+            let a_root = root(Rights::INVOKE | Rights::DELEGATE);
+            let a_child = a_root
+                .delegate(GrantId::new(2), req(Rights::INVOKE))
+                .unwrap();
+            let b_root = Grant::issue(
+                GrantId::new(10),
+                PrincipalId::new(2),
+                Rights::INVOKE | Rights::DELEGATE,
+                limits(None, None, 2),
+            );
+            let b_child = b_root
+                .delegate(GrantId::new(11), req(Rights::INVOKE))
+                .unwrap();
+            let barrier = Arc::new(std::sync::Barrier::new(3));
+            let (result_tx, result_rx) = std::sync::mpsc::channel();
+            let first = {
+                let grants = vec![a_root.clone(), b_child.clone()];
+                let barrier = barrier.clone();
+                let result_tx = result_tx.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    let result = Grant::revoke_many_with(&grants, |_| Ok(()));
+                    result_tx.send(result).unwrap();
+                })
+            };
+            let second = {
+                let grants = vec![b_root.clone(), a_child.clone()];
+                let barrier = barrier.clone();
+                let result_tx = result_tx.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    let result = Grant::revoke_many_with(&grants, |_| Ok(()));
+                    result_tx.send(result).unwrap();
+                })
+            };
+            barrier.wait();
+            for _ in 0..2 {
+                result_rx
+                    .recv_timeout(Duration::from_millis(100))
+                    .unwrap_or_else(|_| {
+                        panic!("opposing tree representatives deadlocked at iteration {iteration}")
+                    })
+                    .unwrap();
+            }
+            first.join().unwrap();
+            second.join().unwrap();
         }
     }
 
@@ -1049,6 +1753,231 @@ mod tests {
             ),
             "AttenuationError::ArgumentSchemaEscalation"
         );
+    }
+
+    #[test]
+    fn reservation_commit_before_revocation_preserves_counters_and_revocation() {
+        let parent = root(Rights::INVOKE | Rights::DELEGATE);
+        let child = parent
+            .delegate(GrantId::new(2), req(Rights::INVOKE))
+            .unwrap();
+        let (planned_tx, planned_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let reservation_child = child.clone();
+        let reservation = std::thread::spawn(move || {
+            reservation_child.reserve_with(Money::from_dollars(1), move |_| {
+                planned_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                Ok(())
+            })
+        });
+        planned_rx.recv().unwrap();
+
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let revoked_snapshots = Arc::new(Mutex::new(Vec::new()));
+        let revoked_by_commit = revoked_snapshots.clone();
+        let revoked_parent = parent.clone();
+        let revocation = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            revoked_parent.revoke_with(|snapshots| {
+                *revoked_by_commit.lock().unwrap() = snapshots.to_vec();
+                Ok(())
+            })
+        });
+        started_rx.recv().unwrap();
+        release_tx.send(()).unwrap();
+        reservation.join().unwrap().unwrap();
+        revocation.join().unwrap().unwrap();
+
+        for grant in [&parent, &child] {
+            assert!(grant.is_revoked());
+            assert_eq!(grant.calls_used(), 1);
+            assert_eq!(grant.cost_spent(), Money::from_dollars(1));
+        }
+        let snapshots = revoked_snapshots.lock().unwrap();
+        assert_eq!(snapshots.len(), 2);
+        for snapshot in snapshots.iter() {
+            assert!(snapshot.revoked);
+            assert_eq!(snapshot.calls_used, 1);
+            assert_eq!(snapshot.cost_spent, Money::from_dollars(1));
+        }
+    }
+
+    #[test]
+    fn settlement_commit_after_revocation_preserves_counters_and_revocation() {
+        let parent = root(Rights::INVOKE | Rights::DELEGATE);
+        let child = parent
+            .delegate(GrantId::new(2), req(Rights::INVOKE))
+            .unwrap();
+        let reservation = child.reserve(Money::from_dollars(1)).unwrap();
+        let (planned_tx, planned_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let revoked_parent = parent.clone();
+        let revocation = std::thread::spawn(move || {
+            revoked_parent.revoke_with(move |_| {
+                planned_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                Ok(())
+            })
+        });
+        planned_rx.recv().unwrap();
+
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let settled_snapshots = Arc::new(Mutex::new(Vec::new()));
+        let settled_by_commit = settled_snapshots.clone();
+        let settlement = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            reservation.settle_with(Money { micros: 250_000 }, move |snapshots| {
+                *settled_by_commit.lock().unwrap() = snapshots.to_vec();
+                Ok(())
+            })
+        });
+        started_rx.recv().unwrap();
+        release_tx.send(()).unwrap();
+        revocation.join().unwrap().unwrap();
+        settlement.join().unwrap().unwrap();
+
+        for grant in [&parent, &child] {
+            assert!(grant.is_revoked());
+            assert_eq!(grant.calls_used(), 1);
+            assert_eq!(grant.cost_spent(), Money { micros: 250_000 });
+        }
+        let snapshots = settled_snapshots.lock().unwrap();
+        assert_eq!(snapshots.len(), 2);
+        for snapshot in snapshots.iter() {
+            assert!(snapshot.revoked);
+            assert_eq!(snapshot.calls_used, 1);
+            assert_eq!(snapshot.cost_spent, Money { micros: 250_000 });
+        }
+    }
+
+    #[test]
+    fn failed_reservation_commit_leaves_chain_untouched() {
+        let parent = root(Rights::INVOKE | Rights::DELEGATE);
+        let child = parent
+            .delegate(GrantId::new(2), req(Rights::INVOKE))
+            .unwrap();
+
+        let Err(error) = child.reserve_with(Money::from_dollars(1), |_| {
+            Err(agent9_store::StoreError::InvalidRecord("injected".into()))
+        }) else {
+            panic!("failed persistence must reject the reservation");
+        };
+
+        assert!(matches!(
+            error,
+            GrantTransactionError::Store(agent9_store::StoreError::InvalidRecord(_))
+        ));
+        for grant in [parent, child] {
+            assert_eq!(grant.calls_used(), 0);
+            assert_eq!(grant.cost_spent(), Money::ZERO);
+        }
+    }
+
+    #[test]
+    fn failed_settlement_commit_preserves_estimates() {
+        let parent = root(Rights::INVOKE | Rights::DELEGATE);
+        let child = parent
+            .delegate(GrantId::new(2), req(Rights::INVOKE))
+            .unwrap();
+        let reservation = child.reserve(Money::from_dollars(1)).unwrap();
+
+        let error = reservation
+            .settle_with(Money { micros: 250_000 }, |_| {
+                Err(agent9_store::StoreError::InvalidRecord("injected".into()))
+            })
+            .unwrap_err();
+
+        assert!(matches!(
+            error,
+            GrantTransactionError::Store(agent9_store::StoreError::InvalidRecord(_))
+        ));
+        for grant in [parent, child] {
+            assert_eq!(grant.calls_used(), 1);
+            assert_eq!(grant.cost_spent(), Money::from_dollars(1));
+        }
+    }
+
+    #[test]
+    fn failed_release_commit_preserves_estimates() {
+        let parent = root(Rights::INVOKE | Rights::DELEGATE);
+        let child = parent
+            .delegate(GrantId::new(2), req(Rights::INVOKE))
+            .unwrap();
+        let reservation = child.reserve(Money::from_dollars(1)).unwrap();
+
+        let error = reservation
+            .release_with(|_| Err(agent9_store::StoreError::InvalidRecord("injected".into())))
+            .unwrap_err();
+
+        assert!(matches!(
+            error,
+            GrantTransactionError::Store(agent9_store::StoreError::InvalidRecord(_))
+        ));
+        for grant in [parent, child] {
+            assert_eq!(grant.calls_used(), 1);
+            assert_eq!(grant.cost_spent(), Money::from_dollars(1));
+        }
+    }
+
+    #[test]
+    fn successful_transactions_persist_exact_ancestor_snapshots() {
+        let parent = root(Rights::INVOKE | Rights::DELEGATE);
+        let child = parent
+            .delegate(GrantId::new(2), req(Rights::INVOKE))
+            .unwrap();
+        let mut reserved = None;
+        let reservation = child
+            .reserve_with(Money::from_dollars(1), |snapshots| {
+                reserved = Some(snapshots.to_vec());
+                Ok(())
+            })
+            .unwrap();
+        let reserved = reserved.expect("reservation snapshots were committed");
+        assert_eq!(
+            reserved
+                .iter()
+                .map(|snapshot| snapshot.id)
+                .collect::<Vec<_>>(),
+            vec![parent.id(), child.id()]
+        );
+        for snapshot in &reserved {
+            assert_eq!(snapshot.calls_used, 1);
+            assert_eq!(snapshot.cost_spent, Money::from_dollars(1));
+        }
+
+        let mut settled = None;
+        reservation
+            .settle_with(Money { micros: 250_000 }, |snapshots| {
+                settled = Some(snapshots.to_vec());
+                Ok(())
+            })
+            .unwrap();
+        for snapshot in settled.expect("settlement snapshots were committed") {
+            assert_eq!(snapshot.calls_used, 1);
+            assert_eq!(snapshot.cost_spent, Money { micros: 250_000 });
+        }
+        for grant in [&parent, &child] {
+            assert_eq!(grant.calls_used(), 1);
+            assert_eq!(grant.cost_spent(), Money { micros: 250_000 });
+        }
+
+        let reservation = child.reserve(Money::from_dollars(1)).unwrap();
+        let mut released = None;
+        reservation
+            .release_with(|snapshots| {
+                released = Some(snapshots.to_vec());
+                Ok(())
+            })
+            .unwrap();
+        for snapshot in released.expect("release snapshots were committed") {
+            assert_eq!(snapshot.calls_used, 2);
+            assert_eq!(snapshot.cost_spent, Money { micros: 250_000 });
+        }
+        for grant in [parent, child] {
+            assert_eq!(grant.calls_used(), 2);
+            assert_eq!(grant.cost_spent(), Money { micros: 250_000 });
+        }
     }
 
     #[test]

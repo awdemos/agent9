@@ -34,15 +34,42 @@ Agent ── resolves path ──▼
                compiler/tests    reviewer/model     approval service
 ```
 
-The diagram describes the target boundaries. The current implementation wires
-local and remote providers, native sandboxed providers, MCP interoperability,
-and direct approval insertion. `ControlPlane`, provider registration through
-`Broker::register`, and approval insertion through `Broker::grant_approval` are
-trusted in-process APIs. Agents receive only namespaces and opaque tokens.
+The implementation wires local and remote providers, native sandboxed
+providers, MCP interoperability, direct approval insertion, and durable
+process-crash recovery. `ControlPlane`, provider registration through
+`Broker::register`, provider rebinding, and approval insertion through
+`Broker::grant_approval` are trusted in-process APIs. Agents receive only
+namespaces and opaque tokens.
 
-The current event log and artifact store are in memory. Durable storage and
-authenticated control-plane identities are future boundaries rather than
-current implementation features.
+The `agent9-store` crate supplies the shared `Store` transaction boundary used
+by the broker, event log, and artifact store. `SqliteStore::open(path)` creates
+or opens schema v1 and returns `Result<Arc<SqliteStore>, StoreError>`. It uses
+WAL journaling with `synchronous=NORMAL`, exclusive locking, and no busy wait.
+This targets process crashes, not host power-loss durability. A second live
+writer is rejected, while process termination releases the lock for a later
+process. Newer schemas are rejected and no online migration is performed.
+
+A typical persistent setup is fallible at every storage and authority step:
+
+```rust
+let store = SqliteStore::open("agent9.sqlite3")?;
+let broker = Arc::new(Broker::recover(store)?);
+let target = broker.register(provider)?;
+let grant = ControlPlane::new(&broker).issue_grant(principal, rights, limits)?;
+let capability = ControlPlane::new(&broker).issue_cap(target, grant, task)?;
+```
+
+After reopening an existing store, provider implementations are absent until a
+trusted caller rebinds them. `Broker::rebind_provider(target, provider)` requires
+complete equality with the persisted descriptor, including its ID, version,
+input and output schemas, effects, approval rule, idempotency semantics, and
+declared cost. `Broker::recover` returns `Result<Broker, BrokerError>` and reports
+record, storage, artifact, event-chain, and reconciliation failures. Stable
+capability tokens become usable only after their provider target is rebound and
+all normal authority checks pass.
+
+Multiple live writers, online migration, replication, and authenticated
+control-plane identities remain outside the current boundaries.
 
 The important separation is:
 
@@ -229,25 +256,25 @@ This preserves a common dynamic protocol while keeping compilers, deployment too
 A software-change environment might be assembled like this:
 
 ```rust
-let environment = NamespaceBuilder::new(task_id)
+let environment = NamespaceBuilder::new(task_id, None)
     .mount_resource("/task/goal", goal, read_only())?
     .mount_resource("/task/context", task_context, read_only())?
     .mount_resource("/task/repository", workspace, read_write_scoped())?
 
-    .mount_capability("/task/tools/editor", editor_grant)?
-    .mount_capability("/task/tools/compiler", compiler_grant)?
-    .mount_capability("/task/tools/tests", tests_grant)?
+    .mount_capability("/task/tools/editor", editor_cap)?
+    .mount_capability("/task/tools/compiler", compiler_cap)?
+    .mount_capability("/task/tools/tests", tests_cap)?
 
     .mount_capability(
         "/task/collaborators/reviewer",
-        reviewer_grant_expiring_in_20_minutes,
+        reviewer_cap_expiring_in_20_minutes,
     )?
 
     .mount_resource("/task/events", filtered_event_view, read_only())?
     .mount_resource("/task/artifacts", artifact_view, read_write_scoped())?
-    .mount_capability("/task/approvals/request", approval_request_grant)?
+    .mount_capability("/task/approvals/request", approval_request_cap)?
 
-    .build()?;
+    .build();
 ```
 
 There is deliberately no:
@@ -340,19 +367,20 @@ Every invocation passes through one broker path:
 
 ```text
 resolve registered token and provider
-  → create invocation and canonical request digest
-  → append CapabilityRequested
-  → check grant state, rights, budgets, and capability task
+  → allocate an invocation ID and create the canonical request digest
+  → commit Requested with CapabilityRequested
+  → check grant authority and capability task
   → evaluate policy and approval
   → compile and enforce grant argument constraints
   → construct the invocation deadline
-  → reserve idempotency key and ancestor-chain budget
-  → append ApprovalGranted when an approval was selected
-  → append InvocationAuthorized and InvocationStarted
+  → replay or reserve the idempotency key
+  → commit Reserved, exact ancestor-chain estimates, ApprovalGranted when
+    selected, and InvocationAuthorized in one transaction
+  → commit Started with InvocationStarted
   → execute provider with scoped artifacts, cancellation, and deadline
   → close and drain provider progress
-  → settle cost
-  → append the terminal outcome and record the idempotency outcome
+  → commit Completed, actual-cost adjustment, terminal event, and completed
+    idempotency outcome in one transaction
 ```
 
 `Broker::grant_approval` returns `Result<ApprovalId, BrokerError>`. If the TTL
@@ -375,10 +403,13 @@ emits one `ApprovalGranted` with the selected approval ID immediately before
 `InvocationAuthorized`.
 
 Idempotency records are keyed by grant ID, capability ID, and key, and retain
-the request digest. A different request with the same key conflicts, while an
-active matching request reports that it is in flight. Completed replay returns
-the recorded value or provider error without re-executing the provider. It
-also emits a success or failure terminal event for the new invocation ID.
+the request digest and owning invocation ID. A different request with the same
+key conflicts, while an active matching request reports that it is in flight.
+Completed replay returns the recorded value or structured provider error without
+re-executing the provider. It also emits a success or failure terminal event for
+the new invocation ID. Replay is resolved before the invocation budget check, so
+a recorded `CallError::Unknown` remains available even after the original
+estimate exhausted the budget, and replay adds no new charge.
 
 Malformed grant schemas return `BrokerError::InvalidGrantSchema` with compiler
 detail. A timeout that cannot be represented as a `tokio::time::Instant`
@@ -404,8 +435,48 @@ a cloned `CallContext` therefore cannot block terminal settlement.
 
 Budget reservation is atomic across the complete ancestor chain. Two
 concurrent calls cannot both pass a `$5 remaining` check and spend `$10`.
-Failed descendant reservations release ancestor estimates. Failed provider
-calls release estimated cost but retain the consumed call attempt.
+Reservation and settlement build exact snapshots under the same per-grant
+budget locks used by revocation. Persistent snapshots commit before their
+in-memory counters are published. Revocation also holds the shared grant-tree
+lock and commits its exact snapshots before publishing revocation and
+cancellation, preventing a racing transaction from restoring stale counters or
+clearing revocation. A failed chain reservation publishes no estimates. Failed
+provider calls release estimated cost but retain the consumed call attempt.
+
+### Durable identity and invocation recovery
+
+Persistent ID allocation returns `Result` and advances the durable high-water
+mark before an ID is exposed. If the following operation fails or the process
+dies, that ID remains skipped. High-water gaps are expected and ID reuse is not.
+Provider registration and control-plane issuance, delegation, derivation,
+revocation, and approval insertion are also fallible. They commit the relevant
+records and events before publishing their corresponding in-memory state.
+Capability issuance generates a random 256-bit token and checks both the live
+registry and persistent records before commit. Recovery restores the same token
+values and rejects duplicate persisted tokens.
+
+An invocation record progresses through four durable stages:
+
+1. **Requested** stores request lineage, the declared estimate, and any
+   idempotency key with `CapabilityRequested`. No budget is reserved.
+2. **Reserved** stores the declared estimate and one call attempt at every
+   ancestor, any in-flight idempotency record, and authorization events in one
+   transaction.
+3. **Started** stores the started stage and event before provider code can run.
+4. **Completed** stores actual-cost adjustment, terminal state and event, and
+   the completed idempotency outcome atomically.
+
+`Broker::recover` loads and validates the shared store, including the complete
+event hash chain and artifact digests. Every requested, reserved, or started
+record is committed as completed with `TerminalState::Unknown`, one
+`InvocationFailed` event, and a restart-specific structured
+`CallError::Unknown` for its matching idempotency key. This includes a
+requested-only keyed invocation, which receives no budget charge. Recovery does
+not overwrite an idempotency outcome owned by a different, newer invocation.
+Reserved estimates and call attempts remain exactly as committed, and no actual
+provider cost is inferred. Completed records are skipped. Each reconciliation
+batch is idempotent, so another recovery adds neither events nor charges and
+never executes provider code.
 
 ## 6. Effects, compensation, and failure
 
@@ -477,9 +548,18 @@ Each invocation record should connect:
 - Input/output artifact references.
 - Cost, timing, and terminal state.
 
-Artifacts should be content-addressed. Large or sensitive arguments should be referenced rather than copied into logs, with redaction and controlled retrieval.
+Artifacts are content-addressed with BLAKE3. Large or sensitive arguments should
+be referenced rather than copied into logs, with redaction and controlled
+retrieval. In persistent mode, artifact IDs, digests, and bytes survive reopen,
+and duplicate content resolves to its stable artifact ID. Artifact commits and
+event appends return `Result`; their in-memory caches change only after the
+corresponding durable commit succeeds. An artifact left by an interrupted
+invocation remains content-addressed without creating a false success claim.
 
-A per-task hash chain can provide tamper evidence, but it does not replace access control or trustworthy storage.
+The event hash chain is verified during recovery. Persistent event entries and
+artifact records share the broker's `WriteBatch` transaction where their state
+transitions require atomicity. The chain provides tamper evidence, but it does
+not replace access control or trustworthy storage.
 
 Also track **data provenance**, not just action provenance. A read-only repository capability plus an unrestricted network capability can still exfiltrate the repository. Resource scopes and confidentiality labels must constrain permitted output destinations.
 
@@ -510,12 +590,13 @@ decisions, not merely text saying "approved."
 ## 9. Suggested crate boundaries
 
 ```text
-agent9-types        IDs, paths, descriptors, protocol messages
+agent9-types        Fallible IDs, paths, descriptors, protocol messages
+agent9-store        Shared transactions and exclusive-writer SQLite schema v1
 agent9-capability   Typed and erased capability traits
-agent9-grant        Grants, attenuation, revocation, budgets
+agent9-grant        Grants, attenuation, revocation, store-first budgets
 agent9-namespace    Snapshots, resolution, derived namespaces
-agent9-broker       Authorization and invocation state machine
-agent9-event        Event log, provenance, artifact references
+agent9-broker       Authorization, recovery, and invocation state machine
+agent9-event        Persistent or in-memory events and artifacts
 agent9-provider     In-process test and demo providers
 agent9-remote       Remote transport, streaming, cancellation, and reconciliation
 agent9-sandbox      Native scoped child-process providers
@@ -527,7 +608,7 @@ Useful implementation choices include Tokio, `async-trait` for object-safe async
 
 ## 10. Build order
 
-A sensible first vertical slice:
+The implementation followed this vertical-slice order:
 
 1. In-process providers and immutable namespace snapshots.
 2. Opaque capabilities, grants, argument validation, and revocation.
@@ -536,8 +617,20 @@ A sensible first vertical slice:
 5. Child namespaces and attenuating delegation.
 6. Remote providers, streaming, cancellation, and reconciliation.
 7. Sandboxing and MCP interoperability.
+8. Shared durable storage, stable identity recovery, and invocation reconciliation.
 
-The first security tests should verify that unmounted capabilities are unreachable, child grants cannot escalate, revoking a parent revokes descendants, approvals cannot be replayed with altered arguments, concurrent calls cannot overspend, and provider crashes produce `Unknown` rather than falsely reporting failure.
+Security tests verify that unmounted capabilities are unreachable, child grants
+cannot escalate, revoking a parent revokes descendants, approvals cannot be
+replayed with altered arguments, concurrent calls cannot overspend, and provider
+crashes produce `Unknown` rather than falsely reporting failure. Restart tests
+cover durable authority, provider rebinding, stable tokens, exact accounting,
+and idempotent structured-error replay.
+
+The `test-util` subprocess suite terminates child processes after each persisted
+invocation stage and after a provider side effect. It verifies process-crash
+`Unknown` recovery without duplicate provider execution. These gated crash
+controls are test support, not production crash hooks. Property tests cover
+schema narrowing, resource-scope containment, and checked reservation arithmetic.
 
 The resulting abstraction is not "everything is a file" or "everything is a tool call." It is:
 

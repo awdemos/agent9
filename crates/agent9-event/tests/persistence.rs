@@ -1,0 +1,401 @@
+use agent9_event::{ArtifactStore, Event, EventLog};
+use agent9_store::{Namespace, SqliteStore, Store, StoreError, WriteBatch};
+use agent9_types::{ArtifactId, IdAllocator, IdGen, IdGenError, TaskId};
+use std::ffi::OsString;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+struct TestDatabase {
+    path: PathBuf,
+}
+
+impl TestDatabase {
+    fn new(name: &str) -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "agent9-event-{}-{name}.sqlite3",
+            std::process::id()
+        ));
+        let database = Self { path };
+        database.remove_files();
+        database
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn remove_files(&self) {
+        for suffix in ["", "-wal", "-shm"] {
+            let mut path = OsString::from(&self.path);
+            path.push(suffix);
+            let _ = fs::remove_file(PathBuf::from(path));
+        }
+    }
+}
+
+impl Drop for TestDatabase {
+    fn drop(&mut self) {
+        self.remove_files();
+    }
+}
+
+#[test]
+fn persistent_ids_advance_across_reopen() {
+    let database = TestDatabase::new("persistent-ids");
+    let store = SqliteStore::open(database.path()).unwrap();
+    let ids = IdGen::persistent(store.clone());
+    let first = ids.capability().unwrap();
+
+    drop(ids);
+    drop(store);
+    let reopened = SqliteStore::open(database.path()).unwrap();
+    let recovered = IdGen::persistent(reopened);
+    let second = recovered.capability().unwrap();
+
+    assert!(second > first, "second ID {second} must follow {first}");
+}
+
+#[test]
+fn interleaved_generators_claim_unique_monotonic_ids() {
+    let database = TestDatabase::new("interleaved-ids");
+    let store = SqliteStore::open(database.path()).unwrap();
+    let first_generator = IdGen::persistent(store.clone());
+    let second_generator = IdGen::persistent(store.clone());
+    let mut allocated = Vec::new();
+    let mut high_water = Vec::new();
+
+    allocated.push(first_generator.task().unwrap());
+    high_water.push(read_next_id(&store));
+    allocated.push(second_generator.task().unwrap());
+    high_water.push(read_next_id(&store));
+
+    allocated.push(first_generator.task().unwrap());
+    high_water.push(read_next_id(&store));
+    allocated.push(second_generator.task().unwrap());
+    high_water.push(read_next_id(&store));
+
+    assert_eq!(
+        allocated,
+        [0, 1, 2, 3].map(TaskId::new),
+        "interleaved generators must not reuse a stale high-water value"
+    );
+    assert_eq!(high_water, [1, 2, 3, 4]);
+}
+
+fn read_next_id(store: &SqliteStore) -> u64 {
+    let bytes: [u8; 8] = store
+        .read(Namespace::Meta, b"next_id")
+        .unwrap()
+        .unwrap()
+        .try_into()
+        .unwrap();
+    u64::from_be_bytes(bytes)
+}
+
+#[test]
+fn events_and_artifacts_survive_reopen() {
+    let database = TestDatabase::new("events-artifacts");
+    let store = SqliteStore::open(database.path()).unwrap();
+    let events = EventLog::recover(store.clone()).unwrap();
+    let artifacts = ArtifactStore::recover(store.clone()).unwrap();
+    let logged = events
+        .append(Event::NamespaceConstructed {
+            task: TaskId::new(7),
+            generation: 3,
+        })
+        .unwrap();
+    let bytes = vec![0, 255, 1, 0, 128, 42];
+    let digest = blake3::hash(&bytes);
+    let artifact = artifacts.put(bytes.clone()).unwrap();
+
+    drop(artifacts);
+    drop(events);
+    drop(store);
+    let reopened = SqliteStore::open(database.path()).unwrap();
+    let recovered_events = EventLog::recover(reopened.clone()).unwrap();
+    let recovered_artifacts = ArtifactStore::recover(reopened).unwrap();
+
+    assert_eq!(recovered_events.len(), 1);
+    assert_eq!(recovered_events.entries()[0].hash, logged.hash);
+    assert_eq!(recovered_events.entries()[0].prev_hash, logged.prev_hash);
+    assert_eq!(recovered_events.entries()[0].seq, logged.seq);
+    recovered_events.verify().unwrap();
+    assert!(recovered_artifacts.contains(artifact));
+    assert_eq!(recovered_artifacts.get(artifact).unwrap(), bytes);
+    assert_eq!(
+        blake3::hash(&recovered_artifacts.get(artifact).unwrap()),
+        digest
+    );
+    assert_eq!(recovered_artifacts.put(bytes).unwrap(), artifact);
+}
+
+#[test]
+fn append_with_commits_event_and_batch_atomically() {
+    let database = TestDatabase::new("append-with");
+    let store = SqliteStore::open(database.path()).unwrap();
+    let events = EventLog::recover(store.clone()).unwrap();
+    let mut batch = WriteBatch::new();
+    batch.put(Namespace::Meta, b"state".to_vec(), b"snapshot".to_vec());
+
+    events
+        .append_with(
+            Event::NamespaceConstructed {
+                task: TaskId::new(9),
+                generation: 2,
+            },
+            batch,
+        )
+        .unwrap();
+
+    assert_eq!(
+        store.read(Namespace::Meta, b"state").unwrap(),
+        Some(b"snapshot".to_vec())
+    );
+    let recovered = EventLog::recover(store).unwrap();
+    assert_eq!(recovered.len(), 1);
+    recovered.verify().unwrap();
+}
+
+#[test]
+fn append_many_with_commits_all_events_and_state_atomically() {
+    let database = TestDatabase::new("append-many-with");
+    let store = SqliteStore::open(database.path()).unwrap();
+    let events = EventLog::recover(store.clone()).unwrap();
+    let mut batch = WriteBatch::new();
+    batch.put(Namespace::Meta, b"state".to_vec(), b"snapshot".to_vec());
+
+    events
+        .append_many_with(
+            vec![
+                Event::GrantRevoked {
+                    grant: agent9_types::GrantId::new(1),
+                },
+                Event::GrantRevoked {
+                    grant: agent9_types::GrantId::new(2),
+                },
+            ],
+            batch,
+        )
+        .unwrap();
+
+    assert_eq!(events.len(), 2);
+    assert!(events.verify().is_ok());
+    assert_eq!(
+        store.read(Namespace::Meta, b"state").unwrap(),
+        Some(b"snapshot".to_vec())
+    );
+    let recovered = EventLog::recover(store).unwrap();
+    assert_eq!(recovered.len(), 2);
+    assert!(recovered.verify().is_ok());
+    assert_eq!(recovered.entries()[1].hash, events.entries()[1].hash);
+}
+
+#[test]
+fn recovery_rejects_a_broken_event_chain() {
+    let database = TestDatabase::new("broken-chain");
+    let store = SqliteStore::open(database.path()).unwrap();
+    let events = EventLog::recover(store.clone()).unwrap();
+    let mut logged = events
+        .append(Event::NamespaceConstructed {
+            task: TaskId::new(4),
+            generation: 1,
+        })
+        .unwrap();
+    logged.hash = [0; 32];
+    let mut batch = WriteBatch::new();
+    batch.put(
+        Namespace::Events,
+        0_u64.to_be_bytes().to_vec(),
+        serde_json::to_vec(&logged).unwrap(),
+    );
+    store.commit(batch).unwrap();
+
+    let error = EventLog::recover(store).unwrap_err();
+    assert!(matches!(
+        error,
+        agent9_event::EventError::Storage(StoreError::EventChain(_))
+    ));
+}
+
+#[test]
+fn recovery_rejects_an_event_under_the_wrong_sequence_key() {
+    let database = TestDatabase::new("misplaced-event");
+    let store = SqliteStore::open(database.path()).unwrap();
+    let events = EventLog::recover(store.clone()).unwrap();
+    let logged = events
+        .append(Event::NamespaceConstructed {
+            task: TaskId::new(5),
+            generation: 1,
+        })
+        .unwrap();
+    let value = serde_json::to_vec(&logged).unwrap();
+    let mut batch = WriteBatch::new();
+    batch.delete(Namespace::Events, 0_u64.to_be_bytes().to_vec());
+    batch.put(
+        Namespace::Events,
+        1_u64.to_be_bytes().to_vec(),
+        value.clone(),
+    );
+    store.commit(batch).unwrap();
+
+    let error = EventLog::recover(store.clone()).unwrap_err();
+
+    assert!(matches!(
+        error,
+        agent9_event::EventError::Storage(StoreError::InvalidRecord(_))
+    ));
+    assert_eq!(
+        store.read(Namespace::Events, &1_u64.to_be_bytes()).unwrap(),
+        Some(value),
+        "rejecting recovery must leave the original event untouched"
+    );
+}
+
+#[test]
+fn missing_next_id_metadata_is_a_storage_error() {
+    let database = TestDatabase::new("missing-next-id");
+    let store = SqliteStore::open(database.path()).unwrap();
+    let mut batch = WriteBatch::new();
+    batch.delete(Namespace::Meta, b"next_id".to_vec());
+    store.commit(batch).unwrap();
+
+    let error = store.next_id().unwrap_err();
+
+    assert_eq!(
+        error,
+        IdGenError::Storage("missing next_id metadata".into())
+    );
+}
+
+#[test]
+fn artifact_recovery_rejects_a_digest_mismatch() {
+    let database = TestDatabase::new("broken-artifact");
+    let store = SqliteStore::open(database.path()).unwrap();
+    let artifacts = ArtifactStore::recover(store.clone()).unwrap();
+    let artifact = artifacts.put(b"original".to_vec()).unwrap();
+    let key = artifact.get().to_be_bytes().to_vec();
+    let (_, value) = store
+        .entries(Namespace::Artifacts)
+        .unwrap()
+        .into_iter()
+        .find(|(stored_key, _)| stored_key == &key)
+        .unwrap();
+    let mut record: serde_json::Value = serde_json::from_slice(&value).unwrap();
+    record["digest"] = serde_json::Value::String(blake3::hash(b"changed").to_hex().to_string());
+    let mut batch = WriteBatch::new();
+    batch.put(
+        Namespace::Artifacts,
+        key,
+        serde_json::to_vec(&record).unwrap(),
+    );
+    store.commit(batch).unwrap();
+
+    let error = ArtifactStore::recover(store).unwrap_err();
+    assert!(matches!(
+        error,
+        agent9_event::ArtifactError::Storage(StoreError::InvalidRecord(_))
+    ));
+}
+
+#[test]
+fn artifact_recovery_rejects_duplicate_digests_without_overwriting_history() {
+    let database = TestDatabase::new("duplicate-artifact-digest");
+    let store = SqliteStore::open(database.path()).unwrap();
+    let artifacts = ArtifactStore::recover(store.clone()).unwrap();
+    let artifact = artifacts.put(b"original".to_vec()).unwrap();
+    let (_, value) = store
+        .entries(Namespace::Artifacts)
+        .unwrap()
+        .into_iter()
+        .find(|(key, _)| key == &artifact.get().to_be_bytes())
+        .unwrap();
+    let mut duplicate: serde_json::Value = serde_json::from_slice(&value).unwrap();
+    duplicate["id"] = serde_json::Value::Number(1.into());
+    let duplicate_value = serde_json::to_vec(&duplicate).unwrap();
+    let mut batch = WriteBatch::new();
+    batch.put(
+        Namespace::Artifacts,
+        1_u64.to_be_bytes().to_vec(),
+        duplicate_value.clone(),
+    );
+    store.commit(batch).unwrap();
+
+    let error = ArtifactStore::recover(store.clone()).unwrap_err();
+
+    assert!(matches!(
+        error,
+        agent9_event::ArtifactError::Storage(StoreError::InvalidRecord(message)) if message == "duplicate artifact digest"
+    ));
+    assert_eq!(
+        store
+            .read(Namespace::Artifacts, &0_u64.to_be_bytes())
+            .unwrap(),
+        Some(value)
+    );
+    assert_eq!(
+        store
+            .read(Namespace::Artifacts, &1_u64.to_be_bytes())
+            .unwrap(),
+        Some(duplicate_value)
+    );
+}
+
+#[derive(Debug)]
+struct FailingStore;
+
+impl Store for FailingStore {
+    fn read(&self, _namespace: Namespace, _key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        Ok(None)
+    }
+
+    fn entries(&self, _namespace: Namespace) -> Result<Vec<(Vec<u8>, Vec<u8>)>, StoreError> {
+        Ok(Vec::new())
+    }
+
+    fn commit(&self, _batch: WriteBatch) -> Result<(), StoreError> {
+        Err(StoreError::InvalidRecord("injected".into()))
+    }
+}
+
+impl IdAllocator for FailingStore {
+    fn next_id(&self) -> Result<u64, IdGenError> {
+        Err(IdGenError::Storage("ID allocation unsupported".into()))
+    }
+
+    fn reserve_next(&self, _expected: u64, _next: u64) -> Result<(), IdGenError> {
+        Err(IdGenError::Storage("ID allocation unsupported".into()))
+    }
+}
+
+#[test]
+fn failed_append_does_not_update_cache() {
+    let events = EventLog::recover(Arc::new(FailingStore)).unwrap();
+
+    let error = events
+        .append(Event::NamespaceConstructed {
+            task: TaskId::new(1),
+            generation: 1,
+        })
+        .unwrap_err();
+
+    assert!(matches!(
+        error,
+        agent9_event::EventError::Storage(StoreError::InvalidRecord(message)) if message == "injected"
+    ));
+    assert_eq!(events.len(), 0);
+}
+
+#[test]
+fn failed_artifact_commit_does_not_update_caches() {
+    let artifacts = ArtifactStore::recover(Arc::new(FailingStore)).unwrap();
+
+    let error = artifacts.put(b"persistent".to_vec()).unwrap_err();
+
+    assert!(matches!(
+        error,
+        agent9_event::ArtifactError::Storage(StoreError::InvalidRecord(message)) if message == "injected"
+    ));
+    assert!(!artifacts.contains(ArtifactId::new(0)));
+    assert_eq!(artifacts.get(ArtifactId::new(0)), None);
+}
