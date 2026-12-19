@@ -344,9 +344,21 @@ impl Broker {
             .cloned()
     }
 
-    fn lookup(&self, cap: &Cap) -> Result<Arc<dyn Capability>, BrokerError> {
-        self.provider(cap.target())
-            .ok_or(BrokerError::UnknownHandle)
+    fn lookup(
+        &self,
+        cap: &Cap,
+    ) -> Result<(Arc<dyn Capability>, Arc<agent9_types::Descriptor>), BrokerError> {
+        let provider = self
+            .provider(cap.target())
+            .ok_or(BrokerError::UnknownHandle)?;
+        let descriptor = self
+            .provider_descriptors
+            .lock()
+            .expect("provider descriptors poisoned")
+            .get(&cap.target())
+            .cloned()
+            .ok_or(BrokerError::UnknownHandle)?;
+        Ok((provider, descriptor))
     }
 
     /// Issues an approval bound to a canonical request.
@@ -498,8 +510,7 @@ impl Broker {
             .ok_or(BrokerError::UnknownHandle)?;
         let invocation = self.ids.invocation()?;
         let grant = cap.grant().clone();
-        let provider = self.lookup(&cap)?;
-        let descriptor = provider.descriptor();
+        let (provider, descriptor) = self.lookup(&cap)?;
 
         // 1. Canonical digest + request lineage.
         let digest = Self::request_digest(descriptor.id, &descriptor.version, &args);

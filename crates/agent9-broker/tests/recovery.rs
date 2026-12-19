@@ -350,46 +350,76 @@ async fn completed_restart_does_not_reconcile() {
 
 #[tokio::test]
 async fn repeated_recovery_is_idempotent() {
-    let paths = run_driver("started");
-    let first = recover(&paths);
-    let effects = side_effects(&paths.provider_output);
-    let events = first.broker.events().len();
-    let counters = grant_counters(&first);
-    assert_eq!(original_failures(&first), 1);
-    drop(first.broker);
-    drop(first.store);
+    for stage in ["requested", "reserved", "started", "provider"] {
+        let paths = run_driver(stage);
+        let first = recover(&paths);
+        let effects = side_effects(&paths.provider_output);
+        let events = first.broker.events().len();
+        let counters = grant_counters(&first);
+        let token = first.token;
+        let target = first.target;
+        let capability = first.capability;
+        let original_invocation = first.invocation;
+        assert_eq!(original_failures(&first), 1);
+        drop(first.broker);
+        drop(first.store);
 
-    let store = SqliteStore::open(&paths.database).unwrap();
-    let second = Broker::recover(store.clone()).unwrap();
-    assert_eq!(second.events().len(), events);
-    assert_eq!(side_effects(&paths.provider_output), effects);
-    let grant = second
-        .events()
-        .entries()
-        .iter()
-        .find_map(|entry| match &entry.event {
-            Event::CapabilityRequested { grant, .. } => second.grant(*grant),
-            _ => None,
-        })
-        .expect("original grant");
-    assert_eq!((grant.calls_used(), grant.cost_spent()), counters);
-    let failures = second
-        .events()
-        .entries()
-        .iter()
-        .filter(|entry| {
-            matches!(
-                &entry.event,
-                Event::InvocationFailed { terminal, .. } if *terminal == TerminalState::Unknown
+        let store = SqliteStore::open(&paths.database).unwrap();
+        let second = Arc::new(Broker::recover(store.clone()).unwrap());
+        assert_eq!(
+            second.events().len(),
+            events,
+            "{stage} recovery event count"
+        );
+        assert_eq!(side_effects(&paths.provider_output), effects);
+        let grant = second
+            .events()
+            .entries()
+            .iter()
+            .find_map(|entry| match &entry.event {
+                Event::CapabilityRequested { grant, .. } => second.grant(*grant),
+                _ => None,
+            })
+            .expect("original grant");
+        assert_eq!((grant.calls_used(), grant.cost_spent()), counters);
+        let failures = second
+            .events()
+            .entries()
+            .iter()
+            .filter(|entry| {
+                matches!(
+                    &entry.event,
+                    Event::InvocationFailed { invocation, terminal, .. }
+                        if *invocation == original_invocation && *terminal == TerminalState::Unknown
+                )
+            })
+            .count();
+        assert_eq!(failures, 1);
+        assert_eq!(second.capability_count(), 1);
+        second
+            .rebind_provider(
+                target,
+                Arc::new(ReplayProvider::new(
+                    capability,
+                    paths.provider_output.clone(),
+                )),
             )
-        })
-        .count();
-    assert_eq!(failures, 1);
-    assert_eq!(second.capability_count(), 1);
-    assert!(second.events().verify().is_ok());
-    drop(second);
-    drop(store);
-    paths.cleanup();
+            .unwrap();
+        let replay = second
+            .invoke(&token, TaskId::new(1), args(stage))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&replay, BrokerError::Provider(CallError::Unknown(message)) if message.contains("interrupted")),
+            "{stage} replay after repeated recovery: {replay:?}"
+        );
+        assert_eq!(side_effects(&paths.provider_output), effects);
+        assert_eq!((grant.calls_used(), grant.cost_spent()), counters);
+        assert!(second.events().verify().is_ok());
+        drop(second);
+        drop(store);
+        paths.cleanup();
+    }
 }
 
 #[tokio::test]
