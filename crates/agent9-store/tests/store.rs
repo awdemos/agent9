@@ -72,6 +72,65 @@ fn commit_is_atomic_and_records_survive_reopen() {
 }
 
 #[test]
+fn put_if_absent_distinguishes_conflicts_from_other_constraints() {
+    let database = TestDatabase::new("put-if-absent-constraints");
+    let store = SqliteStore::open(database.path()).unwrap();
+    let mut initial = WriteBatch::new();
+    initial.put(Namespace::Meta, b"existing".to_vec(), b"original".to_vec());
+    store.commit(initial).unwrap();
+    let mut conflict = WriteBatch::new();
+    conflict.put_if_absent(
+        Namespace::Meta,
+        b"existing".to_vec(),
+        b"replacement".to_vec(),
+    );
+
+    let error = store.commit(conflict).unwrap_err();
+
+    assert!(matches!(
+        error,
+        StoreError::RecordExists {
+            namespace: Namespace::Meta,
+            ..
+        }
+    ));
+    assert_eq!(
+        store.read(Namespace::Meta, b"existing").unwrap(),
+        Some(b"original".to_vec())
+    );
+    drop(store);
+
+    let connection = Connection::open(database.path()).unwrap();
+    connection
+        .execute_batch(
+            "CREATE TRIGGER reject_constraint_record
+             BEFORE INSERT ON records
+             WHEN NEW.key = X'636f6e73747261696e74'
+             BEGIN
+                 SELECT RAISE(ABORT, 'injected constraint failure');
+             END;",
+        )
+        .unwrap();
+    drop(connection);
+    let store = SqliteStore::open(database.path()).unwrap();
+    let mut rejected = WriteBatch::new();
+    rejected.put_if_absent(Namespace::Meta, b"constraint".to_vec(), b"value".to_vec());
+
+    let error = store.commit(rejected).unwrap_err();
+
+    assert!(
+        matches!(
+            &error,
+            StoreError::Sqlite(rusqlite::Error::SqliteFailure(code, Some(message)))
+                if code.code == rusqlite::ErrorCode::ConstraintViolation
+                    && message == "injected constraint failure"
+        ),
+        "unexpected error: {error:?}"
+    );
+    assert_eq!(store.read(Namespace::Meta, b"constraint").unwrap(), None);
+}
+
+#[test]
 fn open_returns_shared_store() {
     let database = TestDatabase::new("shared-store");
     let store: Arc<SqliteStore> = SqliteStore::open(database.path()).unwrap();
