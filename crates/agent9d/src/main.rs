@@ -1,4 +1,4 @@
-//! `agent9d`: control-plane and broker daemon in-process delegation demo.
+//! `agent9d`: in-process control-plane and broker delegation demo.
 //!
 //! A parent namespace contains editor and deploy capabilities. The derived
 //! child receives only editor authority, one call, and loses access when the
@@ -66,10 +66,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             },
         }],
     )?;
-    let child_token = match child_ns.resolve(&editor_path) {
-        Some(agent9_namespace::Mount::Capability(cap)) => *cap.token_bytes(),
+    let child_cap = match child_ns.resolve(&editor_path) {
+        Some(agent9_namespace::Mount::Capability(cap)) => cap,
         _ => panic!("child editor not mounted"),
     };
+    let child_grant = child_cap.grant().clone();
+    let child_token = *child_cap.token_bytes();
 
     let first = broker
         .invoke(
@@ -86,28 +88,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             child_task,
             serde_json::json!({"message": "second"}),
         )
-        .await;
+        .await
+        .unwrap_err();
     println!("child second invoke: {second:?}");
-    assert!(matches!(second, Err(BrokerError::Denied(_))));
+    assert_eq!(second, BrokerError::Denied("call budget exhausted".into()));
 
     assert!(child_ns.resolve(&deploy_path).is_none());
     println!("child deploy mount: absent");
 
     cp.revoke(&root);
+    assert!(child_grant.is_revoked());
+    assert!(child_grant.cancellation().is_cancelled());
     let after_revoke = broker
         .invoke(
             &child_token,
             child_task,
             serde_json::json!({"message": "revoked"}),
         )
-        .await;
+        .await
+        .unwrap_err();
     println!("child after parent revoke: {after_revoke:?}");
-    assert!(matches!(after_revoke, Err(BrokerError::Denied(_))));
+    assert_eq!(after_revoke, BrokerError::Denied("grant is revoked".into()));
 
     println!("\n--- event log ({} entries) ---", events.len());
     for event in events.entries() {
         println!("{:>3} {:?}", event.seq, event.event);
     }
-    assert!(events.verify().is_ok());
+    events.verify()?;
+    println!("event chain: valid");
     Ok(())
 }
