@@ -2307,6 +2307,158 @@ mod tests {
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn approval_expiry_is_rechecked_under_budget_locks() {
+        let b = Arc::new(Broker::new(EventLog::new(), ArtifactStore::new()));
+        let capability = b.ids().capability().unwrap();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let provider = AuditProvider {
+            descriptor: Arc::new(agent9_types::Descriptor {
+                id: capability,
+                version: "0.1.0".into(),
+                input_schema: serde_json::from_value(serde_json::json!({})).unwrap(),
+                output_schema: serde_json::from_value(serde_json::json!({})).unwrap(),
+                effects: Default::default(),
+                approval: ApprovalRequirement::Always,
+                idempotency: agent9_types::IdempotencySemantics::KeyRequired,
+                declared_cost: Money::from_dollars(1),
+            }),
+            calls: calls.clone(),
+            progress: false,
+            provider_error: None,
+        };
+        let target = b.register(Arc::new(provider)).unwrap();
+        let cp = ControlPlane::new(&b);
+        let grant = cp
+            .issue_grant(
+                PrincipalId::new(1),
+                agent9_types::Rights::INVOKE,
+                agent9_types::GrantLimits {
+                    expires_at: SystemTime::now() + Duration::from_secs(60),
+                    max_calls: Some(10),
+                    max_cost: Some(Money::from_dollars(10)),
+                    max_delegation_depth: 0,
+                    argument_schema: None,
+                    scopes: vec![],
+                },
+            )
+            .unwrap();
+        let token = *cp
+            .issue_cap(target, grant.clone(), TaskId::new(1))
+            .unwrap()
+            .token_bytes();
+        let key = "approval-expiry-key".to_string();
+        let args = serde_json::json!({"idempotency_key": key});
+        let digest = Broker::request_digest(capability, "0.1.0", &args);
+        let cache_key = (grant.id(), capability, key.clone());
+        let budget_before = (grant.calls_used(), grant.cost_spent());
+
+        let (acquired_tx, acquired_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        let holder_grant = grant.clone();
+        let holder = std::thread::spawn(move || {
+            holder_grant.reserve_with(Money::ZERO, |_| {
+                acquired_tx.send(()).expect("test waits for budget locks");
+                release_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("test releases budget locks");
+                Err(StoreError::InvalidRecord("test reservation barrier".into()))
+            })
+        });
+        acquired_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("holder acquires budget locks");
+        b.grant_approval(
+            PrincipalId::new(1),
+            vec![grant.id()],
+            capability,
+            "0.1.0".into(),
+            digest.clone(),
+            Duration::from_millis(50),
+            PrincipalId::new(2),
+        )
+        .unwrap();
+
+        let caller = {
+            let b = b.clone();
+            let args = args.clone();
+            tokio::spawn(async move { b.invoke(&token, TaskId::new(1), args).await })
+        };
+        let invocation = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                let invocation = {
+                    let table = b.idempotency.lock().expect("idempotency poisoned");
+                    table.get(&cache_key).and_then(|record| {
+                        matches!(record.outcome, IdempotencyOutcome::InFlight)
+                            .then_some(record.invocation)
+                    })
+                };
+                if let Some(invocation) = invocation {
+                    break invocation;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("initial approval and in-memory idempotency reservation complete");
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        release_tx.send(()).expect("holder waits for release");
+        let error = caller.await.unwrap().unwrap_err();
+        let holder_result = holder.join().expect("reservation holder finishes");
+        assert!(matches!(
+            holder_result,
+            Err(agent9_grant::GrantTransactionError::Store(
+                StoreError::InvalidRecord(reason)
+            )) if reason == "test reservation barrier"
+        ));
+        assert!(
+            matches!(error, BrokerError::ApprovalRequired(_)),
+            "expired approval authorized the invocation: {error:?}"
+        );
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!((grant.calls_used(), grant.cost_spent()), budget_before);
+        assert!(!b.events().entries().iter().any(|entry| matches!(
+            &entry.event,
+            Event::ApprovalGranted {
+                invocation: granted,
+                ..
+            }
+            | Event::InvocationAuthorized {
+                invocation: granted,
+            } if *granted == invocation
+        )));
+        assert!(
+            !b.idempotency
+                .lock()
+                .expect("idempotency poisoned")
+                .contains_key(&cache_key)
+        );
+
+        let retry_without_approval = b
+            .invoke(&token, TaskId::new(1), args.clone())
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            retry_without_approval,
+            BrokerError::ApprovalRequired(_)
+        ));
+        b.grant_approval(
+            PrincipalId::new(1),
+            vec![grant.id()],
+            capability,
+            "0.1.0".into(),
+            digest,
+            Duration::from_secs(60),
+            PrincipalId::new(2),
+        )
+        .unwrap();
+        b.invoke(&token, TaskId::new(1), args)
+            .await
+            .expect("a fresh approval can reuse the cleaned-up key");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
     #[test]
     fn event_errors_preserve_their_sources() {
         #[derive(Debug)]
