@@ -1,4 +1,11 @@
-//! Transactional persistent storage for broker state and related records.
+//! Shared transactional storage for broker state, events, and artifacts.
+//!
+//! A [`WriteBatch`] commits every namespaced record atomically. [`SqliteStore`]
+//! implements schema v1 with one exclusive live writer, WAL journaling, and
+//! `synchronous=NORMAL` for process-crash recovery. Host power-loss durability,
+//! multiple live writers, online migration, and replication are out of scope.
+//! Persistent ID allocation advances its high-water mark before use, so failed
+//! operations can leave durable gaps but never reuse an allocated ID.
 
 mod sqlite;
 

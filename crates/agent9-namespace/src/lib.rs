@@ -1,10 +1,10 @@
-//! Immutable namespace snapshots, resolution, and derived namespaces
-//! (DESIGN.md section 3).
+//! Immutable namespace snapshots, resolution, and derived namespaces.
 //!
-//! A snapshot is append-only: mounting or unmounting produces a new
-//! generation, so an in-flight resolution can never observe a half-mutated
-//! tree. Unmounting removes a *name*; revocation (grant crate) removes
-//! *authority* — the two are independent.
+//! A snapshot is append-only: mounting or unmounting produces a new generation,
+//! so resolution never observes a half-mutated tree. Capability snapshots retain
+//! stable 256-bit tokens across recovery, and registration rejects duplicate
+//! tokens. Unmounting removes a name; revocation removes authority. The two are
+//! independent.
 
 use agent9_grant::Grant;
 use agent9_types::{AgentPath, GrantId, ResourceId, Rights, TargetId};

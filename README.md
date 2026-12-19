@@ -10,8 +10,9 @@ separate, unforgeable capability grant.**
 
 | crate | role |
 |---|---|
-| `agent9-types` | IDs, agent paths, descriptors, rights, limits |
-| `agent9-event` | in-memory append-only hash-chained event log and content-addressed artifact store |
+| `agent9-types` | Fallible memory or durable ID allocation, agent paths, descriptors, rights, limits |
+| `agent9-store` | Shared transactional record storage and exclusive-single-writer SQLite schema v1 |
+| `agent9-event` | Persistent or in-memory hash-chained events and content-addressed artifacts |
 | `agent9-capability` | `Capability` / `TypedCapability` traits, call context, typed adapter |
 | `agent9-grant` | grants, attenuation, cascading revocation, atomic budgets |
 | `agent9-namespace` | immutable snapshots, resolution, derived namespaces |
@@ -22,13 +23,13 @@ separate, unforgeable capability grant.**
 | `agent9-mcp` | MCP stdio adapter presenting server tools as capabilities |
 | `agent9d` | in-process control-plane and broker demo binary |
 
-## Implemented delegation boundaries
+## Implemented runtime boundaries
 
-Slices 1-7 of DESIGN.md section 10 are implemented, including the secure
-delegation hardening covered by `crates/agent9-broker/tests/security.rs`,
-remote providers with reconciliation, native sandboxed providers, and MCP
-interoperability. Transport tests live in `crates/agent9-remote/tests/remote.rs`,
-sandbox tests in `crates/agent9-sandbox/tests/sandbox.rs`, and MCP tests in
+Slices 1-8 of DESIGN.md section 10, secure delegation hardening, and durable
+process-crash recovery are implemented. Remote providers with reconciliation,
+native sandboxed providers, and MCP interoperability are also included.
+Transport tests live in `crates/agent9-remote/tests/remote.rs`, sandbox tests in
+`crates/agent9-sandbox/tests/sandbox.rs`, and MCP tests in
 `crates/agent9-mcp/tests/mcp.rs`.
 
 - Capability tokens are random 256-bit values resolved through the broker's
@@ -74,15 +75,84 @@ sandbox tests in `crates/agent9-sandbox/tests/sandbox.rs`, and MCP tests in
   and `NamespaceDerivationFailed`. Control-plane revocation emits
   `GrantRevoked` for every grant in the live revocation tree.
 
-## Trust boundary and scope
+## Persistence and crash recovery
 
-`ControlPlane`, provider registration through `Broker::register`, and approval
-insertion through `Broker::grant_approval` are trusted in-process APIs. Agents
-receive only namespaces and opaque tokens.
+`agent9-store` provides a `Store` trait, transactional `WriteBatch` values, and
+`SqliteStore`. `SqliteStore::open(path)` returns
+`Result<Arc<SqliteStore>, StoreError>`, creates or opens schema v1, and rejects
+a newer schema. One SQLite database is shared by broker state, events, and
+artifacts so a batch commits their records atomically. The connection uses an
+exclusive lock with no busy wait: a second live writer fails with
+`StoreError::WriterLocked`, and process exit releases the lock for a later
+recovery process. WAL with `synchronous=NORMAL` targets process crashes. It does
+not claim host power-loss durability.
 
-Event logs and artifact stores are in memory. Durable storage and authenticated
-control-plane identities remain future work. Remote provider transport, native
-sandboxing, and MCP interoperability are implemented.
+`Broker::recover(store)` validates persisted records and the event hash chain,
+restores grants, stable capability tokens, approvals, idempotency outcomes,
+events, artifacts, and the persistent ID high-water mark, then reconciles
+interrupted invocations. Recovery is fallible and does not execute providers.
+Provider trait objects are not serialized. `Broker::rebind_provider` installs an
+implementation only when its complete descriptor equals the persisted
+descriptor, including ID, version, schemas, effects, approval, idempotency, and
+declared cost. Existing tokens remain unavailable until their target is rebound.
+Capability issuance checks both the live registry and persistent records for
+token uniqueness.
+
+Persistent ID allocation advances the durable high-water mark before returning
+an ID. A later failure or crash can leave permanent ID gaps, but IDs are not
+reused. ID allocation, event append, artifact commit, provider registration,
+approval insertion, and control-plane issuance, delegation, derivation, and
+revocation return `Result`. Failed commits do not publish new event or artifact
+cache entries or control-plane mutations. A failed terminal settlement retains
+the previously committed estimates and surfaces structured `Unknown`.
+Registration and control-plane errors retain structured ID, storage, event,
+namespace, and provider-binding failures.
+
+Grant reservation and settlement plan exact snapshots for the full ancestor
+chain and commit them before publishing counter changes. Revocation uses the
+same per-grant budget locks as reservation and settlement, as well as the shared
+tree lock, so committed counters and revocation cannot overwrite one another.
+The declared estimate and one call attempt are reserved at every ancestor before
+provider execution. Completed calls adjust the estimate to actual cost atomically
+with their terminal event and idempotency outcome.
+
+Persistent invocations have `Requested`, `Reserved`, `Started`, and `Completed`
+stages. On restart, every non-completed record becomes `Unknown` with one
+terminal event, without provider re-execution. A requested-only interruption has
+no reserved budget. Reserved or started interruptions retain exactly the declared
+estimate and consumed call attempt; recovery never infers actual provider cost.
+A matching idempotency key is completed with structured `CallError::Unknown`, so
+replay returns that error instead of executing the provider, even when the
+reserved estimate exhausted the budget. Recovery does not overwrite a newer
+outcome owned by another invocation for the same key. Completed invocations are
+left unchanged, and repeated recovery is idempotent.
+
+In-memory constructors remain available for tests and the demo. Multiple live
+writers, online migration, replication, host power-loss durability, and
+authenticated control-plane identities are outside the current scope.
+
+## Trust boundary
+
+`ControlPlane`, provider registration through `Broker::register`, provider
+rebinding, and approval insertion through `Broker::grant_approval` are trusted
+in-process APIs. Agents receive only namespaces and opaque tokens.
+
+## Recovery and invariant tests
+
+The `test-util` feature enables the subprocess crash driver and gated crash
+controls used by `crates/agent9-broker/tests/recovery.rs`. These tests terminate
+real child processes after requested, reserved, started, provider-side-effect,
+and completed stages, then verify exact accounting, structured `Unknown` replay,
+stable tokens, no duplicate provider execution, and idempotent recovery. The
+crash controls are test support, not production crash hooks.
+
+Property tests in `agent9-grant` check accepted schema narrowing against
+generated JSON instances and checked reservation arithmetic at generated
+boundaries. `agent9-types` property-tests that accepted scope containment never
+broadens the set of matching concrete paths. Store, namespace, and restart
+suites also cover transaction rollback, writer exclusion, schema rejection,
+event-chain and artifact validation, token uniqueness, and descriptor-mismatch
+rejection.
 
 ## Demo
 

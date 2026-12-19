@@ -1,10 +1,11 @@
-//! Grants, attenuation, cascading revocation, and atomic budgets
-//! (DESIGN.md sections 2 and 4).
+//! Grants, attenuation, cascading revocation, and store-first atomic budgets.
 //!
-//! A grant is the unit of authority. Children may only narrow: rights,
-//! expiry, argument constraints, scopes, budget, delegation depth.
-//! Revocation cascades down the grant tree independently of namespaces —
-//! unmounting removes a name, revocation removes authority.
+//! A grant is the unit of authority. Children may only narrow rights, expiry,
+//! argument constraints, scopes, budget, and delegation depth. Reservation and
+//! settlement commit exact ancestor snapshots before publishing counters.
+//! Revocation shares their budget locks and commits before publishing
+//! revocation and cancellation. Revocation cascades independently of
+//! namespaces: unmounting removes a name, revocation removes authority.
 
 mod snapshot;
 
@@ -304,6 +305,12 @@ impl Grant {
         }
     }
 
+    /// Reserves exact ancestor snapshots and commits before publishing them.
+    ///
+    /// # Errors
+    ///
+    /// Returns an authority, budget, arithmetic, or commit error without
+    /// changing any in-memory counter in the chain.
     pub fn reserve_with(
         &self,
         estimated_cost: Money,
@@ -517,6 +524,12 @@ impl Grant {
         }
     }
 
+    /// Commits exact tree snapshots before publishing revocation and cancellation.
+    ///
+    /// # Errors
+    ///
+    /// Returns the commit error without changing in-memory revocation, counters,
+    /// or cancellation.
     pub fn revoke_with(
         &self,
         commit: impl FnOnce(&[GrantSnapshot]) -> Result<(), agent9_store::StoreError>,
@@ -592,6 +605,12 @@ impl Reservation {
         }
     }
 
+    /// Commits the estimate-to-actual adjustment before publishing counters.
+    ///
+    /// # Errors
+    ///
+    /// Returns a commit error and preserves the previously published estimates
+    /// and overflow state.
     pub fn settle_with(
         self,
         actual: Money,
@@ -632,6 +651,11 @@ impl Reservation {
         self.settle(Money::ZERO);
     }
 
+    /// Releases estimated cost without refunding the consumed call attempt.
+    ///
+    /// # Errors
+    ///
+    /// Returns a commit error and preserves the published estimates.
     pub fn release_with(
         self,
         commit: impl FnOnce(&[GrantSnapshot]) -> Result<(), agent9_store::StoreError>,
