@@ -55,6 +55,53 @@ impl Store for FailingStore {
     }
 }
 
+type CommitHook = Box<dyn FnOnce() + Send>;
+
+struct HookStore {
+    inner: Arc<SqliteStore>,
+    hook: Mutex<Option<CommitHook>>,
+}
+
+impl HookStore {
+    fn on_next_commit(&self, hook: impl FnOnce() + Send + 'static) {
+        *self.hook.lock().expect("commit hook poisoned") = Some(Box::new(hook));
+    }
+}
+
+impl std::fmt::Debug for HookStore {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("HookStore").finish_non_exhaustive()
+    }
+}
+
+impl IdAllocator for HookStore {
+    fn next_id(&self) -> Result<u64, IdGenError> {
+        self.inner.next_id()
+    }
+
+    fn reserve_next(&self, expected: u64, next: u64) -> Result<(), IdGenError> {
+        self.inner.reserve_next(expected, next)
+    }
+}
+
+impl Store for HookStore {
+    fn read(&self, namespace: Namespace, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        self.inner.read(namespace, key)
+    }
+
+    fn entries(&self, namespace: Namespace) -> Result<Vec<(Vec<u8>, Vec<u8>)>, StoreError> {
+        self.inner.entries(namespace)
+    }
+
+    fn commit(&self, batch: WriteBatch) -> Result<(), StoreError> {
+        let hook = self.hook.lock().expect("commit hook poisoned").take();
+        if let Some(hook) = hook {
+            hook();
+        }
+        self.inner.commit(batch)
+    }
+}
+
 struct TestProvider {
     descriptor: Arc<Descriptor>,
     calls: Arc<AtomicUsize>,
@@ -353,6 +400,121 @@ async fn restart_restores_authority_and_idempotency() {
     drop(restored_cap);
     drop(restored_parent);
     drop(restored_child);
+    drop(recovered);
+    drop(store);
+    remove_database(&path);
+}
+
+#[test]
+fn delegation_finalizes_revocation_during_commit_and_recovers_same_state() {
+    let path = database_path("delegation-revocation-finalization");
+    let sqlite = SqliteStore::open(&path).unwrap();
+    let store = Arc::new(HookStore {
+        inner: sqlite,
+        hook: Mutex::new(None),
+    });
+    let broker = Broker::recover(store.clone()).unwrap();
+    let control = ControlPlane::new(&broker);
+    let parent = control
+        .issue_grant(
+            PrincipalId::new(1),
+            Rights::INVOKE | Rights::DELEGATE,
+            limits(1),
+        )
+        .unwrap();
+    let parent_during_commit = parent.clone();
+    store.on_next_commit(move || parent_during_commit.revoke());
+
+    let child = control
+        .delegate(
+            &parent,
+            DelegationRequest {
+                principal: PrincipalId::new(2),
+                rights: Rights::INVOKE,
+                expires_at: in_seconds(1800),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    assert!(child.is_revoked());
+    assert!(child.cancellation().is_cancelled());
+    assert_eq!(parent.child_link_count(), 1);
+    assert!(Arc::ptr_eq(&broker.grant(child.id()).unwrap(), &child));
+    control.revoke(&parent).unwrap();
+    drop(broker);
+    drop(store);
+
+    let store = SqliteStore::open(&path).unwrap();
+    let recovered = Broker::recover(store.clone()).unwrap();
+    let restored_parent = recovered.grant(parent.id()).unwrap();
+    let restored_child = recovered.grant(child.id()).unwrap();
+    assert!(restored_parent.is_revoked());
+    assert!(restored_parent.cancellation().is_cancelled());
+    assert!(restored_child.is_revoked());
+    assert!(restored_child.cancellation().is_cancelled());
+    assert_eq!(restored_parent.child_link_count(), 1);
+    assert_eq!(restored_child.parent(), Some(parent.id()));
+    drop(recovered);
+    drop(store);
+    remove_database(&path);
+}
+
+#[test]
+fn delegation_finalizes_expiry_during_commit_and_recovers_same_state() {
+    let path = database_path("delegation-expiry-finalization");
+    let sqlite = SqliteStore::open(&path).unwrap();
+    let store = Arc::new(HookStore {
+        inner: sqlite,
+        hook: Mutex::new(None),
+    });
+    let broker = Broker::recover(store.clone()).unwrap();
+    let control = ControlPlane::new(&broker);
+    let mut parent_limits = limits(1);
+    parent_limits.expires_at = SystemTime::now() + Duration::from_millis(50);
+    let parent = control
+        .issue_grant(
+            PrincipalId::new(1),
+            Rights::INVOKE | Rights::DELEGATE,
+            parent_limits,
+        )
+        .unwrap();
+    store.on_next_commit(|| std::thread::sleep(Duration::from_millis(80)));
+
+    let child = control
+        .delegate(
+            &parent,
+            DelegationRequest {
+                principal: PrincipalId::new(2),
+                rights: Rights::INVOKE,
+                expires_at: parent.limits().expires_at,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    assert!(parent.is_expired());
+    assert_eq!(child.limits().expires_at, parent.limits().expires_at);
+    assert!(matches!(
+        child.check_invoke(),
+        Err(agent9_grant::GrantCheckError::Expired)
+    ));
+    assert_eq!(parent.child_link_count(), 1);
+    assert!(Arc::ptr_eq(&broker.grant(child.id()).unwrap(), &child));
+    drop(broker);
+    drop(store);
+
+    let store = SqliteStore::open(&path).unwrap();
+    let recovered = Broker::recover(store.clone()).unwrap();
+    let restored_parent = recovered.grant(parent.id()).unwrap();
+    let restored_child = recovered.grant(child.id()).unwrap();
+    assert!(restored_parent.is_expired());
+    assert!(matches!(
+        restored_child.check_invoke(),
+        Err(agent9_grant::GrantCheckError::Expired)
+    ));
+    assert_eq!(restored_parent.child_link_count(), 1);
+    assert_eq!(restored_child.parent(), Some(parent.id()));
     drop(recovered);
     drop(store);
     remove_database(&path);

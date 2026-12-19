@@ -1064,6 +1064,10 @@ impl<'a> ControlPlane<'a> {
         Ok(grant)
     }
 
+    /// Prepare and persist a child before linking and registering it.
+    /// Successful persistence makes finalization infallible. Concurrent parent
+    /// revocation produces a linked, revoked child, while parent expiry leaves
+    /// the child linked with its attenuated expiry.
     pub fn delegate(
         &self,
         parent: &Arc<agent9_grant::Grant>,
@@ -1083,7 +1087,7 @@ impl<'a> ControlPlane<'a> {
             },
             batch,
         )?;
-        let child = pending.commit()?;
+        let child = pending.commit();
         self.broker
             .grants
             .lock()
