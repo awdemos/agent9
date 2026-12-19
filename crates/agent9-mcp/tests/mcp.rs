@@ -110,6 +110,7 @@ async fn mcp_tool_through_broker() {
         .unwrap();
     let token = *ControlPlane::new(&broker)
         .issue_cap(target, g, TaskId::new(1))
+        .unwrap()
         .token_bytes();
     let out = broker
         .invoke(

@@ -9,12 +9,21 @@
 use agent9_grant::Grant;
 use agent9_types::{AgentPath, GrantId, ResourceId, Rights, TargetId};
 use rand::Rng;
-use std::collections::BTreeMap;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, RwLock};
 
 /// An opaque authority handle. Deliberately not `Serialize`: at an IPC
 /// boundary it is a random 256-bit token resolved by the broker, and even
 /// that token is useless without live grant state behind it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CapSnapshot {
+    pub token: [u8; 32],
+    pub target: TargetId,
+    pub grant: GrantId,
+    pub task: agent9_types::TaskId,
+}
+
 #[derive(Clone)]
 pub struct Cap {
     token: [u8; 32],
@@ -58,6 +67,15 @@ impl Cap {
     /// Constant-time-ish token comparison for the broker's handle table.
     pub fn token_bytes(&self) -> &[u8; 32] {
         &self.token
+    }
+
+    pub fn snapshot(&self) -> CapSnapshot {
+        CapSnapshot {
+            token: self.token,
+            target: self.target,
+            grant: self.grant.id(),
+            task: self.task,
+        }
     }
 }
 
@@ -138,6 +156,10 @@ impl NamespaceSnapshot {
 pub enum NamespaceError {
     #[error("path already mounted: {0}")]
     Duplicate(AgentPath),
+    #[error("duplicate capability token")]
+    DuplicateToken,
+    #[error("capability references missing grant: {0}")]
+    MissingGrant(GrantId),
     #[error("grant lacks MOUNT right")]
     MissingMountRight,
     #[error("grant lacks INVOKE right for capability mount")]
@@ -238,7 +260,7 @@ impl NamespaceBuilder {
 
 /// Registry mapping live capability tokens to their target, grant, and task.
 /// The broker resolves IPC tokens through this; agents never see it.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct CapRegistry {
     inner: RwLock<Vec<(Cap, TargetId)>>,
 }
@@ -248,12 +270,46 @@ impl CapRegistry {
         CapRegistry::default()
     }
 
-    pub fn register(&self, cap: Cap) {
+    pub fn register(&self, cap: Cap) -> Result<(), NamespaceError> {
         let target = cap.target();
+        let mut inner = self.inner.write().expect("cap registry poisoned");
+        if inner
+            .iter()
+            .any(|(existing, _)| existing.token_bytes() == cap.token_bytes())
+        {
+            return Err(NamespaceError::DuplicateToken);
+        }
+        inner.push((cap, target));
+        Ok(())
+    }
+
+    pub fn snapshots(&self) -> Vec<CapSnapshot> {
         self.inner
-            .write()
+            .read()
             .expect("cap registry poisoned")
-            .push((cap, target));
+            .iter()
+            .map(|(cap, _)| cap.snapshot())
+            .collect()
+    }
+
+    pub fn restore(
+        snapshots: Vec<CapSnapshot>,
+        grants: &HashMap<GrantId, Arc<Grant>>,
+    ) -> Result<CapRegistry, NamespaceError> {
+        let registry = CapRegistry::new();
+        for snapshot in snapshots {
+            let grant = grants
+                .get(&snapshot.grant)
+                .cloned()
+                .ok_or(NamespaceError::MissingGrant(snapshot.grant))?;
+            registry.register(Cap {
+                token: snapshot.token,
+                target: snapshot.target,
+                grant,
+                task: snapshot.task,
+            })?;
+        }
+        Ok(registry)
     }
 
     pub fn resolve(&self, token: &[u8; 32]) -> Option<(Cap, TargetId)> {
@@ -427,11 +483,65 @@ mod tests {
         let g = grant(Rights::INVOKE);
         let cap = Cap::new(TargetId::new(7), g, agent9_types::TaskId::new(1));
         let token = *cap.token_bytes();
-        reg.register(cap);
+        reg.register(cap).unwrap();
         let (resolved, target) = reg.resolve(&token).unwrap();
         assert_eq!(target, TargetId::new(7));
         assert_eq!(resolved.grant_id(), GrantId::new(1));
         assert!(reg.resolve(&[0u8; 32]).is_none());
+    }
+
+    #[test]
+    fn cap_registry_rejects_duplicate_tokens() {
+        let registry = CapRegistry::new();
+        let cap = Cap::new(
+            TargetId::new(7),
+            grant(Rights::INVOKE),
+            agent9_types::TaskId::new(1),
+        );
+        registry.register(cap.clone()).unwrap();
+        assert_eq!(
+            registry.register(cap).unwrap_err(),
+            NamespaceError::DuplicateToken
+        );
+    }
+
+    #[test]
+    fn cap_registry_restores_exact_snapshots() {
+        let registry = CapRegistry::new();
+        let grant = grant(Rights::INVOKE);
+        let cap = Cap::new(
+            TargetId::new(7),
+            grant.clone(),
+            agent9_types::TaskId::new(9),
+        );
+        let expected = cap.snapshot();
+        registry.register(cap).unwrap();
+        let encoded = serde_json::to_vec(&registry.snapshots()).unwrap();
+        let snapshots = serde_json::from_slice(&encoded).unwrap();
+        let grants = std::collections::HashMap::from([(GrantId::new(1), grant)]);
+
+        let restored = CapRegistry::restore(snapshots, &grants).unwrap();
+        let (cap, target) = restored.resolve(&expected.token).unwrap();
+        assert_eq!(cap.token_bytes(), &expected.token);
+        assert_eq!(target, expected.target);
+        assert_eq!(cap.grant_id(), expected.grant);
+        assert_eq!(cap.task(), expected.task);
+        assert!(Arc::ptr_eq(
+            cap.grant(),
+            grants.get(&expected.grant).unwrap()
+        ));
+    }
+
+    #[test]
+    fn cap_registry_restore_requires_grants() {
+        let cap = Cap::new(
+            TargetId::new(7),
+            grant(Rights::INVOKE),
+            agent9_types::TaskId::new(9),
+        );
+        let error = CapRegistry::restore(vec![cap.snapshot()], &std::collections::HashMap::new())
+            .unwrap_err();
+        assert_eq!(error, NamespaceError::MissingGrant(GrantId::new(1)));
     }
 
     #[allow(dead_code)]

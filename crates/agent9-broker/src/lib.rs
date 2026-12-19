@@ -7,14 +7,20 @@
 //! and budget reservation -> log Authorized -> execute with cancellation and
 //! deadline -> commit artifacts -> settle cost -> log terminal outcome.
 
+mod persistence;
+
+pub(crate) use persistence::{IdempotencyOutcome, IdempotencyRecord};
+
 use agent9_capability::{CallContext, CallError, Capability, Output, ScopedArtifactWriter};
 use agent9_event::{ArtifactStore, Event, EventError, EventLog};
-use agent9_grant::GrantCheckError;
+use agent9_grant::{Grant, GrantCheckError};
 use agent9_namespace::{Cap, CapRegistry};
+use agent9_store::{Store, StoreError, WriteBatch};
 use agent9_types::{
     ApprovalId, ApprovalRequirement, CapabilityId, GrantId, IdGen, IdGenError, InvocationId, Money,
     PrincipalId, TaskId, TerminalState,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -46,6 +52,10 @@ pub enum BrokerError {
     Id(#[from] IdGenError),
     #[error(transparent)]
     Event(#[from] EventError),
+    #[error(transparent)]
+    Storage(#[from] StoreError),
+    #[error("provider descriptor does not match the persisted target")]
+    ProviderBindingMismatch,
 }
 
 impl PartialEq for BrokerError {
@@ -54,6 +64,7 @@ impl PartialEq for BrokerError {
             (Self::UnknownHandle, Self::UnknownHandle)
             | (Self::InvalidTimeout, Self::InvalidTimeout)
             | (Self::InvalidApprovalExpiry, Self::InvalidApprovalExpiry)
+            | (Self::ProviderBindingMismatch, Self::ProviderBindingMismatch)
             | (Self::IdempotencyConflict, Self::IdempotencyConflict)
             | (Self::IdempotencyInFlight, Self::IdempotencyInFlight) => true,
             (Self::Grant(left), Self::Grant(right)) => left == right,
@@ -63,6 +74,7 @@ impl PartialEq for BrokerError {
             (Self::Provider(left), Self::Provider(right)) => left == right,
             (Self::Id(left), Self::Id(right)) => left == right,
             (Self::Event(left), Self::Event(right)) => left.to_string() == right.to_string(),
+            (Self::Storage(left), Self::Storage(right)) => left.to_string() == right.to_string(),
             _ => false,
         }
     }
@@ -74,7 +86,7 @@ impl Eq for BrokerError {}
 /// chain + capability identity and version + canonical arguments + request
 /// digest + expiry + nonce. Replaying an approval against altered arguments
 /// fails.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Approval {
     pub id: ApprovalId,
     pub principal: PrincipalId,
@@ -87,22 +99,6 @@ pub struct Approval {
     pub decided_by: PrincipalId,
 }
 
-#[derive(Clone, Debug)]
-enum IdempotencyOutcome {
-    InFlight,
-    Completed {
-        result: Result<Value, CallError>,
-        terminal: TerminalState,
-    },
-}
-
-#[derive(Clone, Debug)]
-struct IdempotencyRecord {
-    invocation: InvocationId,
-    request_digest: String,
-    outcome: IdempotencyOutcome,
-}
-
 struct InFlight {
     cancellation: tokio_util::sync::CancellationToken,
     grant_chain: Vec<GrantId>,
@@ -113,8 +109,11 @@ type FinalizationHook = Arc<dyn Fn(&Broker) + Send + Sync>;
 
 pub struct Broker {
     ids: IdGen,
+    store: Option<Arc<dyn Store>>,
     registry: CapRegistry,
+    grants: Mutex<HashMap<GrantId, Arc<Grant>>>,
     providers: Mutex<HashMap<agent9_types::TargetId, Arc<dyn Capability>>>,
+    provider_descriptors: Mutex<HashMap<agent9_types::TargetId, Arc<agent9_types::Descriptor>>>,
     events: Arc<EventLog>,
     artifacts: Arc<ArtifactStore>,
     approvals: Mutex<HashMap<ApprovalId, Approval>>,
@@ -133,8 +132,11 @@ impl Broker {
     pub fn new(events: Arc<EventLog>, artifacts: Arc<ArtifactStore>) -> Broker {
         Broker {
             ids: IdGen::new(),
+            store: None,
             registry: CapRegistry::new(),
+            grants: Mutex::new(HashMap::new()),
             providers: Mutex::new(HashMap::new()),
+            provider_descriptors: Mutex::new(HashMap::new()),
             events,
             artifacts,
             approvals: Mutex::new(HashMap::new()),
@@ -145,6 +147,77 @@ impl Broker {
             in_flight: Mutex::new(HashMap::new()),
             default_timeout: Duration::from_secs(30),
         }
+    }
+
+    pub fn recover(store: Arc<dyn Store>) -> Result<Broker, BrokerError> {
+        let events = EventLog::recover(store.clone())?;
+        let artifacts = ArtifactStore::recover(store.clone()).map_err(|error| match error {
+            agent9_event::ArtifactError::Storage(error) => BrokerError::Storage(error),
+            agent9_event::ArtifactError::Serialization(error) => {
+                BrokerError::Storage(StoreError::Serialization(error))
+            }
+            agent9_event::ArtifactError::NotFound(id) => BrokerError::Storage(
+                StoreError::InvalidRecord(format!("missing recovered artifact {id}")),
+            ),
+        })?;
+        let grants = persistence::load_grants(&store)?;
+        let registry = persistence::load_capabilities(&store, &grants)?;
+        let provider_descriptors = persistence::load_providers(&store)?;
+        let approvals = persistence::load_approvals(&store)?;
+        let idempotency = persistence::load_idempotency(&store)?;
+        let ids = persistence::persistent_ids(store.clone());
+        Ok(Broker {
+            ids,
+            store: Some(store),
+            registry,
+            grants: Mutex::new(grants),
+            providers: Mutex::new(HashMap::new()),
+            provider_descriptors: Mutex::new(provider_descriptors),
+            events,
+            artifacts,
+            approvals: Mutex::new(approvals),
+            control: Mutex::new(()),
+            idempotency: Mutex::new(idempotency),
+            #[cfg(test)]
+            finalization_hook: std::sync::OnceLock::new(),
+            in_flight: Mutex::new(HashMap::new()),
+            default_timeout: Duration::from_secs(30),
+        })
+    }
+
+    pub fn grant(&self, id: GrantId) -> Option<Arc<Grant>> {
+        self.grants
+            .lock()
+            .expect("grants poisoned")
+            .get(&id)
+            .cloned()
+    }
+
+    pub fn capability(&self, token: &[u8; 32]) -> Option<Cap> {
+        self.registry.resolve(token).map(|(cap, _)| cap)
+    }
+
+    pub fn rebind_provider(
+        &self,
+        target: agent9_types::TargetId,
+        provider: Arc<dyn Capability>,
+    ) -> Result<(), BrokerError> {
+        let expected = self
+            .provider_descriptors
+            .lock()
+            .expect("provider descriptors poisoned")
+            .get(&target)
+            .cloned()
+            .ok_or(BrokerError::ProviderBindingMismatch)?;
+        let descriptor = provider.descriptor();
+        if descriptor.id != expected.id || descriptor.version != expected.version {
+            return Err(BrokerError::ProviderBindingMismatch);
+        }
+        self.providers
+            .lock()
+            .expect("providers poisoned")
+            .insert(target, provider);
+        Ok(())
     }
 
     pub fn with_timeout(mut self, timeout: Duration) -> Broker {
@@ -171,7 +244,31 @@ impl Broker {
         &self,
         provider: Arc<dyn Capability>,
     ) -> Result<agent9_types::TargetId, BrokerError> {
+        let _guard = self.control.lock().expect("control poisoned");
         let target = self.ids.target()?;
+        let descriptor = provider.descriptor();
+        let mut batch = WriteBatch::new();
+        if self.store.is_some() {
+            persistence::put_provider(
+                &mut batch,
+                &persistence::ProviderRecord {
+                    target,
+                    descriptor: (*descriptor).clone(),
+                },
+            )?;
+        }
+        self.events.append_with(
+            Event::ProviderRegistered {
+                target,
+                capability: descriptor.id,
+                version: descriptor.version.clone(),
+            },
+            batch,
+        )?;
+        self.provider_descriptors
+            .lock()
+            .expect("provider descriptors poisoned")
+            .insert(target, descriptor);
         self.providers
             .lock()
             .expect("providers poisoned")
@@ -209,6 +306,7 @@ impl Broker {
         ttl: Duration,
         decided_by: PrincipalId,
     ) -> Result<ApprovalId, BrokerError> {
+        let _guard = self.control.lock().expect("control poisoned");
         let expires_at = SystemTime::now()
             .checked_add(ttl)
             .ok_or(BrokerError::InvalidApprovalExpiry)?;
@@ -226,6 +324,12 @@ impl Broker {
             nonce,
             decided_by,
         };
+        let mut batch = WriteBatch::new();
+        if self.store.is_some() {
+            persistence::put_approval(&mut batch, &approval)?;
+        }
+        self.events
+            .append_with(Event::ApprovalIssued { approval: id }, batch)?;
         self.approvals
             .lock()
             .expect("approvals poisoned")
@@ -457,6 +561,9 @@ impl Broker {
                 table.insert(
                     cache_key,
                     IdempotencyRecord {
+                        grant: grant.id(),
+                        capability: descriptor.id,
+                        key: key.to_string(),
                         invocation,
                         request_digest: digest.clone(),
                         outcome: IdempotencyOutcome::InFlight,
@@ -662,15 +769,43 @@ impl Broker {
                 error: error.to_string(),
             },
         };
-        if let Err(error) = self.events.append(terminal_event) {
-            apply_audit_failure(&mut terminal, &mut result, error.to_string());
+        let mut batch = WriteBatch::new();
+        let mut terminal_error = None;
+        if self.store.is_some() && cache_key.is_some() {
+            let recorded_result = match &result {
+                Ok(output) => Ok(output.value.clone()),
+                Err(error) => Err(error.clone()),
+            };
+            let record = IdempotencyRecord {
+                grant: grant.id(),
+                capability: descriptor.id,
+                key: idem_key.as_ref().expect("completed cache key").clone(),
+                invocation,
+                request_digest: digest.clone(),
+                outcome: IdempotencyOutcome::Completed {
+                    result: recorded_result,
+                    terminal,
+                },
+            };
+            if let Err(error) = persistence::put_idempotency(&mut batch, &record) {
+                terminal_error = Some(error.to_string());
+            }
+        }
+        if terminal_error.is_none()
+            && let Err(error) = self.events.append_with(terminal_event, batch)
+        {
+            terminal_error = Some(error.to_string());
+        }
+        let terminal_committed = terminal_error.is_none();
+        if let Some(error) = terminal_error {
+            apply_audit_failure(&mut terminal, &mut result, error);
         }
         if let (Some(cache_key), Some(table)) = (cache_key, table.as_mut()) {
             let replace = table.get(&cache_key).is_some_and(|record| {
                 record.invocation == invocation
                     && matches!(record.outcome, IdempotencyOutcome::InFlight)
             });
-            if replace {
+            if replace && (self.store.is_none() || terminal_committed) {
                 let recorded_result = match &result {
                     Ok(output) => Ok(output.value.clone()),
                     Err(error) => Err(error.clone()),
@@ -678,6 +813,9 @@ impl Broker {
                 table.insert(
                     cache_key,
                     IdempotencyRecord {
+                        grant: grant.id(),
+                        capability: descriptor.id,
+                        key: idem_key.as_ref().expect("completed cache key").clone(),
                         invocation,
                         request_digest: digest.clone(),
                         outcome: IdempotencyOutcome::Completed {
@@ -815,6 +953,8 @@ pub enum DeriveNamespaceError {
     Id(#[from] IdGenError),
     #[error(transparent)]
     Event(#[from] EventError),
+    #[error(transparent)]
+    Storage(#[from] StoreError),
 }
 
 impl PartialEq for DeriveNamespaceError {
@@ -828,6 +968,7 @@ impl PartialEq for DeriveNamespaceError {
             (Self::Namespace(left), Self::Namespace(right)) => left == right,
             (Self::Id(left), Self::Id(right)) => left == right,
             (Self::Event(left), Self::Event(right)) => left.to_string() == right.to_string(),
+            (Self::Storage(left), Self::Storage(right)) => left.to_string() == right.to_string(),
             _ => false,
         }
     }
@@ -865,10 +1006,33 @@ impl<'a> ControlPlane<'a> {
         target: agent9_types::TargetId,
         grant: Arc<agent9_grant::Grant>,
         task: TaskId,
-    ) -> Cap {
+    ) -> Result<Cap, DeriveNamespaceError> {
+        let _guard = self.broker.control.lock().expect("control poisoned");
         let cap = Cap::new(target, grant, task);
-        self.broker.registry.register(cap.clone());
-        cap
+        if self.broker.registry.resolve(cap.token_bytes()).is_some() {
+            return Err(agent9_namespace::NamespaceError::DuplicateToken.into());
+        }
+        if let Some(store) = &self.broker.store
+            && store
+                .read(agent9_store::Namespace::Capabilities, cap.token_bytes())?
+                .is_some()
+        {
+            return Err(agent9_namespace::NamespaceError::DuplicateToken.into());
+        }
+        let mut batch = WriteBatch::new();
+        if self.broker.store.is_some() {
+            persistence::put_capability(&mut batch, &cap.snapshot())?;
+        }
+        self.broker.events.append_with(
+            Event::CapabilityIssued {
+                target,
+                grant: cap.grant_id(),
+                task,
+            },
+            batch,
+        )?;
+        self.broker.registry.register(cap.clone())?;
+        Ok(cap)
     }
 
     pub fn issue_grant(
@@ -877,13 +1041,26 @@ impl<'a> ControlPlane<'a> {
         rights: agent9_types::Rights,
         limits: agent9_types::GrantLimits,
     ) -> Result<Arc<agent9_grant::Grant>, DeriveNamespaceError> {
+        let _guard = self.broker.control.lock().expect("control poisoned");
         let id = self.broker.ids.grant()?;
         let grant = agent9_grant::Grant::issue(id, principal, rights, limits);
-        self.broker.events.append(Event::GrantIssued {
-            grant: id,
-            principal,
-            parent: None,
-        })?;
+        let mut batch = WriteBatch::new();
+        if self.broker.store.is_some() {
+            persistence::put_grant(&mut batch, &grant.snapshot())?;
+        }
+        self.broker.events.append_with(
+            Event::GrantIssued {
+                grant: id,
+                principal,
+                parent: None,
+            },
+            batch,
+        )?;
+        self.broker
+            .grants
+            .lock()
+            .expect("grants poisoned")
+            .insert(id, grant.clone());
         Ok(grant)
     }
 
@@ -895,10 +1072,22 @@ impl<'a> ControlPlane<'a> {
         let _guard = self.broker.control.lock().expect("control poisoned");
         let id = self.broker.ids.grant()?;
         let child = parent.delegate(id, req)?;
-        self.broker.events.append(Event::GrantDelegated {
-            grant: id,
-            parent: parent.id(),
-        })?;
+        let mut batch = WriteBatch::new();
+        if self.broker.store.is_some() {
+            persistence::put_grant(&mut batch, &child.snapshot())?;
+        }
+        self.broker.events.append_with(
+            Event::GrantDelegated {
+                grant: id,
+                parent: parent.id(),
+            },
+            batch,
+        )?;
+        self.broker
+            .grants
+            .lock()
+            .expect("grants poisoned")
+            .insert(id, child.clone());
         Ok(child)
     }
 
@@ -943,7 +1132,7 @@ impl<'a> ControlPlane<'a> {
                             let grant =
                                 self.delegate(parent_cap.grant(), selected.delegation.clone())?;
                             issued.push(grant.clone());
-                            let cap = self.issue_cap(parent_cap.target(), grant, task);
+                            let cap = self.issue_cap(parent_cap.target(), grant, task)?;
                             builder.mount_capability(selected.path.as_str(), cap)?
                         }
                         agent9_namespace::Mount::Resource {
@@ -995,10 +1184,25 @@ impl<'a> ControlPlane<'a> {
     pub fn revoke(&self, grant: &Arc<agent9_grant::Grant>) -> Result<(), DeriveNamespaceError> {
         let _guard = self.broker.control.lock().expect("control poisoned");
         let tree = grant.revocation_tree();
-        grant.revoke();
-        for grant in tree {
-            self.broker.events.append(Event::GrantRevoked { grant })?;
+        let mut batch = WriteBatch::new();
+        if self.broker.store.is_some() {
+            let grants = self.broker.grants.lock().expect("grants poisoned");
+            for id in &tree {
+                let grant = grants.get(id).ok_or_else(|| {
+                    StoreError::InvalidRecord(format!("missing revocation grant {id}"))
+                })?;
+                let mut snapshot = grant.snapshot();
+                snapshot.revoked = true;
+                persistence::put_grant(&mut batch, &snapshot)?;
+            }
         }
+        self.broker.events.append_many_with(
+            tree.into_iter()
+                .map(|grant| Event::GrantRevoked { grant })
+                .collect(),
+            batch,
+        )?;
+        grant.revoke();
         Ok(())
     }
 }
@@ -1073,6 +1277,16 @@ mod tests {
                 *remaining = Some(successful - 1);
             }
             Ok(())
+        }
+    }
+
+    impl agent9_types::IdAllocator for FailSelectedCommit {
+        fn next_id(&self) -> Result<u64, IdGenError> {
+            Err(IdGenError::Storage("ID allocation unsupported".into()))
+        }
+
+        fn reserve_next(&self, _expected: u64, _next: u64) -> Result<(), IdGenError> {
+            Err(IdGenError::Storage("ID allocation unsupported".into()))
         }
     }
 
@@ -1173,6 +1387,7 @@ mod tests {
                 .unwrap();
             let token = *ControlPlane::new(&broker)
                 .issue_cap(target, grant.clone(), TaskId::new(1))
+                .unwrap()
                 .token_bytes();
             let key = "audit-key".to_string();
             Self {
@@ -1498,6 +1713,7 @@ mod tests {
             .unwrap();
         let token = *ControlPlane::new(&b)
             .issue_cap(target, grant, TaskId::new(1))
+            .unwrap()
             .token_bytes();
         let args = serde_json::json!({"idempotency_key": "terminal-lock"});
         let original = {

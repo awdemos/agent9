@@ -9,14 +9,14 @@ use agent9_event::ArtifactStore;
 use agent9_types::{ArtifactId, Descriptor, InvocationId, Money, TaskId};
 use async_trait::async_trait;
 use schemars::JsonSchema;
-use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, thiserror::Error)]
 pub enum CallError {
     #[error("argument validation failed: {0}")]
     Validation(String),
