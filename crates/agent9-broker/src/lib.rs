@@ -110,6 +110,8 @@ struct InFlight {
 
 #[cfg(test)]
 type FinalizationHook = Arc<dyn Fn(&Broker) + Send + Sync>;
+#[cfg(test)]
+type RevocationHook = Arc<dyn Fn() + Send + Sync>;
 
 pub struct Broker {
     ids: IdGen,
@@ -127,6 +129,8 @@ pub struct Broker {
     idempotency: Mutex<HashMap<(GrantId, CapabilityId, String), IdempotencyRecord>>,
     #[cfg(test)]
     finalization_hook: std::sync::OnceLock<FinalizationHook>,
+    #[cfg(test)]
+    revocation_hook: std::sync::OnceLock<RevocationHook>,
     /// Invocations currently in flight, for cancellation fan-out.
     in_flight: Mutex<HashMap<InvocationId, InFlight>>,
     default_timeout: Duration,
@@ -148,6 +152,8 @@ impl Broker {
             idempotency: Mutex::new(HashMap::new()),
             #[cfg(test)]
             finalization_hook: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            revocation_hook: std::sync::OnceLock::new(),
             in_flight: Mutex::new(HashMap::new()),
             default_timeout: Duration::from_secs(30),
         }
@@ -185,6 +191,8 @@ impl Broker {
             idempotency: Mutex::new(idempotency),
             #[cfg(test)]
             finalization_hook: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            revocation_hook: std::sync::OnceLock::new(),
             in_flight: Mutex::new(HashMap::new()),
             default_timeout: Duration::from_secs(30),
         })
@@ -784,7 +792,7 @@ impl Broker {
         let (args_tx, args_rx) = tokio::sync::oneshot::channel();
         let mut handle = tokio::spawn(async move {
             let args = args_rx.await.expect("broker sends args");
-            provider_for_task.invoke(args, cx_for_task).await
+            invoke_provider(provider_for_task, args, cx_for_task).await
         });
         let _ = args_tx.send(args);
         let abort = handle.abort_handle();
@@ -1086,6 +1094,17 @@ fn apply_audit_failure(
     *terminal = TerminalState::Unknown;
 }
 
+async fn invoke_provider(
+    provider: Arc<dyn Capability>,
+    args: Value,
+    cx: CallContext,
+) -> Result<Output, CallError> {
+    if cx.cancellation.is_cancelled() {
+        return Err(CallError::Cancelled);
+    }
+    provider.invoke(args, cx).await
+}
+
 fn provider_join_result(
     joined: Result<Result<Output, CallError>, tokio::task::JoinError>,
     aborted: Option<CallError>,
@@ -1385,7 +1404,10 @@ impl<'a> ControlPlane<'a> {
     pub fn revoke(&self, grant: &Arc<agent9_grant::Grant>) -> Result<(), DeriveNamespaceError> {
         let _guard = self.broker.control.lock().expect("control poisoned");
         self.broker.require_owned_grant(grant)?;
-        let tree = grant.revocation_tree();
+        #[cfg(test)]
+        if let Some(hook) = self.broker.revocation_hook.get() {
+            hook();
+        }
         let mut revocation_event_error = None;
         if let Err(error) = grant.revoke_with(|snapshots| {
             let mut batch = WriteBatch::new();
@@ -1395,8 +1417,9 @@ impl<'a> ControlPlane<'a> {
                 }
             }
             if let Err(error) = self.broker.events.append_many_with(
-                tree.into_iter()
-                    .map(|grant| Event::GrantRevoked { grant })
+                snapshots
+                    .iter()
+                    .map(|snapshot| Event::GrantRevoked { grant: snapshot.id })
                     .collect(),
                 batch,
             ) {
@@ -1830,6 +1853,43 @@ mod tests {
         fixture.assert_unknown_finalized();
     }
 
+    #[tokio::test]
+    async fn cancelled_provider_task_does_not_call_provider() {
+        let capability = CapabilityId::new(1);
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let provider: Arc<dyn Capability> = Arc::new(AuditProvider {
+            descriptor: Arc::new(agent9_types::Descriptor {
+                id: capability,
+                version: "0.1.0".into(),
+                input_schema: serde_json::from_value(serde_json::json!({})).unwrap(),
+                output_schema: serde_json::from_value(serde_json::json!({})).unwrap(),
+                effects: Default::default(),
+                approval: ApprovalRequirement::Never,
+                idempotency: agent9_types::IdempotencySemantics::None,
+                declared_cost: Money::ZERO,
+            }),
+            calls: calls.clone(),
+            progress: false,
+            provider_error: None,
+        });
+        let cancellation = tokio_util::sync::CancellationToken::new();
+        cancellation.cancel();
+        let (progress, _) = tokio::sync::mpsc::unbounded_channel();
+        let cx = CallContext {
+            task_id: TaskId::new(1),
+            invocation_id: InvocationId::new(1),
+            deadline: tokio::time::Instant::now(),
+            cancellation,
+            artifacts: ScopedArtifactWriter::new(ArtifactStore::new(), InvocationId::new(1)),
+            progress,
+        };
+
+        let result = invoke_provider(provider, Value::Null, cx).await;
+
+        assert!(matches!(result, Err(CallError::Cancelled)));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
     #[test]
     fn event_errors_preserve_their_sources() {
         #[derive(Debug)]
@@ -1974,6 +2034,93 @@ mod tests {
                 .iter()
                 .any(|entry| matches!(entry.event, Event::GrantDelegated { .. }))
         );
+    }
+
+    #[test]
+    fn revocation_events_match_locked_snapshot_tree() {
+        let nonce = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "agent9-revocation-tree-{}-{nonce}.sqlite3",
+            std::process::id()
+        ));
+        let store: Arc<dyn Store> = agent9_store::SqliteStore::open(&path).unwrap();
+        let broker = Broker::recover(store.clone()).unwrap();
+        let control = ControlPlane::new(&broker);
+        let parent = control
+            .issue_grant(
+                PrincipalId::new(1),
+                agent9_types::Rights::INVOKE | agent9_types::Rights::DELEGATE,
+                agent9_types::GrantLimits {
+                    expires_at: SystemTime::now() + Duration::from_secs(60),
+                    max_calls: None,
+                    max_cost: None,
+                    max_delegation_depth: 1,
+                    argument_schema: None,
+                    scopes: vec![],
+                },
+            )
+            .unwrap();
+        let pending = parent
+            .prepare_delegate(
+                broker.ids().grant().unwrap(),
+                agent9_grant::DelegationRequest {
+                    principal: PrincipalId::new(2),
+                    rights: agent9_types::Rights::INVOKE,
+                    expires_at: parent.limits().expires_at,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let injected = Arc::new(Mutex::new(None));
+        let injected_by_hook = injected.clone();
+        let pending = Arc::new(Mutex::new(Some(pending)));
+        let pending_by_hook = pending.clone();
+        assert!(
+            broker
+                .revocation_hook
+                .set(Arc::new(move || {
+                    let pending = pending_by_hook.lock().unwrap().take().unwrap();
+                    *injected_by_hook.lock().unwrap() = Some(pending.commit());
+                }))
+                .is_ok(),
+            "revocation hook is installed once"
+        );
+
+        control.revoke(&parent).unwrap();
+
+        let revoked: Vec<GrantId> = store
+            .entries(agent9_store::Namespace::Grants)
+            .unwrap()
+            .into_iter()
+            .filter_map(|(_, value)| {
+                let snapshot: agent9_grant::GrantSnapshot = serde_json::from_slice(&value).unwrap();
+                snapshot.revoked.then_some(snapshot.id)
+            })
+            .collect();
+        assert_eq!(revoked.len(), 2, "parent and injected child were persisted");
+        for grant in revoked {
+            let events = broker
+                .events()
+                .entries()
+                .iter()
+                .filter(|entry| {
+                    matches!(&entry.event, Event::GrantRevoked { grant: revoked } if *revoked == grant)
+                })
+                .count();
+            assert_eq!(events, 1, "revoked grant {grant:?} needs one event");
+        }
+        drop(injected);
+        drop(parent);
+        drop(broker);
+        drop(store);
+        for suffix in ["", "-wal", "-shm"] {
+            let mut file = path.as_os_str().to_os_string();
+            file.push(suffix);
+            let _ = std::fs::remove_file(file);
+        }
     }
 
     #[test]
