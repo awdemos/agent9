@@ -251,6 +251,51 @@ impl Capability for TestProvider {
     }
 }
 
+struct MutableProvider {
+    descriptor: Mutex<Descriptor>,
+    calls: AtomicUsize,
+    source: &'static str,
+}
+
+impl MutableProvider {
+    fn new(capability: CapabilityId, source: &'static str) -> Self {
+        Self {
+            descriptor: Mutex::new(Descriptor {
+                id: capability,
+                version: "1.0.0".into(),
+                input_schema: serde_json::from_value(serde_json::json!({})).unwrap(),
+                output_schema: serde_json::from_value(serde_json::json!({})).unwrap(),
+                effects: Default::default(),
+                approval: ApprovalRequirement::Always,
+                idempotency: IdempotencySemantics::KeyRequired,
+                declared_cost: Money::from_dollars(1),
+            }),
+            calls: AtomicUsize::new(0),
+            source,
+        }
+    }
+
+    fn mutate(&self, mutate: impl FnOnce(&mut Descriptor)) {
+        mutate(&mut self.descriptor.lock().expect("descriptor poisoned"));
+    }
+}
+
+#[async_trait::async_trait]
+impl Capability for MutableProvider {
+    fn descriptor(&self) -> Arc<Descriptor> {
+        Arc::new(self.descriptor.lock().expect("descriptor poisoned").clone())
+    }
+
+    async fn invoke(&self, _args: Value, _cx: CallContext) -> Result<Output, CallError> {
+        let calls = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+        Ok(Output {
+            value: serde_json::json!({"source": self.source, "calls": calls}),
+            artifacts: vec![],
+            cost: Money::ZERO,
+        })
+    }
+}
+
 fn limits(depth: u8) -> GrantLimits {
     GrantLimits {
         expires_at: in_seconds(3600),
@@ -1338,6 +1383,151 @@ async fn cancellation_during_started_commit_prevents_provider_execution() {
         "provider escaped Started cancellation: {result:?}"
     );
     assert_eq!(calls.load(Ordering::SeqCst), 0);
+    drop(broker);
+    drop(store);
+    remove_database(&path);
+}
+
+#[tokio::test]
+async fn registration_pins_mutable_provider_policy() {
+    let path = database_path("mutable-registration");
+    let store = SqliteStore::open(&path).unwrap();
+    let broker = Arc::new(Broker::recover(store.clone()).unwrap());
+    let capability = broker.ids().capability().unwrap();
+    let provider = Arc::new(MutableProvider::new(capability, "registered"));
+    let target = broker.register(provider.clone()).unwrap();
+    let grant = ControlPlane::new(&broker)
+        .issue_grant(PrincipalId::new(1), Rights::INVOKE, limits(0))
+        .unwrap();
+    let token = *ControlPlane::new(&broker)
+        .issue_cap(target, grant.clone(), TaskId::new(1))
+        .unwrap()
+        .token_bytes();
+    let args = serde_json::json!({
+        "idempotency_key": "registered-key",
+        "message": "registered policy",
+    });
+    let digest = Broker::request_digest(capability, "1.0.0", &args);
+    broker
+        .grant_approval(
+            grant.principal(),
+            grant.grant_chain(),
+            capability,
+            "1.0.0".into(),
+            digest.clone(),
+            Duration::from_secs(60),
+            PrincipalId::new(999),
+        )
+        .unwrap();
+    provider.mutate(|descriptor| {
+        descriptor.approval = ApprovalRequirement::Never;
+        descriptor.idempotency = IdempotencySemantics::None;
+        descriptor.declared_cost = Money::from_dollars(100);
+        descriptor.version = "9.9.9".into();
+    });
+
+    let first = broker
+        .invoke(&token, TaskId::new(1), args.clone())
+        .await
+        .unwrap();
+    assert_eq!(first.value["source"], "registered");
+    let replay = broker.invoke(&token, TaskId::new(1), args).await.unwrap();
+    assert_eq!(replay.value, first.value);
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(grant.calls_used(), 1);
+    assert_eq!(grant.cost_spent(), Money::ZERO);
+    let requested: Vec<_> = broker
+        .events()
+        .entries()
+        .iter()
+        .filter_map(|entry| match &entry.event {
+            Event::CapabilityRequested {
+                version,
+                request_digest,
+                ..
+            } => Some((version.clone(), request_digest.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(requested.len(), 2);
+    for (version, request_digest) in requested {
+        assert_eq!(version, "1.0.0");
+        assert_eq!(request_digest, digest);
+    }
+    for (_, value) in store.entries(Namespace::Invocations).unwrap() {
+        let record: agent9_broker::InvocationRecord = serde_json::from_slice(&value).unwrap();
+        assert_eq!(record.declared_cost, Money::from_dollars(1));
+    }
+    drop(broker);
+    drop(store);
+    remove_database(&path);
+}
+
+#[tokio::test]
+async fn rebind_pins_mutable_provider_policy() {
+    let path = database_path("mutable-rebind");
+    let store = SqliteStore::open(&path).unwrap();
+    let broker = Arc::new(Broker::recover(store.clone()).unwrap());
+    let capability = broker.ids().capability().unwrap();
+    let original = Arc::new(MutableProvider::new(capability, "original"));
+    let target = broker.register(original).unwrap();
+    let grant = ControlPlane::new(&broker)
+        .issue_grant(PrincipalId::new(1), Rights::INVOKE, limits(0))
+        .unwrap();
+    let token = *ControlPlane::new(&broker)
+        .issue_cap(target, grant.clone(), TaskId::new(1))
+        .unwrap()
+        .token_bytes();
+    let args = serde_json::json!({
+        "idempotency_key": "original-key",
+        "message": "original policy",
+    });
+    let digest = Broker::request_digest(capability, "1.0.0", &args);
+    broker
+        .grant_approval(
+            grant.principal(),
+            grant.grant_chain(),
+            capability,
+            "1.0.0".into(),
+            digest,
+            Duration::from_secs(60),
+            PrincipalId::new(999),
+        )
+        .unwrap();
+    broker
+        .invoke(&token, TaskId::new(1), args.clone())
+        .await
+        .unwrap();
+    drop(broker);
+    drop(store);
+
+    let store = SqliteStore::open(&path).unwrap();
+    let broker = Arc::new(Broker::recover(store.clone()).unwrap());
+    let rebound = Arc::new(MutableProvider::new(capability, "rebound"));
+    broker.rebind_provider(target, rebound.clone()).unwrap();
+    rebound.mutate(|descriptor| {
+        descriptor.approval = ApprovalRequirement::Never;
+        descriptor.idempotency = IdempotencySemantics::None;
+        descriptor.declared_cost = Money::ZERO;
+        descriptor.version = "9.9.9".into();
+    });
+    let unapproved = serde_json::json!({
+        "idempotency_key": "unapproved-key",
+        "message": "approval must still be required",
+    });
+    let error = broker
+        .invoke(&token, TaskId::new(1), unapproved)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, BrokerError::ApprovalRequired(_)),
+        "{error:?}"
+    );
+    assert_eq!(rebound.calls.load(Ordering::SeqCst), 0);
+
+    let replay = broker.invoke(&token, TaskId::new(1), args).await.unwrap();
+    assert_eq!(replay.value["source"], "original");
+    assert_eq!(rebound.calls.load(Ordering::SeqCst), 0);
     drop(broker);
     drop(store);
     remove_database(&path);
