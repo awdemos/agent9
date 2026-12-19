@@ -1,6 +1,6 @@
 use crate::{Namespace, Operation, Store, StoreError, WriteBatch};
 use agent9_types::{IdAllocator, IdGenError};
-use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, params};
+use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use std::fmt;
 use std::fs;
 use std::path::Path;
@@ -27,6 +27,11 @@ impl SqliteStore {
     /// Unsupported schema versions are rejected without migration.
     pub fn open(path: impl AsRef<Path>) -> Result<Arc<Self>, StoreError> {
         let path = path.as_ref();
+        if path.as_os_str().is_empty() || path == Path::new(":memory:") {
+            return Err(StoreError::InvalidRecord(
+                "store path must name a durable file".into(),
+            ));
+        }
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -44,8 +49,15 @@ impl SqliteStore {
                 "PRAGMA journal_mode = WAL;
                  PRAGMA synchronous = NORMAL;
                  PRAGMA foreign_keys = ON;
-                 PRAGMA locking_mode = EXCLUSIVE;
-                 CREATE TABLE IF NOT EXISTS records (
+                 PRAGMA locking_mode = EXCLUSIVE;",
+            )
+            .map_err(map_open_error)?;
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Exclusive)
+            .map_err(map_open_error)?;
+        transaction
+            .execute_batch(
+                "CREATE TABLE IF NOT EXISTS records (
                      namespace INTEGER NOT NULL,
                      key BLOB NOT NULL,
                      value BLOB NOT NULL,
@@ -53,7 +65,8 @@ impl SqliteStore {
                  );",
             )
             .map_err(map_open_error)?;
-        initialize_schema(&mut connection).map_err(map_store_open_error)?;
+        initialize_schema(&transaction).map_err(map_store_open_error)?;
+        transaction.commit().map_err(map_open_error)?;
 
         Ok(Arc::new(Self {
             connection: Mutex::new(connection),
@@ -143,6 +156,19 @@ impl Store for SqliteStore {
                         params![namespace as i64, key, value],
                     )?;
                 }
+                Operation::PutIfAbsent {
+                    namespace,
+                    key,
+                    value,
+                } => {
+                    reject_empty_key(&key)?;
+                    transaction
+                        .execute(
+                            "INSERT INTO records (namespace, key, value) VALUES (?1, ?2, ?3)",
+                            params![namespace as i64, &key, value],
+                        )
+                        .map_err(|error| map_put_if_absent_error(error, namespace, key))?;
+                }
                 Operation::Delete { namespace, key } => {
                     reject_empty_key(&key)?;
                     transaction.execute(
@@ -157,7 +183,7 @@ impl Store for SqliteStore {
     }
 }
 
-fn initialize_schema(connection: &mut Connection) -> Result<(), StoreError> {
+fn initialize_schema(connection: &Connection) -> Result<(), StoreError> {
     let stored = connection
         .query_row(
             "SELECT value FROM records WHERE namespace = ?1 AND key = ?2",
@@ -176,8 +202,7 @@ fn initialize_schema(connection: &mut Connection) -> Result<(), StoreError> {
                 "missing schema version metadata".into(),
             ));
         }
-        let transaction = connection.transaction()?;
-        transaction.execute(
+        connection.execute(
             "INSERT INTO records (namespace, key, value) VALUES (?1, ?2, ?3)",
             params![
                 Namespace::Meta as i64,
@@ -185,7 +210,7 @@ fn initialize_schema(connection: &mut Connection) -> Result<(), StoreError> {
                 SCHEMA_VERSION.to_be_bytes().as_slice()
             ],
         )?;
-        transaction.execute(
+        connection.execute(
             "INSERT INTO records (namespace, key, value) VALUES (?1, ?2, ?3)",
             params![
                 Namespace::Meta as i64,
@@ -193,7 +218,6 @@ fn initialize_schema(connection: &mut Connection) -> Result<(), StoreError> {
                 0_u64.to_be_bytes().as_slice()
             ],
         )?;
-        transaction.commit()?;
         return Ok(());
     };
 
@@ -226,6 +250,19 @@ fn reject_empty_key(key: &[u8]) -> Result<(), StoreError> {
         return Err(StoreError::InvalidRecord("empty key".into()));
     }
     Ok(())
+}
+
+fn map_put_if_absent_error(
+    error: rusqlite::Error,
+    namespace: Namespace,
+    key: Vec<u8>,
+) -> StoreError {
+    match error {
+        rusqlite::Error::SqliteFailure(code, _) if code.code == ErrorCode::ConstraintViolation => {
+            StoreError::RecordExists { namespace, key }
+        }
+        error => StoreError::Sqlite(error),
+    }
 }
 
 fn map_store_open_error(error: StoreError) -> StoreError {

@@ -107,6 +107,32 @@ fn second_live_writer_is_rejected() {
 }
 
 #[test]
+fn existing_store_rejects_second_live_writer() {
+    let database = TestDatabase::new("existing-writer-lock");
+    let initialized = SqliteStore::open(database.path()).unwrap();
+    drop(initialized);
+
+    let first = SqliteStore::open(database.path()).unwrap();
+    let error = SqliteStore::open(database.path()).unwrap_err();
+
+    assert!(
+        matches!(error, StoreError::WriterLocked),
+        "unexpected error: {error:?}"
+    );
+    drop(first);
+}
+
+#[test]
+fn non_durable_paths_are_rejected() {
+    for path in [Path::new(""), Path::new(":memory:")] {
+        assert!(
+            SqliteStore::open(path).is_err(),
+            "path {path:?} must not be accepted"
+        );
+    }
+}
+
+#[test]
 fn failed_new_store_initialization_rolls_back_all_metadata() {
     let database = TestDatabase::new("atomic-metadata-initialization");
     let connection = Connection::open(database.path()).unwrap();
