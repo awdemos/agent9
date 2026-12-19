@@ -416,6 +416,28 @@ async fn scoped_invocation_requires_covered_resources() {
         .await
         .expect("unscoped side-effecting invocation retains existing behavior");
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+    let unscoped_denied = [
+        serde_json::json!({"resources": null}),
+        serde_json::json!({"resources": "/repo/staging/config"}),
+        serde_json::json!({"resources": [42]}),
+        serde_json::json!({"resources": ["repo/staging/config"]}),
+        serde_json::json!({"resources": ["/repo/staging/*"]}),
+        serde_json::json!({"resources": ["/repo/staging/../production/config"]}),
+        serde_json::json!({"resources": []}),
+        serde_json::json!({"resources": [""]}),
+    ];
+    for args in unscoped_denied {
+        let error = b
+            .invoke(&unscoped_token, TaskId::new(1), args.clone())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, BrokerError::Denied(ref reason) if reason.contains("resource")),
+            "unscoped binding {args} produced {error}"
+        );
+    }
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
 }
 
 #[tokio::test]
