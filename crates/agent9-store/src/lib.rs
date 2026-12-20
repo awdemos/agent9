@@ -34,6 +34,11 @@ pub enum Operation {
         key: Vec<u8>,
         value: Vec<u8>,
     },
+    PutIfAbsent {
+        namespace: Namespace,
+        key: Vec<u8>,
+        value: Vec<u8>,
+    },
     Delete {
         namespace: Namespace,
         key: Vec<u8>,
@@ -52,6 +57,14 @@ impl WriteBatch {
 
     pub fn put(&mut self, namespace: Namespace, key: Vec<u8>, value: Vec<u8>) {
         self.operations.push(Operation::Put {
+            namespace,
+            key,
+            value,
+        });
+    }
+
+    pub fn put_if_absent(&mut self, namespace: Namespace, key: Vec<u8>, value: Vec<u8>) {
+        self.operations.push(Operation::PutIfAbsent {
             namespace,
             key,
             value,
@@ -89,4 +102,6 @@ pub enum StoreError {
     EventChain(String),
     #[error("invalid record: {0}")]
     InvalidRecord(String),
+    #[error("record already exists in namespace {namespace:?} with key {key:?}")]
+    RecordExists { namespace: Namespace, key: Vec<u8> },
 }

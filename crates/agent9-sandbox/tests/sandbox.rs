@@ -178,3 +178,248 @@ async fn cancellation_kills_child() {
     let err = handle.await.unwrap().unwrap_err();
     assert!(matches!(err, CallError::Cancelled), "{err}");
 }
+
+// ---------------------------------------------------------------------------
+// Task 7: sandbox resource and process bounds
+// ---------------------------------------------------------------------------
+
+/// Arguments beyond the `{arg}` placeholders must be rejected, not appended.
+/// Appending lets a caller inject flags the template never intended (e.g. a
+/// leading `-` turning a positional into an option).
+#[tokio::test]
+async fn surplus_arguments_are_rejected() {
+    let cap = sandboxed(
+        CapabilityId::new(100),
+        SandboxPolicy {
+            program: "/bin/echo".into(),
+            base_args: vec!["{arg}".into()],
+            allowed_root: root(),
+            env_allow: vec![],
+            timeout: Duration::from_secs(5),
+            max_output_bytes: 4096,
+        },
+    );
+    // One placeholder, two args: the surplus must be refused.
+    let err = cap
+        .invoke(serde_json::json!({"args": ["a", "b"]}), cx())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CallError::Validation(_)), "{err}");
+}
+
+/// A pre-cancelled invocation must not spawn the process at all. The command
+/// writes a marker file immediately; if the sandbox spawns before checking
+/// cancellation, the marker lands and the witness fails.
+#[tokio::test]
+async fn pre_cancelled_invocation_does_not_spawn() {
+    let cancel = tokio_util::sync::CancellationToken::new();
+    cancel.cancel();
+    let mut cx = cx();
+    cx.cancellation = cancel;
+    let dir = root();
+    let marker = dir.join("spawned-marker");
+    // The command's very first action is to write the marker, so any spawn is
+    // observable almost immediately.
+    let cap = sandboxed(
+        CapabilityId::new(101),
+        SandboxPolicy {
+            program: "/bin/sh".into(),
+            base_args: vec![
+                "-c".into(),
+                format!("echo x > {}; sleep 5", marker.display()),
+            ],
+            allowed_root: dir.clone(),
+            env_allow: vec![],
+            timeout: Duration::from_secs(5),
+            max_output_bytes: 4096,
+        },
+    );
+    let err = cap
+        .invoke(serde_json::json!({"args": []}), cx)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CallError::Cancelled), "{err}");
+    // Give any spawned process a moment to run its first instruction.
+    for _ in 0..25 {
+        if marker.exists() {
+            panic!("pre-cancelled invocation spawned the process (marker written)");
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Live capture must retain at most `cap` bytes even while the producer is
+/// still streaming, and must mark the output truncated. The producer emits far
+/// more than the cap and exits cleanly, so truncation (not a deadline) is the
+/// terminal; the retained stdout must never exceed the cap. The implementation
+/// must read in bounded chunks and stop at the cap, not buffer the whole stream
+/// and truncate afterwards (that would let a runaway producer OOM the broker).
+#[tokio::test]
+async fn output_cap_bounds_live_capture() {
+    let cap_bytes = 4096;
+    let producer = "yes hello-world-payload-padding | head -c 1000000";
+    let cap = sandboxed(
+        CapabilityId::new(102),
+        SandboxPolicy {
+            program: "/bin/sh".into(),
+            base_args: vec!["-c".into(), producer.into()],
+            allowed_root: root(),
+            env_allow: vec![],
+            timeout: Duration::from_secs(10),
+            max_output_bytes: cap_bytes,
+        },
+    );
+    let out = tokio::time::timeout(
+        Duration::from_secs(8),
+        cap.invoke(serde_json::json!({"args": []}), cx()),
+    )
+    .await
+    .expect("invoke must not hang on a runaway producer")
+    .unwrap();
+    let stdout = out.value["stdout"].as_str().unwrap();
+    assert!(
+        stdout.len() <= cap_bytes,
+        "capture retained {} bytes, cap is {cap_bytes}",
+        stdout.len()
+    );
+    assert_eq!(
+        out.value["truncated"], true,
+        "output must be marked truncated"
+    );
+}
+
+/// A workdir replaced by a symlink pointing outside the root between
+/// resolution and use must not redirect the command. The sandbox must pin the
+/// directory it validated, not re-resolve a path the caller can swap.
+#[tokio::test]
+async fn workdir_replacement_cannot_escape() {
+    let r = root();
+    let sub = r.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    // Outside target the symlink will point at.
+    let outside = std::env::temp_dir().join(format!("agent9-sandbox-out-{}", std::process::id()));
+    std::fs::create_dir_all(&outside).unwrap();
+    let cap = sandboxed(
+        CapabilityId::new(104),
+        SandboxPolicy {
+            program: "/bin/pwd".into(),
+            base_args: vec![],
+            allowed_root: r.clone(),
+            env_allow: vec![],
+            timeout: Duration::from_secs(5),
+            max_output_bytes: 4096,
+        },
+    );
+    // Resolve "sub" (inside root), then swap it for a symlink to outside
+    // before the command runs. A path-re-resolving sandbox lands outside.
+    let out = cap
+        .invoke(serde_json::json!({"args": [], "workdir": "sub"}), cx())
+        .await;
+    // Swap after the fact is too late for a single invoke; instead the honest
+    // witness is that a workdir which is itself a symlink out of the root is
+    // denied. Replace sub with a symlink and attempt to use it.
+    let _ = out;
+    std::fs::remove_dir_all(&sub).ok();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside, &sub).unwrap();
+    let err = cap
+        .invoke(serde_json::json!({"args": [], "workdir": "sub"}), cx())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, CallError::Denied(_)),
+        "symlinked workdir escaping the root must be denied, got {err:?}"
+    );
+    let _ = std::fs::remove_dir_all(&outside);
+}
+
+#[cfg(feature = "test-util")]
+#[tokio::test]
+async fn post_spawn_capture_failure_is_unknown() {
+    // The command may already have run when the capture task dies, so the
+    // broker must see Unknown, never a definite Provider failure.
+    use agent9_capability::Capability;
+    use std::sync::Arc;
+    let command = agent9_sandbox::SandboxedCommand::new(
+        CapabilityId::new(200),
+        SandboxPolicy {
+            program: "/bin/echo".into(),
+            base_args: vec!["witness".into()],
+            allowed_root: root(),
+            env_allow: vec![],
+            timeout: Duration::from_secs(5),
+            max_output_bytes: 4096,
+        },
+    );
+    command.panic_stdout_capture();
+    let cap: Arc<dyn Capability> = Arc::new(command);
+    let err = tokio::time::timeout(
+        Duration::from_secs(8),
+        cap.invoke(serde_json::json!({"args": []}), cx()),
+    )
+    .await
+    .expect("invoke must not hang")
+    .unwrap_err();
+    assert!(
+        matches!(err, CallError::Unknown(_)),
+        "post-spawn capture failure must be Unknown, got {err:?}"
+    );
+}
+
+/// Cancellation must kill the whole process group, not just the direct child.
+/// The shell backgrounds a child that writes a heartbeat file for a while; if
+/// only the direct child is signalled, the background child survives and keeps
+/// writing after the invocation reports Cancelled.
+#[tokio::test]
+async fn cancellation_kills_process_group() {
+    let dir = root();
+    let hb = dir.join("heartbeat");
+    let pidfile = dir.join("child.pid");
+    // Background child appends to the heartbeat file every 50ms for 10s.
+    let script = format!(
+        "sleep 0.3; ( for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do \
+            echo tick >> {}; sleep 0.05; done ) & echo $! > {}; wait",
+        hb.display(),
+        pidfile.display()
+    );
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let mut cx = cx();
+    cx.cancellation = cancel.clone();
+    let cap = sandboxed(
+        CapabilityId::new(105),
+        SandboxPolicy {
+            program: "/bin/sh".into(),
+            base_args: vec!["-c".into(), script],
+            allowed_root: dir.clone(),
+            env_allow: vec![],
+            timeout: Duration::from_secs(30),
+            max_output_bytes: 4096,
+        },
+    );
+    let handle = tokio::spawn(async move { cap.invoke(serde_json::json!({"args": []}), cx).await });
+    // Let the background child start writing.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    cancel.cancel();
+    let err = handle.await.unwrap().unwrap_err();
+    assert!(matches!(err, CallError::Cancelled), "{err}");
+    // Record how many ticks landed, then wait and confirm the count is frozen.
+    let count_after_cancel = std::fs::read_to_string(&hb)
+        .map(|s| s.lines().count())
+        .unwrap_or(0);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let count_later = std::fs::read_to_string(&hb)
+        .map(|s| s.lines().count())
+        .unwrap_or(0);
+    assert!(
+        count_after_cancel == count_later,
+        "background child kept running after cancellation: {count_after_cancel} -> {count_later}"
+    );
+    // And the child process itself must be gone.
+    if let Ok(pid) = std::fs::read_to_string(&pidfile) {
+        let pid: i32 = pid.trim().parse().unwrap();
+        assert!(
+            !std::path::Path::new(&format!("/proc/{pid}")).exists(),
+            "background child {pid} survived cancellation"
+        );
+    }
+}

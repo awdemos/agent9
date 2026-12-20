@@ -19,16 +19,19 @@ use agent9_capability::{CallContext, CallError, Capability, Output, ScopedArtifa
 use agent9_event::{ArtifactStore, Event, EventError, EventLog};
 use agent9_grant::{Grant, GrantCheckError};
 use agent9_namespace::{Cap, CapRegistry};
-use agent9_store::{Store, StoreError, WriteBatch};
+use agent9_store::{Namespace, Store, StoreError, WriteBatch};
 use agent9_types::{
-    ApprovalId, ApprovalRequirement, CapabilityId, GrantId, IdGen, IdGenError, InvocationId, Money,
-    PrincipalId, TaskId, TerminalState,
+    AgentPath, ApprovalId, ApprovalRequirement, CapabilityId, GrantId, IdGen, IdGenError,
+    InvocationId, Money, PrincipalId, TaskId, TerminalState,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
+
+const MAX_RESOURCE_BINDINGS: usize = 128;
+const MAX_RESOURCE_BINDING_BYTES: usize = 4096;
 
 #[derive(Debug, thiserror::Error)]
 pub enum BrokerError {
@@ -40,6 +43,8 @@ pub enum BrokerError {
     Denied(String),
     #[error("invalid grant schema: {0}")]
     InvalidGrantSchema(String),
+    #[error("invalid provider descriptor: {0}")]
+    InvalidProviderDescriptor(String),
     #[error("invocation timeout exceeds the supported deadline")]
     InvalidTimeout,
     #[error("approval expiry exceeds the supported system time")]
@@ -50,6 +55,8 @@ pub enum BrokerError {
     IdempotencyConflict,
     #[error("idempotency request is in flight")]
     IdempotencyInFlight,
+    #[error("approval {0:?} was already consumed by an earlier invocation")]
+    ApprovalConsumed(ApprovalId),
     #[error("provider error: {0}")]
     Provider(#[from] CallError),
     #[error(transparent)]
@@ -60,6 +67,11 @@ pub enum BrokerError {
     Storage(#[from] StoreError),
     #[error("provider descriptor does not match the persisted target")]
     ProviderBindingMismatch,
+    #[error("duplicate provider identity: {capability:?} version {version}")]
+    DuplicateProviderIdentity {
+        capability: CapabilityId,
+        version: String,
+    },
     #[error("grant is not registered with this broker: {0}")]
     UnregisteredGrant(GrantId),
 }
@@ -73,10 +85,24 @@ impl PartialEq for BrokerError {
             | (Self::ProviderBindingMismatch, Self::ProviderBindingMismatch)
             | (Self::IdempotencyConflict, Self::IdempotencyConflict)
             | (Self::IdempotencyInFlight, Self::IdempotencyInFlight) => true,
+            (
+                Self::DuplicateProviderIdentity {
+                    capability: left_capability,
+                    version: left_version,
+                },
+                Self::DuplicateProviderIdentity {
+                    capability: right_capability,
+                    version: right_version,
+                },
+            ) => left_capability == right_capability && left_version == right_version,
             (Self::Grant(left), Self::Grant(right)) => left == right,
             (Self::Denied(left), Self::Denied(right)) => left == right,
             (Self::InvalidGrantSchema(left), Self::InvalidGrantSchema(right)) => left == right,
+            (Self::InvalidProviderDescriptor(left), Self::InvalidProviderDescriptor(right)) => {
+                left == right
+            }
             (Self::ApprovalRequired(left), Self::ApprovalRequired(right)) => left == right,
+            (Self::ApprovalConsumed(left), Self::ApprovalConsumed(right)) => left == right,
             (Self::UnregisteredGrant(left), Self::UnregisteredGrant(right)) => left == right,
             (Self::Provider(left), Self::Provider(right)) => left == right,
             (Self::Id(left), Self::Id(right)) => left == right,
@@ -137,6 +163,11 @@ pub struct Broker {
     /// Invocations currently in flight, for cancellation fan-out.
     in_flight: Mutex<HashMap<InvocationId, InFlight>>,
     default_timeout: Duration,
+    /// Test-only: when set, `derive_namespace` mints each child capability with
+    /// this fixed token instead of a random one, so a regression test can force
+    /// an in-batch token collision deterministically. Never set in production.
+    #[cfg(feature = "test-util")]
+    forced_child_token: std::sync::Mutex<Option<[u8; 32]>>,
 }
 
 impl Broker {
@@ -159,6 +190,8 @@ impl Broker {
             revocation_hook: std::sync::OnceLock::new(),
             in_flight: Mutex::new(HashMap::new()),
             default_timeout: Duration::from_secs(30),
+            #[cfg(feature = "test-util")]
+            forced_child_token: std::sync::Mutex::new(None),
         }
     }
 
@@ -210,6 +243,8 @@ impl Broker {
             revocation_hook: std::sync::OnceLock::new(),
             in_flight: Mutex::new(HashMap::new()),
             default_timeout: Duration::from_secs(30),
+            #[cfg(feature = "test-util")]
+            forced_child_token: std::sync::Mutex::new(None),
         })
     }
 
@@ -249,7 +284,8 @@ impl Broker {
     /// # Errors
     ///
     /// Returns [`BrokerError::ProviderBindingMismatch`] for an unknown target or
-    /// any descriptor mismatch.
+    /// any descriptor mismatch, or [`BrokerError::InvalidProviderDescriptor`]
+    /// when either schema does not compile.
     pub fn rebind_provider(
         &self,
         target: agent9_types::TargetId,
@@ -263,6 +299,10 @@ impl Broker {
             .cloned()
             .ok_or(BrokerError::ProviderBindingMismatch)?;
         let descriptor = provider.descriptor();
+        validate_descriptor_input_schema(&descriptor)
+            .map_err(BrokerError::InvalidProviderDescriptor)?;
+        validate_descriptor_output_schema(&descriptor)
+            .map_err(BrokerError::InvalidProviderDescriptor)?;
         if !descriptors_match(&descriptor, &expected) {
             return Err(BrokerError::ProviderBindingMismatch);
         }
@@ -294,19 +334,40 @@ impl Broker {
     ///
     /// The caller binds the target into a `Cap` and mounts it. Agents never see
     /// the provider object. Persistent registration stores the complete
-    /// descriptor before publishing either provider map.
+    /// descriptor before publishing either provider map. A `(CapabilityId,
+    /// version)` pair identifies at most one provider; different versions remain
+    /// distinct because approvals bind the exact version.
     ///
     /// # Errors
     ///
-    /// Returns ID allocation, serialization, event, or storage errors. A failed
-    /// commit can leave a durable ID gap but does not publish the provider.
+    /// Returns ID allocation, serialization, event, storage, invalid descriptor,
+    /// or duplicate identity errors. A failed commit can leave a durable ID gap
+    /// but does not publish the provider.
     pub fn register(
         &self,
         provider: Arc<dyn Capability>,
     ) -> Result<agent9_types::TargetId, BrokerError> {
         let _guard = self.control.lock().expect("control poisoned");
-        let target = self.ids.target()?;
         let descriptor = provider.descriptor();
+        validate_descriptor_input_schema(&descriptor)
+            .map_err(BrokerError::InvalidProviderDescriptor)?;
+        validate_descriptor_output_schema(&descriptor)
+            .map_err(BrokerError::InvalidProviderDescriptor)?;
+        if self
+            .provider_descriptors
+            .lock()
+            .expect("provider descriptors poisoned")
+            .values()
+            .any(|registered| {
+                registered.id == descriptor.id && registered.version == descriptor.version
+            })
+        {
+            return Err(BrokerError::DuplicateProviderIdentity {
+                capability: descriptor.id,
+                version: descriptor.version.clone(),
+            });
+        }
+        let target = self.ids.target()?;
         let mut batch = WriteBatch::new();
         if self.store.is_some() {
             persistence::put_provider(
@@ -437,13 +498,8 @@ impl Broker {
         let approvals = self.approvals.lock().expect("approvals poisoned");
         let approval = approvals
             .values()
-            .find(|a| {
-                a.principal == principal
-                    && a.capability == descriptor.id
-                    && a.capability_version == descriptor.version
-                    && a.request_digest == digest
-                    && a.expires_at > SystemTime::now()
-                    && a.grant_chain == grant_chain
+            .find(|approval| {
+                Self::approval_matches(approval, descriptor, principal, &grant_chain, digest)
             })
             .map(|approval| approval.id);
         if let Some(approval) = approval {
@@ -453,6 +509,43 @@ impl Broker {
         }
     }
 
+    fn recheck_approval(
+        &self,
+        selected: Option<ApprovalId>,
+        descriptor: &agent9_types::Descriptor,
+        principal: PrincipalId,
+        grant: &agent9_grant::Grant,
+        digest: &str,
+    ) -> Result<Option<ApprovalId>, BrokerError> {
+        let Some(selected) = selected else {
+            return Ok(None);
+        };
+        let grant_chain = grant.grant_chain();
+        let approvals = self.approvals.lock().expect("approvals poisoned");
+        if approvals.get(&selected).is_some_and(|approval| {
+            Self::approval_matches(approval, descriptor, principal, &grant_chain, digest)
+        }) {
+            Ok(Some(selected))
+        } else {
+            Err(BrokerError::ApprovalRequired(ApprovalId::new(0)))
+        }
+    }
+
+    fn approval_matches(
+        approval: &Approval,
+        descriptor: &agent9_types::Descriptor,
+        principal: PrincipalId,
+        grant_chain: &[GrantId],
+        digest: &str,
+    ) -> bool {
+        approval.principal == principal
+            && approval.capability == descriptor.id
+            && approval.capability_version == descriptor.version
+            && approval.request_digest == digest
+            && approval.expires_at > SystemTime::now()
+            && approval.grant_chain == grant_chain
+    }
+
     /// Canonical digest of an invocation: blake3 over the capability identity,
     /// version, and sorted-key JSON serialization of the arguments. serde_json
     /// maps are BTreeMap-ordered by default, so this is stable.
@@ -460,27 +553,35 @@ impl Broker {
         capability: CapabilityId,
         capability_version: &str,
         args: &Value,
-    ) -> String {
+    ) -> Result<String, BrokerError> {
         let mut hasher = blake3::Hasher::new();
         hasher.update(&capability.get().to_le_bytes());
         hasher.update(&[0u8]);
         hasher.update(capability_version.as_bytes());
         hasher.update(&[0u8]);
-        let payload = serde_json::to_vec(args).unwrap_or_default();
+        let payload = serde_json::to_vec(args)
+            .map_err(|_| BrokerError::Denied("request arguments could not be serialized".into()))?;
         hasher.update(&payload);
-        hasher.finalize().to_hex().to_string()
+        Ok(hasher.finalize().to_hex().to_string())
     }
 
     /// Resolves an opaque token and invokes through the live registered grant.
     ///
     /// A completed keyed replay returns its recorded outcome before the budget
-    /// check, including structured `Unknown` after budget exhaustion.
+    /// check, including structured `Unknown` after budget exhaustion. Approval
+    /// bindings and expiry are rechecked while holding the budget locks. An
+    /// expired deadline cannot enter the provider, and aborting a provider after
+    /// entry produces `Unknown` while retaining its declared estimate. Scoped
+    /// side-effecting calls must declare absolute concrete `resources` covered
+    /// by every scoped grant in the ancestor chain. Supplied bindings are limited
+    /// to 128 entries of at most 4096 bytes each.
     ///
     /// # Errors
     ///
     /// Returns handle, authority, approval, idempotency, provider, ID, event, or
-    /// storage errors. An interrupted or audit-incomplete provider outcome is
-    /// `Unknown`; recovery never re-executes its provider.
+    /// storage errors. Interrupted and audit-incomplete outcomes, plus successful
+    /// provider output that violates its descriptor, are `Unknown`; recovery
+    /// never re-executes a provider.
     pub async fn invoke(
         self: &Arc<Self>,
         token: &[u8; 32],
@@ -513,7 +614,7 @@ impl Broker {
         let (provider, descriptor) = self.lookup(&cap)?;
 
         // 1. Canonical digest + request lineage.
-        let digest = Self::request_digest(descriptor.id, &descriptor.version, &args);
+        let digest = Self::request_digest(descriptor.id, &descriptor.version, &args)?;
         let idempotency_key = if matches!(
             descriptor.idempotency,
             agent9_types::IdempotencySemantics::KeyRequired
@@ -554,7 +655,7 @@ impl Broker {
         )?;
         crash_after("requested");
 
-        // 2. Revocation / deadline / rights + approval policy.
+        // 2. Authority, scoped resources, descriptor input, and approval policy.
         if let Err(error) = grant.check_authority() {
             return Err(self.deny(invocation_record, &error.to_string()));
         }
@@ -568,13 +669,21 @@ impl Broker {
                 ),
             ));
         }
-        let approval = match self.check_approval(&descriptor, grant.principal(), &grant, &digest) {
-            Ok(approval) => approval,
+        if let Err(reason) = self.validate_resource_bindings(&grant, &descriptor, &args) {
+            return Err(self.deny(invocation_record, &reason));
+        }
+        let input_validator = match jsonschema::validator_for(descriptor.input_schema.as_value()) {
+            Ok(validator) => validator,
             Err(error) => {
-                self.persist_denial(invocation_record, &error.to_string())?;
-                return Err(error);
+                return Err(self.deny(
+                    invocation_record,
+                    &format!("invalid provider input schema: {error}"),
+                ));
             }
         };
+        if !input_validator.is_valid(&args) {
+            return Err(self.deny(invocation_record, "provider input schema violation"));
+        }
 
         // 3. Grant argument constraints (narrowing schemas on the grant).
         if let Some(schema) = &grant.limits().argument_schema {
@@ -612,7 +721,25 @@ impl Broker {
                 let mut replay_terminal = None;
                 let replay = if let Some(record) = table.get(&cache_key) {
                     if record.request_digest != digest {
-                        Some(Err(BrokerError::IdempotencyConflict))
+                        // A reserved key carrying a different digest is a
+                        // conflict, but the approval check runs first:
+                        // approvals bind to one specific request, so an
+                        // unapproved altered request must report
+                        // ApprovalRequired rather than the conflict. Only
+                        // an approved altered request surfaces the conflict.
+                        drop(table);
+                        match self.check_approval(&descriptor, grant.principal(), &grant, &digest) {
+                            Ok(_) => {}
+                            Err(error) => {
+                                self.persist_denial(invocation_record, &error.to_string())?;
+                                return Err(error);
+                            }
+                        }
+                        let result = Err(BrokerError::IdempotencyConflict);
+                        if let Err(error) = &result {
+                            self.persist_denial(invocation_record, &error.to_string())?;
+                        }
+                        return result;
                     } else {
                         // Replay: return the recorded outcome, never re-execute.
                         Some(match &record.outcome {
@@ -620,6 +747,7 @@ impl Broker {
                             IdempotencyOutcome::Completed {
                                 result: Ok(value),
                                 terminal,
+                                artifacts,
                             } => {
                                 replay_terminal = Some(*terminal);
                                 replay_event = Some(Event::InvocationSucceeded {
@@ -628,13 +756,14 @@ impl Broker {
                                 });
                                 Ok(Output {
                                     value: value.clone(),
-                                    artifacts: vec![],
+                                    artifacts: artifacts.clone(),
                                     cost: Money::ZERO,
                                 })
                             }
                             IdempotencyOutcome::Completed {
                                 result: Err(error),
                                 terminal,
+                                ..
                             } => {
                                 replay_terminal = Some(*terminal);
                                 replay_event = Some(Event::InvocationFailed {
@@ -685,32 +814,81 @@ impl Broker {
             agent9_types::IdempotencySemantics::None => None,
         };
 
+        // Approvals are checked after the replay lookup, but before any
+        // conflict is reported: a reserved key carrying a different digest is
+        // a digest conflict that fails authorization regardless (approval
+        // never carries), so the caller always sees ApprovalRequired for an
+        // unapproved altered request. A completed keyed replay is different:
+        // it replays the recorded outcome without executing, so it neither
+        // needs nor consumes an approval. A failed check must not strand the
+        // key this invocation just reserved.
+        let approval = match self.check_approval(&descriptor, grant.principal(), &grant, &digest) {
+            Ok(approval) => approval,
+            Err(error) => {
+                self.persist_denial(invocation_record, &error.to_string())?;
+                self.remove_new_idempotency(
+                    invocation,
+                    grant.id(),
+                    descriptor.id,
+                    idem_key.as_deref(),
+                );
+                return Err(error);
+            }
+        };
+
         if let Err(error) = grant.check_invoke() {
             let denial = self.deny(invocation_record, &error.to_string());
             self.remove_new_idempotency(invocation, grant.id(), descriptor.id, idem_key.as_deref());
             return Err(denial);
         }
 
-        // 5. Atomically reserve budget and authorize the persisted invocation.
+        // 5. Recheck approval and atomically reserve and authorize under budget locks.
         invocation_record.stage = InvocationStage::Reserved;
-        let mut authorized_events = Vec::with_capacity(2);
-        if let Some(approval) = approval {
-            authorized_events.push(Event::ApprovalGranted {
-                invocation,
-                approval,
-            });
-        }
-        authorized_events.push(Event::InvocationAuthorized { invocation });
         let mut authorization_event_error = None;
+        let mut approval_recheck_error = None;
         let reservation = grant.reserve_with(descriptor.declared_cost, |snapshots| {
+            let approval = match self.recheck_approval(
+                approval,
+                &descriptor,
+                grant.principal(),
+                &grant,
+                &digest,
+            ) {
+                Ok(approval) => approval,
+                Err(error) => {
+                    approval_recheck_error = Some(error);
+                    return Err(StoreError::InvalidRecord(
+                        "approval expired before authorization".into(),
+                    ));
+                }
+            };
+            let mut authorized_events = Vec::with_capacity(2);
+            if let Some(approval) = approval {
+                // Consume the approval: an approval authorizes exactly one
+                // invocation. Remove it from memory here and delete the
+                // durable record in the same batch so a restart cannot
+                // resurrect a spent approval.
+                self.approvals
+                    .lock()
+                    .expect("approvals poisoned")
+                    .remove(&approval);
+                authorized_events.push(Event::ApprovalGranted {
+                    invocation,
+                    approval,
+                });
+            }
+            authorized_events.push(Event::InvocationAuthorized { invocation });
             let mut batch = WriteBatch::new();
             if self.store.is_some() {
                 for snapshot in snapshots {
                     persistence::put_grant(&mut batch, snapshot)?;
                 }
                 persistence::put_invocation(&mut batch, &invocation_record)?;
+                if let Some(approval) = approval {
+                    batch.delete(Namespace::Approvals, approval.get().to_be_bytes().to_vec());
+                }
                 if let Some(key) = &idem_key {
-                    persistence::put_idempotency(
+                    persistence::reserve_idempotency(
                         &mut batch,
                         &IdempotencyRecord {
                             grant: grant.id(),
@@ -744,9 +922,12 @@ impl Broker {
                 return Err(denial);
             }
             Err(agent9_grant::GrantTransactionError::Store(error)) => {
-                let original = match authorization_event_error {
-                    Some(event_error) => BrokerError::Event(event_error),
-                    None => BrokerError::Storage(error),
+                let original = match approval_recheck_error {
+                    Some(approval_error) => approval_error,
+                    None => match authorization_event_error {
+                        Some(event_error) => BrokerError::Event(event_error),
+                        None => BrokerError::Storage(error),
+                    },
                 };
                 let denial = self.persist_denial(invocation_record, &original.to_string());
                 self.remove_new_idempotency(
@@ -762,6 +943,17 @@ impl Broker {
         crash_after("reserved");
 
         // 6. Execute with deadline + cancellation.
+        if tokio::time::Instant::now() >= deadline {
+            let error = CallError::Deadline;
+            self.cleanup_pre_start(
+                invocation_record,
+                descriptor.id,
+                idem_key.as_deref(),
+                reservation,
+                &error.to_string(),
+            )?;
+            return Err(BrokerError::Provider(error));
+        }
         let cancel = grant.cancellation().child_token();
         let (progress_tx, mut progress_rx) = tokio::sync::mpsc::unbounded_channel();
         let cx = CallContext {
@@ -801,14 +993,14 @@ impl Broker {
         }
         crash_after("started");
 
-        // Drain provider progress notes into the event log.
+        // Drain progress notes with attribution from the broker-owned channel.
         let events_for_progress = self.events.clone();
         let (progress_shutdown_tx, progress_shutdown_rx) = tokio::sync::oneshot::channel();
         let progress_task = tokio::spawn(async move {
             let mut shutdown = progress_shutdown_rx;
             let record = |note: agent9_capability::ProgressNote| -> Result<(), BrokerError> {
                 events_for_progress.append(Event::InvocationProgress {
-                    invocation: note.invocation,
+                    invocation,
                     note: note.note,
                 })?;
                 Ok(())
@@ -838,36 +1030,77 @@ impl Broker {
         // instead of unwinding into the broker (DESIGN.md section 6).
         let provider_for_task = provider.clone();
         let cx_for_task = cx.clone();
+        let provider_entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let entered_for_task = provider_entered.clone();
         let (args_tx, args_rx) = tokio::sync::oneshot::channel();
         let mut handle = tokio::spawn(async move {
             let args = args_rx.await.expect("broker sends args");
-            invoke_provider(provider_for_task, args, cx_for_task).await
+            invoke_provider(provider_for_task, args, cx_for_task, entered_for_task).await
         });
         let _ = args_tx.send(args);
         let abort = handle.abort_handle();
         let outcome = tokio::select! {
             biased;
-            joined = &mut handle => provider_join_result(joined, None),
+            joined = &mut handle => provider_join_result(
+                joined,
+                None,
+                provider_entered.load(std::sync::atomic::Ordering::SeqCst),
+            ),
             _ = cancel.cancelled() => {
                 abort.abort();
-                provider_join_result(handle.await, Some(CallError::Cancelled))
+                provider_join_result(
+                    handle.await,
+                    Some(CallError::Cancelled),
+                    provider_entered.load(std::sync::atomic::Ordering::SeqCst),
+                )
             }
             _ = tokio::time::sleep_until(cx.deadline) => {
                 abort.abort();
-                provider_join_result(handle.await, Some(CallError::Deadline))
+                provider_join_result(
+                    handle.await,
+                    Some(CallError::Deadline),
+                    provider_entered.load(std::sync::atomic::Ordering::SeqCst),
+                )
             }
         };
         self.in_flight
             .lock()
             .expect("in-flight poisoned")
             .remove(&invocation);
-        drop(cx);
         let _ = progress_shutdown_tx.send(());
         let mut audit_error = match progress_task.await {
             Ok(Ok(())) => None,
             Ok(Err(error)) => Some(error.to_string()),
             Err(error) => Some(format!("progress task failed: {error}")),
         };
+
+        let outcome = outcome.and_then(|output| {
+            let written = cx.artifacts.written();
+            if let Some(artifact) = output
+                .artifacts
+                .iter()
+                .find(|artifact| !written.contains(artifact))
+            {
+                return Err(CallError::Unknown(format!(
+                    "provider returned an artifact outside its invocation: {artifact}"
+                )));
+            }
+            let validator = match jsonschema::validator_for(descriptor.output_schema.as_value()) {
+                Ok(validator) => validator,
+                Err(error) => {
+                    return Err(CallError::Unknown(format!(
+                        "invalid provider output schema: {error}"
+                    )));
+                }
+            };
+            if validator.is_valid(&output.value) {
+                Ok(output)
+            } else {
+                Err(CallError::Unknown(
+                    "provider output schema violation".into(),
+                ))
+            }
+        });
 
         // 7. Settle budget, log terminal outcome, record idempotency result.
         let (actual, mut terminal, mut result) = match outcome {
@@ -903,7 +1136,18 @@ impl Broker {
         {
             hook(self.as_ref());
         }
-        let terminal_event = match &result {
+        let mut terminal_events = match &result {
+            Ok(output) => output
+                .artifacts
+                .iter()
+                .map(|artifact| Event::ArtifactCommitted {
+                    invocation,
+                    artifact: *artifact,
+                })
+                .collect(),
+            Err(_) => Vec::new(),
+        };
+        terminal_events.push(match &result {
             Ok(_) => Event::InvocationSucceeded {
                 invocation,
                 terminal,
@@ -913,7 +1157,7 @@ impl Broker {
                 terminal,
                 error: error.to_string(),
             },
-        };
+        });
         invocation_record.stage = InvocationStage::Completed;
         invocation_record.terminal = Some(terminal);
         let completed = cache_key.as_ref().map(|_| IdempotencyRecord {
@@ -928,6 +1172,10 @@ impl Broker {
                     Err(error) => Err(error.clone()),
                 },
                 terminal,
+                artifacts: match &result {
+                    Ok(output) => output.artifacts.clone(),
+                    Err(_) => vec![],
+                },
             },
         });
         let mut terminal_event_error = None;
@@ -939,10 +1187,10 @@ impl Broker {
                 }
                 persistence::put_invocation(&mut batch, &invocation_record)?;
                 if let Some(completed) = &completed {
-                    persistence::put_idempotency(&mut batch, completed)?;
+                    persistence::finalize_idempotency(&mut batch, completed)?;
                 }
             }
-            if let Err(error) = self.events.append_with(terminal_event, batch) {
+            if let Err(error) = self.events.append_many_with(terminal_events, batch) {
                 terminal_event_error = Some(error.to_string());
                 return Err(StoreError::InvalidRecord(
                     "terminal event commit failed".into(),
@@ -980,12 +1228,17 @@ impl Broker {
                         outcome: IdempotencyOutcome::Completed {
                             result: recorded_result,
                             terminal,
+                            artifacts: match &result {
+                                Ok(output) => output.artifacts.clone(),
+                                Err(_) => vec![],
+                            },
                         },
                     },
                 );
             }
         }
 
+        cx.artifacts.close();
         result.map_err(BrokerError::Provider)
     }
 
@@ -1001,6 +1254,60 @@ impl Broker {
             .collect();
         for token in tokens {
             token.cancel();
+        }
+    }
+
+    fn cleanup_pre_start(
+        &self,
+        mut record: InvocationRecord,
+        capability: CapabilityId,
+        idem_key: Option<&str>,
+        reservation: agent9_grant::Reservation,
+        reason: &str,
+    ) -> Result<(), BrokerError> {
+        let invocation = record.invocation;
+        let grant = record.grant;
+        record.stage = InvocationStage::Completed;
+        record.terminal = Some(TerminalState::Cancelled);
+        let mut cleanup_event_error = None;
+        let cleanup = reservation.release_with(|snapshots| {
+            let mut batch = WriteBatch::new();
+            if self.store.is_some() {
+                for snapshot in snapshots {
+                    persistence::put_grant(&mut batch, snapshot)?;
+                }
+                persistence::put_invocation(&mut batch, &record)?;
+                if let Some(key) = idem_key {
+                    persistence::delete_idempotency(&mut batch, grant, capability, key);
+                }
+            }
+            if let Err(error) = self.events.append_with(
+                Event::InvocationFailed {
+                    invocation,
+                    terminal: TerminalState::Cancelled,
+                    error: reason.to_string(),
+                },
+                batch,
+            ) {
+                cleanup_event_error = Some(error);
+                return Err(StoreError::InvalidRecord(
+                    "pre-start cleanup event commit failed".into(),
+                ));
+            }
+            Ok(())
+        });
+        match cleanup {
+            Ok(()) => {
+                self.remove_new_idempotency(invocation, grant, capability, idem_key);
+                Ok(())
+            }
+            Err(agent9_grant::GrantTransactionError::Check(error)) => {
+                Err(BrokerError::Grant(error))
+            }
+            Err(agent9_grant::GrantTransactionError::Store(error)) => match cleanup_event_error {
+                Some(event_error) => Err(BrokerError::Event(event_error)),
+                None => Err(BrokerError::Storage(error)),
+            },
         }
     }
 
@@ -1067,6 +1374,78 @@ impl Broker {
         }
     }
 
+    fn validate_resource_bindings(
+        &self,
+        grant: &Grant,
+        descriptor: &agent9_types::Descriptor,
+        args: &Value,
+    ) -> Result<(), String> {
+        let chain = {
+            let grants = self.grants.lock().expect("grants poisoned");
+            grant
+                .grant_chain()
+                .into_iter()
+                .map(|id| grants.get(&id).cloned())
+                .collect::<Option<Vec<_>>>()
+        };
+        let Some(chain) = chain else {
+            return Err("resource scope chain is unavailable".into());
+        };
+        let scoped: Vec<_> = chain
+            .iter()
+            .filter(|grant| !grant.limits().scopes.is_empty())
+            .collect();
+        let side_effecting = descriptor.effects.mutates_state
+            || descriptor.effects.external_side_effects
+            || descriptor.effects.potentially_irreversible;
+        let Some(bindings) = args.get("resources") else {
+            if !scoped.is_empty() && side_effecting {
+                return Err("scoped side-effecting invocation requires resources".into());
+            }
+            return Ok(());
+        };
+        let bindings = bindings
+            .as_array()
+            .ok_or_else(|| "resource bindings must be an array".to_string())?;
+        if bindings.len() > MAX_RESOURCE_BINDINGS {
+            return Err(format!(
+                "too many resource bindings: maximum {MAX_RESOURCE_BINDINGS}"
+            ));
+        }
+        if bindings.is_empty() {
+            return Err("resource bindings must not be empty".into());
+        }
+        for binding in bindings {
+            let raw = binding
+                .as_str()
+                .ok_or_else(|| "resource binding must be a string".to_string())?;
+            if raw.len() > MAX_RESOURCE_BINDING_BYTES {
+                return Err(format!(
+                    "resource binding exceeds {MAX_RESOURCE_BINDING_BYTES} bytes"
+                ));
+            }
+            if raw.contains('*') {
+                return Err(format!("resource binding contains a wildcard: {raw}"));
+            }
+            let path = AgentPath::parse(raw)
+                .map_err(|error| format!("invalid resource binding {raw:?}: {error}"))?;
+            for grant in &scoped {
+                if !grant
+                    .limits()
+                    .scopes
+                    .iter()
+                    .any(|scope| scope.matches(path.as_str()))
+                {
+                    return Err(format!(
+                        "resource binding {path} is outside grant {} scope",
+                        grant.id()
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn deny(&self, record: InvocationRecord, reason: &str) -> BrokerError {
         if let Err(error) = self.persist_denial(record, reason) {
             return error;
@@ -1112,6 +1491,18 @@ impl Broker {
     }
 }
 
+fn validate_descriptor_input_schema(descriptor: &agent9_types::Descriptor) -> Result<(), String> {
+    jsonschema::validator_for(descriptor.input_schema.as_value())
+        .map(|_| ())
+        .map_err(|error| format!("invalid input schema: {error}"))
+}
+
+fn validate_descriptor_output_schema(descriptor: &agent9_types::Descriptor) -> Result<(), String> {
+    jsonschema::validator_for(descriptor.output_schema.as_value())
+        .map(|_| ())
+        .map_err(|error| format!("invalid output schema: {error}"))
+}
+
 fn descriptors_match(
     actual: &agent9_types::Descriptor,
     expected: &agent9_types::Descriptor,
@@ -1147,16 +1538,22 @@ async fn invoke_provider(
     provider: Arc<dyn Capability>,
     args: Value,
     cx: CallContext,
+    provider_entered: Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<Output, CallError> {
+    if tokio::time::Instant::now() >= cx.deadline {
+        return Err(CallError::Deadline);
+    }
     if cx.cancellation.is_cancelled() {
         return Err(CallError::Cancelled);
     }
+    provider_entered.store(true, std::sync::atomic::Ordering::SeqCst);
     provider.invoke(args, cx).await
 }
 
 fn provider_join_result(
     joined: Result<Result<Output, CallError>, tokio::task::JoinError>,
     aborted: Option<CallError>,
+    provider_entered: bool,
 ) -> Result<Output, CallError> {
     match joined {
         Ok(result) => result,
@@ -1169,10 +1566,13 @@ fn provider_join_result(
                 .unwrap_or_default();
             Err(CallError::Unknown(format!("provider panicked: {message}")))
         }
-        Err(error) if error.is_cancelled() => {
-            Err(aborted
-                .unwrap_or_else(|| CallError::Unknown(format!("provider task failed: {error}"))))
-        }
+        Err(error) if error.is_cancelled() => match aborted {
+            Some(reason) if provider_entered => Err(CallError::Unknown(format!(
+                "provider execution aborted after entry: {reason}"
+            ))),
+            Some(reason) => Err(reason),
+            None => Err(CallError::Unknown(format!("provider task failed: {error}"))),
+        },
         Err(error) => Err(CallError::Unknown(format!("provider task failed: {error}"))),
     }
 }
@@ -1276,6 +1676,19 @@ pub struct ControlPlane<'a> {
 impl<'a> ControlPlane<'a> {
     pub fn new(broker: &'a Broker) -> ControlPlane<'a> {
         ControlPlane { broker }
+    }
+
+    /// Test-only: forces every child capability minted by `derive_namespace` to
+    /// use `token`, so a regression test can produce an in-batch token collision
+    /// deterministically instead of waiting for a 2^-256 random accident. This
+    /// is gated behind `test-util` and is never reachable in production.
+    #[cfg(feature = "test-util")]
+    pub fn force_child_token(&self, token: [u8; 32]) {
+        *self
+            .broker
+            .forced_child_token
+            .lock()
+            .expect("forced child token poisoned") = Some(token);
     }
 
     /// Mints and registers a capability for a provider target and grant.
@@ -1399,22 +1812,29 @@ impl<'a> ControlPlane<'a> {
     /// # Errors
     ///
     /// Returns mount, capability, attenuation, namespace, ID, event, or storage
-    /// errors. Grants committed before a later failure are revoked and recorded
-    /// as derivation rollback history in one atomic batch. If that batch fails,
-    /// `Rollback` preserves the original error as its source and includes the
-    /// rollback diagnostics without publishing partial revocation or history.
+    /// errors. One final batch commits every selected grant, capability, and
+    /// success event before any child becomes live. Validation and commit
+    /// failures record derivation history without publishing partial authority.
+    /// If that history commit fails, `Rollback` preserves the original error as
+    /// its source and includes the rollback diagnostics.
     pub fn derive_namespace(
         &self,
         parent: &agent9_namespace::NamespaceSnapshot,
         task: TaskId,
         mounts: &[ChildMount],
     ) -> Result<Arc<agent9_namespace::NamespaceSnapshot>, DeriveNamespaceError> {
+        let _guard = self.broker.control.lock().expect("control poisoned");
         let parent_task = parent.task();
         let parent_generation = parent.generation();
         let mut issued = Vec::new();
         let result: Result<Arc<agent9_namespace::NamespaceSnapshot>, DeriveNamespaceError> =
             (|| {
                 let mut builder = agent9_namespace::NamespaceBuilder::new(task, None);
+                let mut prepared_grants = Vec::new();
+                let mut grant_ids = Vec::new();
+                let mut capabilities = Vec::new();
+                let mut events = Vec::new();
+                let mut batch = WriteBatch::new();
                 for selected in mounts {
                     let mount = parent
                         .resolve(&selected.path)
@@ -1440,39 +1860,113 @@ impl<'a> ControlPlane<'a> {
                                     selected.path.clone(),
                                 ));
                             }
-                            let grant =
-                                self.delegate(parent_cap.grant(), selected.delegation.clone())?;
-                            issued.push(grant.clone());
-                            let cap = self.issue_cap(parent_cap.target(), grant, task)?;
+                            self.broker.require_owned_grant(parent_cap.grant())?;
+                            let id = self.broker.ids.grant()?;
+                            let pending = parent_cap
+                                .grant()
+                                .prepare_delegate(id, selected.delegation.clone())?;
+                            if self.broker.store.is_some() {
+                                persistence::put_grant(&mut batch, &pending.snapshot())?;
+                            }
+                            events.push(Event::GrantDelegated {
+                                grant: id,
+                                parent: parent_cap.grant_id(),
+                            });
+                            grant_ids.push(id);
+                            #[cfg(feature = "test-util")]
+                            let cap = {
+                                let forced = self
+                                    .broker
+                                    .forced_child_token
+                                    .lock()
+                                    .expect("forced child token poisoned");
+                                match *forced {
+                                    Some(token) => Cap::with_token(
+                                        token,
+                                        target,
+                                        pending.grant().clone(),
+                                        task,
+                                    ),
+                                    None => Cap::new(target, pending.grant().clone(), task),
+                                }
+                            };
+                            #[cfg(not(feature = "test-util"))]
+                            let cap = Cap::new(target, pending.grant().clone(), task);
+                            if self.broker.registry.resolve(cap.token_bytes()).is_some() {
+                                return Err(agent9_namespace::NamespaceError::DuplicateToken.into());
+                            }
+                            if capabilities
+                                .iter()
+                                .any(|existing: &Cap| existing.token_bytes() == cap.token_bytes())
+                            {
+                                return Err(agent9_namespace::NamespaceError::DuplicateToken.into());
+                            }
+                            if let Some(store) = &self.broker.store
+                                && store
+                                    .read(agent9_store::Namespace::Capabilities, cap.token_bytes())?
+                                    .is_some()
+                            {
+                                return Err(agent9_namespace::NamespaceError::DuplicateToken.into());
+                            }
+                            if self.broker.store.is_some() {
+                                persistence::put_capability(&mut batch, &cap.snapshot())?;
+                            }
+                            events.push(Event::CapabilityIssued {
+                                target,
+                                grant: id,
+                                task,
+                            });
+                            capabilities.push(cap.clone());
+                            prepared_grants.push(pending);
                             builder.mount_capability(selected.path.as_str(), cap)?
                         }
                         agent9_namespace::Mount::Resource {
                             resource,
                             grant: parent_grant,
                         } => {
-                            let grant = self.delegate(parent_grant, selected.delegation.clone())?;
-                            issued.push(grant.clone());
+                            self.broker.require_owned_grant(parent_grant)?;
+                            let id = self.broker.ids.grant()?;
+                            let pending =
+                                parent_grant.prepare_delegate(id, selected.delegation.clone())?;
+                            if self.broker.store.is_some() {
+                                persistence::put_grant(&mut batch, &pending.snapshot())?;
+                            }
+                            events.push(Event::GrantDelegated {
+                                grant: id,
+                                parent: parent_grant.id(),
+                            });
+                            grant_ids.push(id);
+                            let grant = pending.grant().clone();
+                            prepared_grants.push(pending);
                             builder.mount_resource(selected.path.as_str(), *resource, grant)?
                         }
                     };
                 }
                 let snapshot = builder.build();
-                self.broker.events.append_many_with(
-                    vec![
-                        Event::NamespaceConstructed {
-                            task,
-                            generation: snapshot.generation(),
-                        },
-                        Event::NamespaceDerived {
-                            task,
-                            generation: snapshot.generation(),
-                            parent_task,
-                            parent_generation,
-                            grants: issued.iter().map(|grant| grant.id()).collect(),
-                        },
-                    ],
-                    WriteBatch::new(),
-                )?;
+                events.push(Event::NamespaceConstructed {
+                    task,
+                    generation: snapshot.generation(),
+                });
+                events.push(Event::NamespaceDerived {
+                    task,
+                    generation: snapshot.generation(),
+                    parent_task,
+                    parent_generation,
+                    grants: grant_ids,
+                });
+                crash_after("derivation-before-commit");
+                self.broker.events.append_many_with(events, batch)?;
+                crash_after("derivation-after-commit");
+                let mut grants = self.broker.grants.lock().expect("grants poisoned");
+                for pending in prepared_grants {
+                    let grant = pending.commit();
+                    grants.insert(grant.id(), grant.clone());
+                    issued.push(grant);
+                }
+                drop(grants);
+                for capability in capabilities {
+                    self.broker.registry.register(capability)?;
+                }
                 Ok(snapshot)
             })();
         match result {
@@ -1779,6 +2273,7 @@ mod tests {
                 IdempotencyOutcome::Completed {
                     result: Err(CallError::Unknown(_)),
                     terminal: TerminalState::Unknown,
+                    ..
                 }
             ));
         }
@@ -2030,16 +2525,366 @@ mod tests {
         let cx = CallContext {
             task_id: TaskId::new(1),
             invocation_id: InvocationId::new(1),
-            deadline: tokio::time::Instant::now(),
+            deadline: tokio::time::Instant::now() + Duration::from_secs(1),
             cancellation,
             artifacts: ScopedArtifactWriter::new(ArtifactStore::new(), InvocationId::new(1)),
             progress,
         };
 
-        let result = invoke_provider(provider, Value::Null, cx).await;
+        let result = invoke_provider(
+            provider,
+            Value::Null,
+            cx,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+        .await;
 
         assert!(matches!(result, Err(CallError::Cancelled)));
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn expired_provider_context_does_not_call_provider() {
+        let capability = CapabilityId::new(1);
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let provider: Arc<dyn Capability> = Arc::new(AuditProvider {
+            descriptor: Arc::new(agent9_types::Descriptor {
+                id: capability,
+                version: "0.1.0".into(),
+                input_schema: serde_json::from_value(serde_json::json!({})).unwrap(),
+                output_schema: serde_json::from_value(serde_json::json!({})).unwrap(),
+                effects: Default::default(),
+                approval: ApprovalRequirement::Never,
+                idempotency: agent9_types::IdempotencySemantics::None,
+                declared_cost: Money::ZERO,
+            }),
+            calls: calls.clone(),
+            progress: false,
+            provider_error: None,
+        });
+        let (progress, _) = tokio::sync::mpsc::unbounded_channel();
+        let cx = CallContext {
+            task_id: TaskId::new(1),
+            invocation_id: InvocationId::new(1),
+            deadline: tokio::time::Instant::now(),
+            cancellation: tokio_util::sync::CancellationToken::new(),
+            artifacts: ScopedArtifactWriter::new(ArtifactStore::new(), InvocationId::new(1)),
+            progress,
+        };
+
+        let result = invoke_provider(
+            provider,
+            Value::Null,
+            cx,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+        .await;
+
+        assert!(matches!(result, Err(CallError::Deadline)));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn approval_expiry_is_rechecked_under_budget_locks() {
+        let b = Arc::new(Broker::new(EventLog::new(), ArtifactStore::new()));
+        let capability = b.ids().capability().unwrap();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let provider = AuditProvider {
+            descriptor: Arc::new(agent9_types::Descriptor {
+                id: capability,
+                version: "0.1.0".into(),
+                input_schema: serde_json::from_value(serde_json::json!({})).unwrap(),
+                output_schema: serde_json::from_value(serde_json::json!({})).unwrap(),
+                effects: Default::default(),
+                approval: ApprovalRequirement::Always,
+                idempotency: agent9_types::IdempotencySemantics::KeyRequired,
+                declared_cost: Money::from_dollars(1),
+            }),
+            calls: calls.clone(),
+            progress: false,
+            provider_error: None,
+        };
+        let target = b.register(Arc::new(provider)).unwrap();
+        let cp = ControlPlane::new(&b);
+        let grant = cp
+            .issue_grant(
+                PrincipalId::new(1),
+                agent9_types::Rights::INVOKE,
+                agent9_types::GrantLimits {
+                    expires_at: SystemTime::now() + Duration::from_secs(60),
+                    max_calls: Some(10),
+                    max_cost: Some(Money::from_dollars(10)),
+                    max_delegation_depth: 0,
+                    argument_schema: None,
+                    scopes: vec![],
+                },
+            )
+            .unwrap();
+        let token = *cp
+            .issue_cap(target, grant.clone(), TaskId::new(1))
+            .unwrap()
+            .token_bytes();
+        let key = "approval-expiry-key".to_string();
+        let args = serde_json::json!({"idempotency_key": key});
+        let digest = Broker::request_digest(capability, "0.1.0", &args).unwrap();
+        let cache_key = (grant.id(), capability, key.clone());
+        let budget_before = (grant.calls_used(), grant.cost_spent());
+
+        let (acquired_tx, acquired_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        let holder_grant = grant.clone();
+        let holder = std::thread::spawn(move || {
+            holder_grant.reserve_with(Money::ZERO, |_| {
+                acquired_tx.send(()).expect("test waits for budget locks");
+                release_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("test releases budget locks");
+                Err(StoreError::InvalidRecord("test reservation barrier".into()))
+            })
+        });
+        acquired_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("holder acquires budget locks");
+        b.grant_approval(
+            PrincipalId::new(1),
+            vec![grant.id()],
+            capability,
+            "0.1.0".into(),
+            digest.clone(),
+            Duration::from_millis(50),
+            PrincipalId::new(2),
+        )
+        .unwrap();
+
+        let caller = {
+            let b = b.clone();
+            let args = args.clone();
+            tokio::spawn(async move { b.invoke(&token, TaskId::new(1), args).await })
+        };
+        let invocation = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                let invocation = {
+                    let table = b.idempotency.lock().expect("idempotency poisoned");
+                    table.get(&cache_key).and_then(|record| {
+                        matches!(record.outcome, IdempotencyOutcome::InFlight)
+                            .then_some(record.invocation)
+                    })
+                };
+                if let Some(invocation) = invocation {
+                    break invocation;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("initial approval and in-memory idempotency reservation complete");
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        release_tx.send(()).expect("holder waits for release");
+        let error = caller.await.unwrap().unwrap_err();
+        let holder_result = holder.join().expect("reservation holder finishes");
+        assert!(matches!(
+            holder_result,
+            Err(agent9_grant::GrantTransactionError::Store(
+                StoreError::InvalidRecord(reason)
+            )) if reason == "test reservation barrier"
+        ));
+        assert!(
+            matches!(error, BrokerError::ApprovalRequired(_)),
+            "expired approval authorized the invocation: {error:?}"
+        );
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!((grant.calls_used(), grant.cost_spent()), budget_before);
+        assert!(!b.events().entries().iter().any(|entry| matches!(
+            &entry.event,
+            Event::ApprovalGranted {
+                invocation: granted,
+                ..
+            }
+            | Event::InvocationAuthorized {
+                invocation: granted,
+            } if *granted == invocation
+        )));
+        assert!(
+            !b.idempotency
+                .lock()
+                .expect("idempotency poisoned")
+                .contains_key(&cache_key)
+        );
+
+        let retry_without_approval = b
+            .invoke(&token, TaskId::new(1), args.clone())
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            retry_without_approval,
+            BrokerError::ApprovalRequired(_)
+        ));
+        b.grant_approval(
+            PrincipalId::new(1),
+            vec![grant.id()],
+            capability,
+            "0.1.0".into(),
+            digest,
+            Duration::from_secs(60),
+            PrincipalId::new(2),
+        )
+        .unwrap();
+        b.invoke(&token, TaskId::new(1), args)
+            .await
+            .expect("a fresh approval can reuse the cleaned-up key");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn approval_recheck_preserves_selected_identity() {
+        let b = Arc::new(Broker::new(EventLog::new(), ArtifactStore::new()));
+        let capability = b.ids().capability().unwrap();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let provider = AuditProvider {
+            descriptor: Arc::new(agent9_types::Descriptor {
+                id: capability,
+                version: "0.1.0".into(),
+                input_schema: serde_json::from_value(serde_json::json!({})).unwrap(),
+                output_schema: serde_json::from_value(serde_json::json!({})).unwrap(),
+                effects: Default::default(),
+                approval: ApprovalRequirement::Always,
+                idempotency: agent9_types::IdempotencySemantics::KeyRequired,
+                declared_cost: Money::from_dollars(1),
+            }),
+            calls: calls.clone(),
+            progress: false,
+            provider_error: None,
+        };
+        let descriptor = provider.descriptor();
+        let target = b.register(Arc::new(provider)).unwrap();
+        let cp = ControlPlane::new(&b);
+        let grant = cp
+            .issue_grant(
+                PrincipalId::new(1),
+                agent9_types::Rights::INVOKE,
+                agent9_types::GrantLimits {
+                    expires_at: SystemTime::now() + Duration::from_secs(60),
+                    max_calls: Some(10),
+                    max_cost: Some(Money::from_dollars(10)),
+                    max_delegation_depth: 0,
+                    argument_schema: None,
+                    scopes: vec![],
+                },
+            )
+            .unwrap();
+        let token = *cp
+            .issue_cap(target, grant.clone(), TaskId::new(1))
+            .unwrap()
+            .token_bytes();
+        let key = "approval-identity-key".to_string();
+        let args = serde_json::json!({"idempotency_key": key});
+        let digest = Broker::request_digest(capability, "0.1.0", &args).unwrap();
+        let first = b
+            .grant_approval(
+                PrincipalId::new(1),
+                vec![grant.id()],
+                capability,
+                "0.1.0".into(),
+                digest.clone(),
+                Duration::from_secs(60),
+                PrincipalId::new(2),
+            )
+            .unwrap();
+        let second = b
+            .grant_approval(
+                PrincipalId::new(1),
+                vec![grant.id()],
+                capability,
+                "0.1.0".into(),
+                digest.clone(),
+                Duration::from_secs(60),
+                PrincipalId::new(3),
+            )
+            .unwrap();
+        let cache_key = (grant.id(), capability, key);
+
+        let (acquired_tx, acquired_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        let holder_grant = grant.clone();
+        let holder = std::thread::spawn(move || {
+            holder_grant.reserve_with(Money::ZERO, |_| {
+                acquired_tx.send(()).expect("test waits for budget locks");
+                release_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("test releases budget locks");
+                Err(StoreError::InvalidRecord("test reservation barrier".into()))
+            })
+        });
+        acquired_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("holder acquires budget locks");
+        let caller = {
+            let b = b.clone();
+            let args = args.clone();
+            tokio::spawn(async move { b.invoke(&token, TaskId::new(1), args).await })
+        };
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if b.idempotency
+                    .lock()
+                    .expect("idempotency poisoned")
+                    .contains_key(&cache_key)
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("initial approval selects an approval");
+        let selected = b
+            .check_approval(&descriptor, grant.principal(), &grant, &digest)
+            .unwrap()
+            .expect("approval is required");
+        assert!(selected == first || selected == second);
+        b.approvals
+            .lock()
+            .expect("approvals poisoned")
+            .get_mut(&selected)
+            .expect("selected approval exists")
+            .expires_at = SystemTime::UNIX_EPOCH;
+        release_tx.send(()).expect("holder waits for release");
+
+        let error = caller.await.unwrap().unwrap_err();
+        let holder_result = holder.join().expect("reservation holder finishes");
+        assert!(matches!(
+            holder_result,
+            Err(agent9_grant::GrantTransactionError::Store(
+                StoreError::InvalidRecord(reason)
+            )) if reason == "test reservation barrier"
+        ));
+        assert!(
+            matches!(error, BrokerError::ApprovalRequired(_)),
+            "recheck substituted another equivalent approval {first:?}/{second:?} for {selected:?}: {error:?}"
+        );
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        b.approvals
+            .lock()
+            .expect("approvals poisoned")
+            .get_mut(&selected)
+            .expect("selected approval exists")
+            .expires_at = SystemTime::now() + Duration::from_secs(60);
+        let selected_again = b
+            .check_approval(&descriptor, grant.principal(), &grant, &digest)
+            .unwrap();
+        let event_start = b.events().len();
+        b.invoke(&token, TaskId::new(1), args).await.unwrap();
+        assert!(
+            b.events().entries()[event_start..]
+                .iter()
+                .any(|entry| matches!(
+                    &entry.event,
+                    Event::ApprovalGranted { approval, .. }
+                        if Some(*approval) == selected_again
+                ))
+        );
     }
 
     #[test]
@@ -2188,6 +3033,119 @@ mod tests {
         );
     }
 
+    /// Regression for the Task 4 review finding: a duplicate capability token
+    /// minted within one derivation batch must be rejected before the durable
+    /// commit. Previously the batch committed first and only the post-commit
+    /// `registry.register` failed, which revoked the grants but left the first
+    /// capability registered and the success events intact.
+    #[cfg(feature = "test-util")]
+    #[test]
+    fn derivation_rejects_in_batch_duplicate_token_before_commit() {
+        let b = Broker::new(EventLog::new(), ArtifactStore::new());
+        let control = ControlPlane::new(&b);
+        let parent = control
+            .issue_grant(
+                PrincipalId::new(1),
+                agent9_types::Rights::INVOKE
+                    | agent9_types::Rights::DELEGATE
+                    | agent9_types::Rights::MOUNT,
+                agent9_types::GrantLimits {
+                    expires_at: SystemTime::now() + Duration::from_secs(3600),
+                    max_calls: Some(10),
+                    max_cost: Some(Money::from_dollars(10)),
+                    max_delegation_depth: 3,
+                    argument_schema: None,
+                    scopes: vec![],
+                },
+            )
+            .unwrap();
+        // Two distinct parent mounts of the same registered target, so the
+        // derivation mints two child capabilities.
+        let capability = b.ids().capability().unwrap();
+        let target = b
+            .register(Arc::new(AuditProvider {
+                descriptor: Arc::new(agent9_types::Descriptor {
+                    id: capability,
+                    version: "0.1.0".into(),
+                    input_schema: serde_json::from_value(serde_json::json!({})).unwrap(),
+                    output_schema: serde_json::from_value(serde_json::json!({})).unwrap(),
+                    effects: Default::default(),
+                    approval: ApprovalRequirement::Never,
+                    idempotency: agent9_types::IdempotencySemantics::None,
+                    declared_cost: Money::ZERO,
+                }),
+                calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                progress: false,
+                provider_error: None,
+            }))
+            .unwrap();
+        let first_path = AgentPath::parse("/task/tools/first").unwrap();
+        let second_path = AgentPath::parse("/task/tools/second").unwrap();
+        let first = control
+            .issue_cap(target, parent.clone(), TaskId::new(1))
+            .unwrap();
+        let second = control.issue_cap(target, parent, TaskId::new(1)).unwrap();
+        let parent_ns = agent9_namespace::NamespaceBuilder::new(TaskId::new(1), None)
+            .mount_capability(first_path.as_str(), first)
+            .unwrap()
+            .mount_capability(second_path.as_str(), second)
+            .unwrap()
+            .build();
+        // Force both child capabilities to the same token, so the second mint
+        // collides with the first inside the same batch.
+        let forced = [0xc3; 32];
+        control.force_child_token(forced);
+        let delegation = agent9_grant::DelegationRequest {
+            principal: PrincipalId::new(2),
+            rights: agent9_types::Rights::INVOKE,
+            expires_at: SystemTime::now() + Duration::from_secs(60),
+            max_calls: Some(1),
+            max_cost: Some(Money::from_dollars(1)),
+            argument_schema: None,
+            scopes: vec![],
+        };
+        let err = control
+            .derive_namespace(
+                &parent_ns,
+                TaskId::new(2),
+                &[
+                    ChildMount {
+                        path: first_path,
+                        delegation: delegation.clone(),
+                    },
+                    ChildMount {
+                        path: second_path,
+                        delegation,
+                    },
+                ],
+            )
+            .unwrap_err();
+        assert_eq!(
+            err,
+            DeriveNamespaceError::Namespace(agent9_namespace::NamespaceError::DuplicateToken)
+        );
+        // The duplicate must be rejected before any authority is published:
+        // no child capability is registered and no success event is recorded.
+        assert_eq!(b.capability_count(), 2, "only the two parent caps exist");
+        assert!(b.capability(&forced).is_none());
+        let entries = b.events().entries();
+        assert!(
+            !entries.iter().any(|entry| matches!(
+                entry.event,
+                Event::NamespaceConstructed { task, .. } | Event::NamespaceDerived { task, .. }
+                    if task == TaskId::new(2)
+            )),
+            "no success derivation event may be recorded"
+        );
+        assert!(
+            !entries.iter().any(|entry| matches!(
+                entry.event,
+                Event::GrantDelegated { .. } | Event::GrantRevoked { .. }
+            )),
+            "no child grant may be delegated or rolled back"
+        );
+    }
+
     #[test]
     fn revocation_events_match_locked_snapshot_tree() {
         let nonce = SystemTime::now()
@@ -2280,13 +3238,13 @@ mod tests {
         let a: Value = serde_json::from_str(r#"{"b":1,"a":2}"#).unwrap();
         let b: Value = serde_json::from_str(r#"{"a":2,"b":1}"#).unwrap();
         assert_eq!(
-            Broker::request_digest(CapabilityId::new(1), "1.0", &a),
-            Broker::request_digest(CapabilityId::new(1), "1.0", &b)
+            Broker::request_digest(CapabilityId::new(1), "1.0", &a).unwrap(),
+            Broker::request_digest(CapabilityId::new(1), "1.0", &b).unwrap()
         );
         let c: Value = serde_json::from_str(r#"{"a":3,"b":1}"#).unwrap();
         assert_ne!(
-            Broker::request_digest(CapabilityId::new(1), "1.0", &a),
-            Broker::request_digest(CapabilityId::new(1), "1.0", &c)
+            Broker::request_digest(CapabilityId::new(1), "1.0", &a).unwrap(),
+            Broker::request_digest(CapabilityId::new(1), "1.0", &c).unwrap()
         );
     }
 
@@ -2294,8 +3252,8 @@ mod tests {
     fn digest_binds_version() {
         let a: Value = serde_json::from_str(r#"{"x":1}"#).unwrap();
         assert_ne!(
-            Broker::request_digest(CapabilityId::new(1), "1.0", &a),
-            Broker::request_digest(CapabilityId::new(1), "2.0", &a)
+            Broker::request_digest(CapabilityId::new(1), "1.0", &a).unwrap(),
+            Broker::request_digest(CapabilityId::new(1), "2.0", &a).unwrap()
         );
     }
 }

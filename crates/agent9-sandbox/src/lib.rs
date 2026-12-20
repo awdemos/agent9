@@ -19,10 +19,50 @@ use async_trait::async_trait;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::io::AsyncReadExt;
+
+/// Read from a pipe until EOF or `limit` bytes, never buffering more than
+/// `limit + 1`. Returns (bytes, hit_limit). The extra byte distinguishes
+/// "exactly at cap" from "over cap" so truncation is reported honestly.
+async fn read_bounded<R: tokio::io::AsyncRead + Unpin>(
+    mut r: R,
+    limit: usize,
+) -> std::io::Result<(Vec<u8>, bool)> {
+    let mut buf = Vec::with_capacity(limit.min(8 * 1024));
+    let mut chunk = vec![0u8; 8 * 1024];
+    loop {
+        if buf.len() >= limit {
+            // Try one more read to know whether the stream is longer.
+            let n = r.read(&mut chunk[..1]).await?;
+            if n == 0 {
+                return Ok((buf, false));
+            }
+            return Ok((buf, true));
+        }
+        let want = chunk.len().min(limit + 1 - buf.len());
+        let n = r.read(&mut chunk[..want]).await?;
+        if n == 0 {
+            return Ok((buf, false));
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+}
+
+/// Trim a bounded read to at most `cap` bytes, reporting whether anything was
+/// dropped. The probe byte past the cap is never retained.
+fn trim_to_cap(bytes: Vec<u8>, cap: usize, hit_limit: bool) -> (Vec<u8>, bool) {
+    let over = bytes.len() > cap;
+    if over {
+        (bytes[..cap].to_vec(), true)
+    } else {
+        (bytes, hit_limit)
+    }
+}
 
 /// Where a sandboxed command may run and what it may see.
 #[derive(Clone, Debug)]
@@ -60,6 +100,8 @@ pub struct SandboxedCommand {
     id: CapabilityId,
     policy: SandboxPolicy,
     descriptor: Arc<Descriptor>,
+    #[cfg(feature = "test-util")]
+    panic_capture: std::sync::atomic::AtomicBool,
 }
 
 impl SandboxedCommand {
@@ -84,7 +126,18 @@ impl SandboxedCommand {
             id,
             policy,
             descriptor,
+            #[cfg(feature = "test-util")]
+            panic_capture: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// Test seam: the next invocation's stdout capture task panics after
+    /// spawn, witnessing that post-spawn capture failure is Unknown.
+    #[cfg(feature = "test-util")]
+    #[doc(hidden)]
+    pub fn panic_stdout_capture(&self) {
+        self.panic_capture
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     fn resolve_workdir(&self, workdir: Option<&str>) -> Result<PathBuf, CallError> {
@@ -142,8 +195,31 @@ impl Capability for SandboxedCommand {
                 argv.push(a.clone());
             }
         }
-        // Trailing input args append after the template.
-        argv.extend(placeholders);
+        // Trailing input args append after the template. Surplus args beyond
+        // the template's `{arg}` slots are refused: appending would let a
+        // caller inject flags the template never intended.
+        let surplus: Vec<String> = placeholders.collect();
+        if !surplus.is_empty() {
+            return Err(CallError::Validation(format!(
+                "template accepts {} args, got {}",
+                self.policy
+                    .base_args
+                    .iter()
+                    .filter(|a| *a == "{arg}")
+                    .count(),
+                self.policy
+                    .base_args
+                    .iter()
+                    .filter(|a| *a == "{arg}")
+                    .count()
+                    + surplus.len()
+            )));
+        }
+
+        // A pre-cancelled invocation must not spawn at all.
+        if cx.cancellation.is_cancelled() {
+            return Err(CallError::Cancelled);
+        }
 
         let mut cmd = tokio::process::Command::new(&argv[0]);
         cmd.args(&argv[1..])
@@ -159,72 +235,147 @@ impl Capability for SandboxedCommand {
                 cmd.env(var, v);
             }
         }
+        // Put the child in its own process group so cancellation can signal
+        // the whole tree, not just the direct child.
+        #[cfg(unix)]
+        unsafe {
+            cmd.pre_exec(|| {
+                // setsid makes the child a group leader; a failure here is
+                // fatal to isolation, so propagate it.
+                if libc::setsid() == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
 
-        let child = cmd
+        let mut child = cmd
             .spawn()
             .map_err(|e| CallError::Provider(format!("spawn: {e}")))?;
-        // Shared slot so the wait path (which takes ownership via
-        // wait_with_output) and the kill paths (cancel/timeout) can race
-        // safely: whoever takes the child first owns it; kill_on_drop and
-        // start_kill cover the rest.
-        let child = Arc::new(tokio::sync::Mutex::new(Some(child)));
+        // Past this point the command exists and may already have had side
+        // effects, so every failure below is Unknown, never a definite
+        // Provider error: a definite failure would release the cost estimate
+        // and let a keyed retry re-execute committed work.
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| CallError::Unknown("stdout pipe missing".into()))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| CallError::Unknown("stderr pipe missing".into()))?;
+
+        let cap = self.policy.max_output_bytes;
+        // Capture the pid up front: the wait path moves the Child out of the
+        // slot, but cancellation must still be able to signal the whole group
+        // by pid even after ownership has moved.
+        let child_pid = child.id();
+        let stdout_slot = Arc::new(tokio::sync::Mutex::new(Some(child)));
+
+        // Bounded capture: read stdout/stderr concurrently, each capped at
+        // `cap` bytes, so a runaway producer cannot make the broker buffer an
+        // unbounded amount.
+        let cap_stdout = cap;
+        #[cfg(feature = "test-util")]
+        let panic_stdout = self
+            .panic_capture
+            .swap(false, std::sync::atomic::Ordering::SeqCst);
+        #[cfg(not(feature = "test-util"))]
+        let panic_stdout = false;
+        let stdout_fut = tokio::spawn(async move {
+            if panic_stdout {
+                // Witness seam: a panicking capture after spawn must surface
+                // as Unknown, never a definite failure.
+                panic!("injected stdout capture failure");
+            }
+            read_bounded(stdout, cap_stdout).await
+        });
+        let cap_stderr = cap;
+        let stderr_fut = tokio::spawn(async move { read_bounded(stderr, cap_stderr).await });
+
         let wait_fut = {
-            let child = child.clone();
+            let slot = stdout_slot.clone();
             async move {
-                let taken = child.lock().await.take().expect("child present");
-                taken.wait_with_output().await
+                let mut taken = slot.lock().await.take().expect("child present");
+                taken.wait().await
             }
         };
-        let outcome = tokio::select! {
+        let status = tokio::select! {
             biased;
             _ = cx.cancellation.cancelled() => {
-                if let Some(mut ch) = child.lock().await.take() {
-                    let _ = ch.start_kill();
-                    let _ = ch.wait().await;
-                }
+                kill_group(child_pid, &stdout_slot).await;
                 return Err(CallError::Cancelled);
             }
-            r = tokio::time::timeout(self.policy.timeout, wait_fut) => {
-                match r {
-                    Err(_) => {
-                        if let Some(mut ch) = child.lock().await.take() {
-                            let _ = ch.start_kill();
-                            let _ = ch.wait().await;
-                        }
-                        return Err(CallError::Deadline);
-                    }
-                    Ok(Err(e)) => return Err(CallError::Provider(format!("wait: {e}"))),
-                    Ok(Ok(out)) => out,
+            r = tokio::time::timeout(self.policy.timeout, wait_fut) => match r {
+                Err(_) => {
+                    kill_group(child_pid, &stdout_slot).await;
+                    return Err(CallError::Deadline);
                 }
+                Ok(Err(e)) => return Err(CallError::Unknown(format!("wait: {e}"))),
+                Ok(Ok(status)) => status,
             }
         };
 
-        let cap = self.policy.max_output_bytes;
-        let mut truncated = false;
-        let mut take = |v: Vec<u8>| -> (String, bool) {
-            if v.len() > cap {
-                truncated = true;
-                (String::from_utf8_lossy(&v[..cap]).into_owned(), true)
-            } else {
-                (String::from_utf8_lossy(&v).into_owned(), false)
-            }
-        };
-        let (stdout, t1) = take(outcome.stdout);
-        let (stderr, t2) = take(outcome.stderr);
-        truncated = t1 || t2;
+        // Collect capture results; a failed capture after spawn is Unknown.
+        let (stdout_bytes, t1) = stdout_fut
+            .await
+            .map_err(|e| CallError::Unknown(format!("stdout capture: {e}")))?
+            .map_err(|e| CallError::Unknown(format!("stdout read: {e}")))?;
+        let (stdout_bytes, t1) = trim_to_cap(stdout_bytes, cap, t1);
+        let (stderr_bytes, t2) = stderr_fut
+            .await
+            .map_err(|e| CallError::Unknown(format!("stderr capture: {e}")))?
+            .map_err(|e| CallError::Unknown(format!("stderr read: {e}")))?;
+        let (stderr_bytes, t2) = trim_to_cap(stderr_bytes, cap, t2);
+        let truncated = t1 || t2;
+        let stdout = String::from_utf8_lossy(&stdout_bytes).into_owned();
+        let stderr = String::from_utf8_lossy(&stderr_bytes).into_owned();
 
         let value = serde_json::to_value(RunOut {
             stdout,
             stderr,
-            code: outcome.status.code(),
+            code: status.code(),
             truncated,
         })
-        .map_err(|e| CallError::Provider(e.to_string()))?;
+        .map_err(|e| CallError::Unknown(e.to_string()))?;
         Ok(Output {
             value,
             artifacts: vec![],
             cost: Money::ZERO,
         })
+    }
+}
+
+/// Signal the child's whole process group by pid, then reap it. The pid is
+/// passed in because the wait path may already own the Child handle; the
+/// group signal must not depend on who holds it. Falls back to killing just
+/// the child if the group cannot be signalled.
+#[cfg(unix)]
+async fn kill_group(
+    pid: Option<u32>,
+    slot: &Arc<tokio::sync::Mutex<Option<tokio::process::Child>>>,
+) {
+    if let Some(pid) = pid {
+        // Negative pid signals the process group (the child is a group
+        // leader thanks to setsid).
+        unsafe {
+            libc::kill(0 - pid as libc::pid_t, libc::SIGKILL);
+        }
+    }
+    // Reap whatever handle is still around so we do not leak a zombie.
+    if let Some(mut ch) = slot.lock().await.take() {
+        let _ = ch.wait().await;
+    }
+}
+
+#[cfg(not(unix))]
+async fn kill_group(
+    _pid: Option<u32>,
+    slot: &Arc<tokio::sync::Mutex<Option<tokio::process::Child>>>,
+) {
+    if let Some(mut ch) = slot.lock().await.take() {
+        let _ = ch.start_kill();
+        let _ = ch.wait().await;
     }
 }
 

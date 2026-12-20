@@ -6,14 +6,19 @@
 //! - concurrent calls cannot overspend
 //! - provider crashes produce Unknown, not false failure
 
-use agent9_broker::{Broker, BrokerError, ChildMount, ControlPlane, DeriveNamespaceError};
+use agent9_broker::{
+    Broker, BrokerError, ChildMount, ControlPlane, DeriveNamespaceError, InvocationRecord,
+    InvocationStage,
+};
 use agent9_capability::CallError;
 use agent9_event::{ArtifactStore, Event, EventLog};
 use agent9_grant::{DelegationRequest, in_seconds};
 use agent9_namespace::{Cap, Mount, NamespaceBuilder};
 use agent9_provider::{boom, deploy, echo, slow};
+use agent9_store::Store;
 use agent9_types::{
-    AgentPath, GrantId, GrantLimits, Money, PrincipalId, ResourceId, Rights, TaskId,
+    AgentPath, GrantId, GrantLimits, IdAllocator, IdGenError, InvocationId, Money, PrincipalId,
+    ResourceId, Rights, TaskId,
 };
 use std::sync::Arc;
 use std::time::Duration;
@@ -237,6 +242,7 @@ struct CountingProvider {
     cost: Money,
     started: Option<Arc<tokio::sync::Notify>>,
     release: Option<Arc<tokio::sync::Notify>>,
+    completed: Option<std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
 }
 
 impl CountingProvider {
@@ -263,6 +269,7 @@ impl CountingProvider {
             cost: Money::ZERO,
             started: None,
             release: None,
+            completed: None,
         }
     }
 
@@ -300,6 +307,12 @@ impl CountingProvider {
         self.cost = actual;
         self
     }
+
+    fn with_completion_witness(mut self) -> (Self, tokio::sync::oneshot::Receiver<()>) {
+        let (completed, witness) = tokio::sync::oneshot::channel();
+        self.completed = Some(std::sync::Mutex::new(Some(completed)));
+        (self, witness)
+    }
 }
 
 #[async_trait::async_trait]
@@ -320,15 +333,755 @@ impl agent9_capability::Capability for CountingProvider {
         if let Some(release) = &self.release {
             release.notified().await;
         }
-        if let Some(error) = &self.error {
-            return Err(error.clone());
+        let result = if let Some(error) = &self.error {
+            Err(error.clone())
+        } else {
+            Ok(agent9_capability::Output {
+                value: serde_json::json!({"source": self.output, "calls": calls}),
+                artifacts: vec![],
+                cost: self.cost,
+            })
+        };
+        if let Some(completed) = &self.completed {
+            completed
+                .lock()
+                .expect("completion witness poisoned")
+                .take()
+                .expect("provider completes once")
+                .send(())
+                .expect("completion witness is awaited");
         }
+        result
+    }
+}
+
+struct ProgressForgeryProvider {
+    descriptor: Arc<agent9_types::Descriptor>,
+}
+
+impl ProgressForgeryProvider {
+    fn new(id: agent9_types::CapabilityId) -> Self {
+        Self {
+            descriptor: Arc::new(agent9_types::Descriptor {
+                id,
+                version: "0.1.0".into(),
+                input_schema: serde_json::from_value(serde_json::json!({})).unwrap(),
+                output_schema: serde_json::from_value(serde_json::json!({})).unwrap(),
+                effects: Default::default(),
+                approval: agent9_types::ApprovalRequirement::Never,
+                idempotency: agent9_types::IdempotencySemantics::None,
+                declared_cost: Money::ZERO,
+            }),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl agent9_capability::Capability for ProgressForgeryProvider {
+    fn descriptor(&self) -> Arc<agent9_types::Descriptor> {
+        self.descriptor.clone()
+    }
+
+    async fn invoke(
+        &self,
+        _args: serde_json::Value,
+        cx: agent9_capability::CallContext,
+    ) -> Result<agent9_capability::Output, agent9_capability::CallError> {
+        cx.progress
+            .send(agent9_capability::ProgressNote {
+                invocation: InvocationId::new(u64::MAX),
+                note: "provider-controlled progress".into(),
+            })
+            .expect("broker progress channel is open");
         Ok(agent9_capability::Output {
-            value: serde_json::json!({"source": self.output, "calls": calls}),
+            value: serde_json::json!({"source": "progress-forgery"}),
             artifacts: vec![],
-            cost: self.cost,
+            cost: Money::ZERO,
         })
     }
+}
+
+#[derive(Debug)]
+struct InjectedCleanupSource(std::io::Error);
+
+impl std::fmt::Display for InjectedCleanupSource {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("injected pre-start cleanup failure")
+    }
+}
+
+impl std::error::Error for InjectedCleanupSource {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+struct ReservedCommitBarrier {
+    entered: std::sync::mpsc::SyncSender<InvocationId>,
+    release: std::sync::mpsc::Receiver<()>,
+}
+
+struct ReservedCommitStore {
+    inner: Arc<agent9_store::SqliteStore>,
+    path: std::path::PathBuf,
+    barrier: std::sync::Mutex<Option<ReservedCommitBarrier>>,
+    fail_cleanup: std::sync::atomic::AtomicBool,
+}
+
+struct ReservedCommitWitness {
+    entered: std::sync::mpsc::Receiver<InvocationId>,
+    release: std::sync::mpsc::SyncSender<()>,
+}
+
+impl ReservedCommitStore {
+    fn broker(timeout: Duration) -> (Arc<Broker>, Arc<Self>) {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::SystemTime::UNIX_EPOCH)
+            .expect("system clock is after the epoch")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "agent9-security-reserved-barrier-{}-{nonce}.sqlite3",
+            std::process::id()
+        ));
+        let inner = agent9_store::SqliteStore::open(&path).expect("temporary store opens");
+        let store = Arc::new(Self {
+            inner,
+            path,
+            barrier: std::sync::Mutex::new(None),
+            fail_cleanup: std::sync::atomic::AtomicBool::new(false),
+        });
+        let broker = Arc::new(
+            Broker::recover(store.clone())
+                .expect("empty store recovers")
+                .with_timeout(timeout),
+        );
+        (broker, store)
+    }
+
+    fn arm(&self) -> ReservedCommitWitness {
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        *self.barrier.lock().expect("reserved barrier poisoned") = Some(ReservedCommitBarrier {
+            entered: entered_tx,
+            release: release_rx,
+        });
+        ReservedCommitWitness {
+            entered: entered_rx,
+            release: release_tx,
+        }
+    }
+
+    fn fail_pre_start_cleanup(&self) {
+        self.fail_cleanup
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl Drop for ReservedCommitStore {
+    fn drop(&mut self) {
+        for suffix in ["", "-wal", "-shm"] {
+            let mut file = self.path.as_os_str().to_os_string();
+            file.push(suffix);
+            let _ = std::fs::remove_file(file);
+        }
+    }
+}
+
+impl ReservedCommitWitness {
+    fn wait_for_reserved_commit(&self) -> InvocationId {
+        self.entered
+            .recv_timeout(Duration::from_secs(2))
+            .expect("invocation reaches its Reserved commit")
+    }
+
+    fn release(self) {
+        self.release
+            .send(())
+            .expect("Reserved commit is waiting for release");
+    }
+}
+
+impl std::fmt::Debug for ReservedCommitStore {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ReservedCommitStore")
+            .finish_non_exhaustive()
+    }
+}
+
+/// Wraps a store and injects one competing idempotency reservation into the
+/// first batch that would otherwise reserve the given key, exercising the
+/// check-then-reserve window the broker's in-memory table cannot see.
+struct InjectedReservations {
+    inner: Arc<agent9_store::SqliteStore>,
+    path: std::path::PathBuf,
+    injected: std::sync::atomic::AtomicBool,
+    competing_key: Vec<u8>,
+    competing_record: Vec<u8>,
+}
+
+impl InjectedReservations {
+    fn broker(timeout: Duration, competing_key: Vec<u8>) -> (Arc<Broker>, Arc<Self>) {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock is after the epoch")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "agent9-security-cas-{}-{nonce}.sqlite3",
+            std::process::id()
+        ));
+        let inner = agent9_store::SqliteStore::open(&path).expect("temporary store opens");
+        let store = Arc::new(Self {
+            inner,
+            path,
+            injected: std::sync::atomic::AtomicBool::new(false),
+            competing_key,
+            competing_record: br#"{"injected":true}"#.to_vec(),
+        });
+        let broker = Arc::new(
+            Broker::recover(store.clone())
+                .expect("empty store recovers")
+                .with_timeout(timeout),
+        );
+        (broker, store)
+    }
+}
+
+impl Drop for InjectedReservations {
+    fn drop(&mut self) {
+        for suffix in ["", "-wal", "-shm"] {
+            let mut file = self.path.as_os_str().to_os_string();
+            file.push(suffix);
+            let _ = std::fs::remove_file(file);
+        }
+    }
+}
+
+impl std::fmt::Debug for InjectedReservations {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("InjectedReservations")
+            .finish_non_exhaustive()
+    }
+}
+
+impl IdAllocator for InjectedReservations {
+    fn next_id(&self) -> Result<u64, IdGenError> {
+        self.inner.next_id()
+    }
+
+    fn reserve_next(&self, expected: u64, next: u64) -> Result<(), IdGenError> {
+        self.inner.reserve_next(expected, next)
+    }
+}
+
+impl agent9_store::Store for InjectedReservations {
+    fn read(
+        &self,
+        namespace: agent9_store::Namespace,
+        key: &[u8],
+    ) -> Result<Option<Vec<u8>>, agent9_store::StoreError> {
+        self.inner.read(namespace, key)
+    }
+
+    fn entries(
+        &self,
+        namespace: agent9_store::Namespace,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, agent9_store::StoreError> {
+        self.inner.entries(namespace)
+    }
+
+    fn commit(&self, batch: agent9_store::WriteBatch) -> Result<(), agent9_store::StoreError> {
+        // First batch that reserves the watched key: slip a competing
+        // reservation in ahead of it, as a parallel invocation would.
+        let reserves_watched = batch.operations.iter().any(|operation| {
+            matches!(operation,
+                agent9_store::Operation::PutIfAbsent {
+                    namespace: agent9_store::Namespace::Idempotency,
+                    key,
+                    ..
+                } if *key == self.competing_key
+            )
+        });
+        if reserves_watched
+            && !self
+                .injected
+                .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            self.inner.commit(agent9_store::WriteBatch {
+                operations: vec![agent9_store::Operation::Put {
+                    namespace: agent9_store::Namespace::Idempotency,
+                    key: self.competing_key.clone(),
+                    value: self.competing_record.clone(),
+                }],
+            })?;
+        }
+        self.inner.commit(batch)
+    }
+}
+
+impl IdAllocator for ReservedCommitStore {
+    fn next_id(&self) -> Result<u64, IdGenError> {
+        self.inner.next_id()
+    }
+
+    fn reserve_next(&self, expected: u64, next: u64) -> Result<(), IdGenError> {
+        self.inner.reserve_next(expected, next)
+    }
+}
+
+impl agent9_store::Store for ReservedCommitStore {
+    fn read(
+        &self,
+        namespace: agent9_store::Namespace,
+        key: &[u8],
+    ) -> Result<Option<Vec<u8>>, agent9_store::StoreError> {
+        self.inner.read(namespace, key)
+    }
+
+    fn entries(
+        &self,
+        namespace: agent9_store::Namespace,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, agent9_store::StoreError> {
+        self.inner.entries(namespace)
+    }
+
+    fn commit(&self, batch: agent9_store::WriteBatch) -> Result<(), agent9_store::StoreError> {
+        let cleanup = batch.operations.iter().any(|operation| {
+            matches!(
+                operation,
+                agent9_store::Operation::Delete {
+                    namespace: agent9_store::Namespace::Idempotency,
+                    ..
+                }
+            )
+        }) && batch.operations.iter().any(|operation| {
+            let agent9_store::Operation::Put {
+                namespace: agent9_store::Namespace::Invocations,
+                value,
+                ..
+            } = operation
+            else {
+                return false;
+            };
+            serde_json::from_slice::<InvocationRecord>(value)
+                .is_ok_and(|record| record.stage == InvocationStage::Completed)
+        });
+        if cleanup
+            && self
+                .fail_cleanup
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(agent9_store::StoreError::Io(std::io::Error::other(
+                InjectedCleanupSource(std::io::Error::other("cleanup source")),
+            )));
+        }
+        let reserved = batch.operations.iter().find_map(|operation| {
+            let agent9_store::Operation::Put {
+                namespace: agent9_store::Namespace::Invocations,
+                value,
+                ..
+            } = operation
+            else {
+                return None;
+            };
+            serde_json::from_slice::<InvocationRecord>(value)
+                .ok()
+                .filter(|record| record.stage == InvocationStage::Reserved)
+        });
+        if let Some(record) = reserved {
+            let barrier = self
+                .barrier
+                .lock()
+                .expect("reserved barrier poisoned")
+                .take();
+            if let Some(barrier) = barrier {
+                barrier
+                    .entered
+                    .send(record.invocation)
+                    .expect("test waits for the Reserved commit");
+                barrier
+                    .release
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("test releases the Reserved commit");
+            }
+        }
+        self.inner.commit(batch)
+    }
+}
+
+async fn requested_invocation(b: &Broker, grant: GrantId) -> InvocationId {
+    tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            if let Some(invocation) =
+                b.events()
+                    .entries()
+                    .iter()
+                    .find_map(|entry| match &entry.event {
+                        Event::CapabilityRequested {
+                            invocation,
+                            grant: requested,
+                            ..
+                        } if *requested == grant => Some(*invocation),
+                        _ => None,
+                    })
+            {
+                return invocation;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("invocation emits its request while budget locks are held")
+}
+
+#[tokio::test]
+async fn scoped_invocation_requires_covered_resources() {
+    let b = broker();
+    let cp = ControlPlane::new(&b);
+    let mut provider = CountingProvider::new(
+        b.ids().capability().unwrap(),
+        "scoped-resources",
+        agent9_types::ApprovalRequirement::Never,
+        agent9_types::IdempotencySemantics::None,
+    );
+    Arc::get_mut(&mut provider.descriptor)
+        .expect("descriptor is uniquely owned")
+        .effects
+        .external_side_effects = true;
+    let calls = provider.calls.clone();
+    let target = b.register(Arc::new(provider)).unwrap();
+    let parent = cp
+        .issue_grant(
+            PrincipalId::new(1),
+            Rights::INVOKE | Rights::DELEGATE,
+            GrantLimits {
+                scopes: vec![agent9_types::ResourcePattern::parse("/repo/**").unwrap()],
+                ..limits(Some(100), Some(Money::from_dollars(5)), 3)
+            },
+        )
+        .unwrap();
+    let child = cp
+        .delegate(
+            &parent,
+            DelegationRequest {
+                principal: PrincipalId::new(2),
+                rights: Rights::INVOKE,
+                expires_at: in_seconds(60),
+                scopes: vec![agent9_types::ResourcePattern::parse("/repo/staging/**").unwrap()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let token = *cp
+        .issue_cap(target, child.clone(), TaskId::new(1))
+        .unwrap()
+        .token_bytes();
+
+    let allowed = serde_json::json!({"resources": ["/repo/staging/config"]});
+    b.invoke(&token, TaskId::new(1), allowed)
+        .await
+        .expect("covered resource binding invokes the provider");
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(child.calls_used(), 1);
+
+    let denied = [
+        serde_json::json!({"resources": ["/repo/production/config"]}),
+        serde_json::json!({}),
+        serde_json::json!({"resources": null}),
+        serde_json::json!({"resources": "/repo/staging/config"}),
+        serde_json::json!({"resources": [42]}),
+        serde_json::json!({"resources": ["repo/staging/config"]}),
+        serde_json::json!({"resources": ["/repo/staging/*"]}),
+        serde_json::json!({"resources": ["/repo/staging/../production/config"]}),
+        serde_json::json!({"resources": []}),
+        serde_json::json!({"resources": [""]}),
+        serde_json::json!({"resources": vec!["/repo/staging/config"; 129]}),
+        serde_json::json!({
+            "resources": [format!("/repo/staging/{}", "a".repeat(4097))]
+        }),
+    ];
+    for args in denied {
+        let error = b
+            .invoke(&token, TaskId::new(1), args.clone())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, BrokerError::Denied(ref reason) if reason.contains("resource")),
+            "binding {args} produced {error}"
+        );
+    }
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(child.calls_used(), 1);
+    assert_eq!(parent.calls_used(), 1);
+
+    let unscoped = root_grant(&b, Rights::INVOKE);
+    let unscoped_token = *cp
+        .issue_cap(target, unscoped, TaskId::new(1))
+        .unwrap()
+        .token_bytes();
+    b.invoke(&unscoped_token, TaskId::new(1), serde_json::json!({}))
+        .await
+        .expect("unscoped side-effecting invocation retains existing behavior");
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+    let unscoped_denied = [
+        serde_json::json!({"resources": null}),
+        serde_json::json!({"resources": "/repo/staging/config"}),
+        serde_json::json!({"resources": [42]}),
+        serde_json::json!({"resources": ["repo/staging/config"]}),
+        serde_json::json!({"resources": ["/repo/staging/*"]}),
+        serde_json::json!({"resources": ["/repo/staging/../production/config"]}),
+        serde_json::json!({"resources": []}),
+        serde_json::json!({"resources": [""]}),
+        serde_json::json!({"resources": vec!["/repo/production/config"; 129]}),
+        serde_json::json!({
+            "resources": [format!("/repo/production/{}", "a".repeat(4097))]
+        }),
+    ];
+    for args in unscoped_denied {
+        let error = b
+            .invoke(&unscoped_token, TaskId::new(1), args.clone())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, BrokerError::Denied(ref reason) if reason.contains("resource")),
+            "unscoped binding {args} produced {error}"
+        );
+    }
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn descriptor_input_schema_is_enforced() {
+    let b = broker();
+    let cp = ControlPlane::new(&b);
+    let mut provider = CountingProvider::new(
+        b.ids().capability().unwrap(),
+        "descriptor-input",
+        agent9_types::ApprovalRequirement::Never,
+        agent9_types::IdempotencySemantics::None,
+    )
+    .with_costs(Money::from_dollars(1), Money::from_dollars(1));
+    Arc::get_mut(&mut provider.descriptor)
+        .expect("descriptor is uniquely owned")
+        .input_schema = serde_json::from_value(serde_json::json!({
+        "type": "object",
+        "properties": {"message": {"const": "allowed"}},
+        "required": ["message"],
+        "additionalProperties": false
+    }))
+    .unwrap();
+    let calls = provider.calls.clone();
+    let target = b.register(Arc::new(provider)).unwrap();
+    let grant = root_grant(&b, Rights::INVOKE);
+    let token = *cp
+        .issue_cap(target, grant.clone(), TaskId::new(1))
+        .unwrap()
+        .token_bytes();
+    let event_start = b.events().len();
+
+    let error = b
+        .invoke(
+            &token,
+            TaskId::new(1),
+            serde_json::json!({"message": "forbidden"}),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, BrokerError::Denied(ref reason) if reason.contains("provider input schema")),
+        "{error}"
+    );
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(grant.calls_used(), 0);
+    assert_eq!(grant.cost_spent(), Money::ZERO);
+    let entries = b.events().entries();
+    let events = &entries[event_start..];
+    let invocation = events
+        .iter()
+        .find_map(|entry| match &entry.event {
+            Event::CapabilityRequested { invocation, .. } => Some(*invocation),
+            _ => None,
+        })
+        .expect("descriptor input denial has request lineage");
+    assert!(events.iter().any(|entry| matches!(
+        &entry.event,
+        Event::InvocationDenied {
+            invocation: denied,
+            reason,
+        } if *denied == invocation && reason.contains("provider input schema")
+    )));
+    assert!(!events.iter().any(|entry| matches!(
+        entry.event,
+        Event::InvocationAuthorized { .. } | Event::InvocationStarted { .. }
+    )));
+
+    b.invoke(
+        &token,
+        TaskId::new(1),
+        serde_json::json!({"message": "allowed"}),
+    )
+    .await
+    .expect("valid descriptor input invokes the provider");
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(grant.calls_used(), 1);
+    assert_eq!(grant.cost_spent(), Money::from_dollars(1));
+
+    let mut invalid = CountingProvider::new(
+        b.ids().capability().unwrap(),
+        "invalid-descriptor-input",
+        agent9_types::ApprovalRequirement::Never,
+        agent9_types::IdempotencySemantics::None,
+    );
+    Arc::get_mut(&mut invalid.descriptor)
+        .expect("descriptor is uniquely owned")
+        .input_schema = serde_json::from_value(serde_json::json!({"type": 42})).unwrap();
+    let events_before = b.events().len();
+    let error = b.register(Arc::new(invalid)).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            BrokerError::InvalidProviderDescriptor(ref message)
+                if message.contains("input schema")
+        ),
+        "unexpected invalid input registration error: {error}"
+    );
+    assert_eq!(b.events().len(), events_before);
+}
+
+#[tokio::test]
+async fn invalid_descriptor_output_is_unknown() {
+    let b = broker();
+    let cp = ControlPlane::new(&b);
+    let mut provider = CountingProvider::new(
+        b.ids().capability().unwrap(),
+        "invalid-descriptor-output",
+        agent9_types::ApprovalRequirement::Never,
+        agent9_types::IdempotencySemantics::KeyRequired,
+    )
+    .with_costs(Money::from_dollars(1), Money::from_dollars(2));
+    Arc::get_mut(&mut provider.descriptor)
+        .expect("descriptor is uniquely owned")
+        .output_schema = serde_json::from_value(serde_json::json!({
+        "const": {"valid": true}
+    }))
+    .unwrap();
+    let calls = provider.calls.clone();
+    let target = b.register(Arc::new(provider)).unwrap();
+    let grant = root_grant(&b, Rights::INVOKE);
+    let token = *cp
+        .issue_cap(target, grant.clone(), TaskId::new(1))
+        .unwrap()
+        .token_bytes();
+    let args = serde_json::json!({"idempotency_key": "invalid-output"});
+
+    let error = b
+        .invoke(&token, TaskId::new(1), args.clone())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            BrokerError::Provider(CallError::Unknown(ref message))
+                if message.contains("provider output schema")
+        ),
+        "{error}"
+    );
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(grant.calls_used(), 1);
+    assert_eq!(grant.cost_spent(), Money::from_dollars(1));
+
+    let replay = b.invoke(&token, TaskId::new(1), args).await.unwrap_err();
+    assert!(
+        matches!(
+            replay,
+            BrokerError::Provider(CallError::Unknown(ref message))
+                if message.contains("provider output schema")
+        ),
+        "invalid output produced a successful replay: {replay}"
+    );
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(grant.calls_used(), 1);
+    assert_eq!(grant.cost_spent(), Money::from_dollars(1));
+    let unknown_terminals = b
+        .events()
+        .entries()
+        .iter()
+        .filter(|entry| {
+            matches!(
+                &entry.event,
+                Event::InvocationFailed {
+                    terminal: agent9_types::TerminalState::Unknown,
+                    error,
+                    ..
+                } if error.contains("provider output schema")
+            )
+        })
+        .count();
+    assert_eq!(unknown_terminals, 2);
+
+    let mut valid = CountingProvider::new(
+        b.ids().capability().unwrap(),
+        "valid-output",
+        agent9_types::ApprovalRequirement::Never,
+        agent9_types::IdempotencySemantics::KeyRequired,
+    )
+    .with_costs(Money::from_dollars(1), Money::from_dollars(2));
+    Arc::get_mut(&mut valid.descriptor)
+        .expect("descriptor is uniquely owned")
+        .output_schema = serde_json::from_value(serde_json::json!({
+        "type": "object",
+        "properties": {
+            "source": {"const": "valid-output"},
+            "calls": {"type": "integer"}
+        },
+        "required": ["source", "calls"],
+        "additionalProperties": false
+    }))
+    .unwrap();
+    let valid_calls = valid.calls.clone();
+    let valid_target = b.register(Arc::new(valid)).unwrap();
+    let valid_grant = root_grant(&b, Rights::INVOKE);
+    let valid_token = *cp
+        .issue_cap(valid_target, valid_grant.clone(), TaskId::new(1))
+        .unwrap()
+        .token_bytes();
+    let valid_args = serde_json::json!({"idempotency_key": "valid-output"});
+    let output = b
+        .invoke(&valid_token, TaskId::new(1), valid_args.clone())
+        .await
+        .expect("schema-valid provider output succeeds");
+    assert_eq!(output.value["source"], "valid-output");
+    assert_eq!(output.cost, Money::from_dollars(2));
+    assert_eq!(valid_grant.cost_spent(), Money::from_dollars(2));
+    let replay = b
+        .invoke(&valid_token, TaskId::new(1), valid_args)
+        .await
+        .expect("valid output retains successful idempotent replay");
+    assert_eq!(replay.value, output.value);
+    assert_eq!(valid_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    let mut invalid_schema = CountingProvider::new(
+        b.ids().capability().unwrap(),
+        "invalid-descriptor-output-schema",
+        agent9_types::ApprovalRequirement::Never,
+        agent9_types::IdempotencySemantics::None,
+    );
+    Arc::get_mut(&mut invalid_schema.descriptor)
+        .expect("descriptor is uniquely owned")
+        .output_schema = serde_json::from_value(serde_json::json!({"type": 42})).unwrap();
+    let events_before = b.events().len();
+    let error = b.register(Arc::new(invalid_schema)).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            BrokerError::InvalidProviderDescriptor(ref message)
+                if message.contains("output schema")
+        ),
+        "unexpected invalid output registration error: {error}"
+    );
+    assert_eq!(b.events().len(), events_before);
 }
 
 #[tokio::test]
@@ -635,7 +1388,7 @@ async fn approvals_cannot_be_replayed_with_altered_arguments() {
         "environment": "staging",
         "idempotency_key": "k1",
     });
-    let digest = Broker::request_digest(capability, "0.1.0", &staging);
+    let digest = Broker::request_digest(capability, "0.1.0", &staging).unwrap();
 
     // No approval yet: denied.
     let err = b
@@ -692,7 +1445,7 @@ async fn excessive_approval_ttl_does_not_insert_or_block_valid_approval() {
     let grant = root_grant(&b, Rights::INVOKE);
     let cap = cp.issue_cap(target, grant.clone(), TaskId::new(1)).unwrap();
     let args = serde_json::json!({"request": "approval-ttl"});
-    let digest = Broker::request_digest(capability, "0.1.0", &args);
+    let digest = Broker::request_digest(capability, "0.1.0", &args).unwrap();
 
     let excessive = b.grant_approval(
         grant.principal(),
@@ -764,7 +1517,7 @@ async fn approval_does_not_cross_capabilities() {
         vec![grant.id()],
         capability_a,
         "0.1.0".into(),
-        Broker::request_digest(capability_a, "0.1.0", &args),
+        Broker::request_digest(capability_a, "0.1.0", &args).unwrap(),
         Duration::from_secs(60),
         PrincipalId::new(99),
     )
@@ -788,7 +1541,7 @@ async fn approval_does_not_cross_capabilities() {
         vec![grant.id()],
         capability_b,
         "0.1.0".into(),
-        Broker::request_digest(capability_b, "0.1.0", &args),
+        Broker::request_digest(capability_b, "0.1.0", &args).unwrap(),
         Duration::from_secs(60),
         PrincipalId::new(99),
     )
@@ -813,7 +1566,7 @@ async fn approval_granted_records_selected_approval_once() {
     let grant = root_grant(&b, Rights::INVOKE);
     let cap = cp.issue_cap(target, grant.clone(), TaskId::new(1)).unwrap();
     let args = serde_json::json!({"request": "approval-provenance"});
-    let digest = Broker::request_digest(capability, "0.1.0", &args);
+    let digest = Broker::request_digest(capability, "0.1.0", &args).unwrap();
     let first = b
         .grant_approval(
             grant.principal(),
@@ -946,9 +1699,9 @@ async fn provider_crash_is_unknown_not_failed() {
     assert!(b.events().verify().is_ok());
 }
 
-/// Bonus: deadline enforcement cancels the provider task.
+/// Deadline enforcement aborts the provider task without claiming a definite outcome.
 #[tokio::test]
-async fn deadline_cancels_provider() {
+async fn deadline_abort_is_unknown() {
     let b = Arc::new(
         Broker::new(EventLog::new(), ArtifactStore::new()).with_timeout(Duration::from_millis(50)),
     );
@@ -966,7 +1719,7 @@ async fn deadline_cancels_provider() {
         .await
         .unwrap_err();
     assert!(
-        matches!(err, BrokerError::Provider(CallError::Deadline)),
+        matches!(err, BrokerError::Provider(CallError::Unknown(_))),
         "{err}"
     );
 }
@@ -1023,12 +1776,349 @@ async fn invalid_timeout_does_not_reserve_or_poison() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn expired_deadline_prevents_provider_entry() {
+    let (b, store) = ReservedCommitStore::broker(Duration::from_millis(25));
+    let cp = ControlPlane::new(&b);
+    let provider = CountingProvider::new(
+        b.ids().capability().unwrap(),
+        "deadline-before-entry",
+        agent9_types::ApprovalRequirement::Never,
+        agent9_types::IdempotencySemantics::KeyRequired,
+    )
+    .with_costs(Money::from_dollars(1), Money::from_dollars(1));
+    let calls = provider.calls.clone();
+    let target = b.register(Arc::new(provider)).unwrap();
+    let grant = root_grant(&b, Rights::INVOKE);
+    let token = *cp
+        .issue_cap(target, grant.clone(), TaskId::new(1))
+        .unwrap()
+        .token_bytes();
+    let args = serde_json::json!({"idempotency_key": "deadline-before-entry-key"});
+
+    let reserved = store.arm();
+    let caller = {
+        let b = b.clone();
+        let args = args.clone();
+        tokio::spawn(async move { b.invoke(&token, TaskId::new(1), args).await })
+    };
+    let invocation = reserved.wait_for_reserved_commit();
+    tokio::time::sleep(Duration::from_millis(75)).await;
+    reserved.release();
+
+    let error = caller.await.unwrap().unwrap_err();
+    assert!(
+        matches!(error, BrokerError::Provider(CallError::Deadline)),
+        "expired invocation entered the provider: {error:?}"
+    );
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(grant.calls_used(), 1);
+    assert_eq!(grant.cost_spent(), Money::ZERO);
+    let stored = store
+        .read(
+            agent9_store::Namespace::Invocations,
+            &invocation.get().to_be_bytes(),
+        )
+        .unwrap()
+        .expect("expired invocation has a durable record");
+    let stored: InvocationRecord = serde_json::from_slice(&stored).unwrap();
+    assert_eq!(stored.stage, InvocationStage::Completed);
+    assert_eq!(
+        stored.terminal,
+        Some(agent9_types::TerminalState::Cancelled)
+    );
+    assert!(
+        store
+            .entries(agent9_store::Namespace::Idempotency)
+            .unwrap()
+            .is_empty()
+    );
+    let stored_grant = store
+        .read(
+            agent9_store::Namespace::Grants,
+            &grant.id().get().to_be_bytes(),
+        )
+        .unwrap()
+        .expect("cleanup commits the grant snapshot");
+    let stored_grant: agent9_grant::GrantSnapshot = serde_json::from_slice(&stored_grant).unwrap();
+    assert_eq!(stored_grant.calls_used, 1);
+    assert_eq!(stored_grant.cost_spent, Money::ZERO);
+    let entries = b.events().entries();
+    assert!(entries.iter().any(|entry| matches!(
+        &entry.event,
+        Event::InvocationFailed {
+            invocation: failed,
+            terminal: agent9_types::TerminalState::Cancelled,
+            error,
+        } if *failed == invocation && error.contains("deadline")
+    )));
+    assert!(!entries.iter().any(|entry| matches!(
+        &entry.event,
+        Event::InvocationDenied {
+            invocation: denied,
+            ..
+        } if *denied == invocation
+    )));
+    assert!(!entries.iter().any(|entry| matches!(
+        &entry.event,
+        Event::InvocationStarted {
+            invocation: started,
+        } if *started == invocation
+    )));
+
+    b.invoke(
+        &token,
+        TaskId::new(1),
+        serde_json::json!({"idempotency_key": "valid-deadline-key"}),
+    )
+    .await
+    .expect("a valid deadline still permits provider execution");
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn expired_deadline_cleanup_failure_preserves_in_flight_state() {
+    let (b, store) = ReservedCommitStore::broker(Duration::from_millis(25));
+    let cp = ControlPlane::new(&b);
+    let provider = CountingProvider::new(
+        b.ids().capability().unwrap(),
+        "deadline-cleanup-failure",
+        agent9_types::ApprovalRequirement::Never,
+        agent9_types::IdempotencySemantics::KeyRequired,
+    )
+    .with_costs(Money::from_dollars(1), Money::from_dollars(1));
+    let calls = provider.calls.clone();
+    let target = b.register(Arc::new(provider)).unwrap();
+    let grant = root_grant(&b, Rights::INVOKE);
+    let token = *cp
+        .issue_cap(target, grant.clone(), TaskId::new(1))
+        .unwrap()
+        .token_bytes();
+    let args = serde_json::json!({"idempotency_key": "deadline-cleanup-failure-key"});
+    store.fail_pre_start_cleanup();
+
+    let reserved = store.arm();
+    let caller = {
+        let b = b.clone();
+        let args = args.clone();
+        tokio::spawn(async move { b.invoke(&token, TaskId::new(1), args).await })
+    };
+    let invocation = reserved.wait_for_reserved_commit();
+    tokio::time::sleep(Duration::from_millis(75)).await;
+    reserved.release();
+
+    let error = caller.await.unwrap().unwrap_err();
+    assert!(
+        matches!(
+            error,
+            BrokerError::Event(agent9_event::EventError::Storage(_))
+        ),
+        "cleanup failure lost its event taxonomy: {error:?}"
+    );
+    assert!(
+        std::error::Error::source(&error).is_some(),
+        "cleanup event error lost its source: {error:?}"
+    );
+    assert!(
+        error
+            .to_string()
+            .contains("injected pre-start cleanup failure")
+    );
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(grant.calls_used(), 1);
+    assert_eq!(grant.cost_spent(), Money::from_dollars(1));
+
+    let stored = store
+        .read(
+            agent9_store::Namespace::Invocations,
+            &invocation.get().to_be_bytes(),
+        )
+        .unwrap()
+        .expect("failed cleanup preserves the authorized record");
+    let stored: InvocationRecord = serde_json::from_slice(&stored).unwrap();
+    assert_eq!(stored.stage, InvocationStage::Reserved);
+    assert_eq!(stored.terminal, None);
+    let keys: Vec<_> = store
+        .entries(agent9_store::Namespace::Idempotency)
+        .unwrap()
+        .into_iter()
+        .filter_map(|(_, value)| {
+            let record: serde_json::Value = serde_json::from_slice(&value).unwrap();
+            (record["invocation"] == serde_json::to_value(invocation).unwrap()).then_some(record)
+        })
+        .collect();
+    assert_eq!(keys.len(), 1, "durable InFlight key must be retained");
+    assert_eq!(keys[0]["outcome"], "InFlight");
+
+    let replay = b.invoke(&token, TaskId::new(1), args).await.unwrap_err();
+    assert!(matches!(replay, BrokerError::IdempotencyInFlight));
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert!(!b.events().entries().iter().any(|entry| matches!(
+        &entry.event,
+        Event::InvocationStarted {
+            invocation: started,
+        } if *started == invocation
+    )));
+}
+
+#[derive(Clone, Copy)]
+enum AbortTrigger {
+    Cancellation,
+    Deadline,
+}
+
+async fn assert_aborted_started_provider_is_unknown(trigger: AbortTrigger) {
+    let b = broker();
+    let b = match trigger {
+        AbortTrigger::Cancellation => b,
+        AbortTrigger::Deadline => Arc::new(
+            Broker::new(EventLog::new(), ArtifactStore::new())
+                .with_timeout(Duration::from_millis(25)),
+        ),
+    };
+    let cp = ControlPlane::new(&b);
+    let (provider, started, _release) = CountingProvider::blocking(b.ids().capability().unwrap());
+    let provider = provider.with_costs(Money::from_dollars(2), Money::ZERO);
+    let external_effects = provider.calls.clone();
+    let target = b.register(Arc::new(provider)).unwrap();
+    let grant = root_grant(&b, Rights::INVOKE);
+    let token = *cp
+        .issue_cap(target, grant.clone(), TaskId::new(1))
+        .unwrap()
+        .token_bytes();
+    let key = match trigger {
+        AbortTrigger::Cancellation => "abort-cancellation",
+        AbortTrigger::Deadline => "abort-deadline",
+    };
+    let args = serde_json::json!({"idempotency_key": key});
+    let caller = {
+        let b = b.clone();
+        let args = args.clone();
+        tokio::spawn(async move { b.invoke(&token, TaskId::new(1), args).await })
+    };
+    started.notified().await;
+    let invocation = requested_invocation(&b, grant.id()).await;
+    assert_eq!(
+        external_effects.load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+
+    match trigger {
+        AbortTrigger::Cancellation => b.cancel_in_flight(grant.id()),
+        AbortTrigger::Deadline => {
+            tokio::time::advance(Duration::from_millis(50)).await;
+            tokio::task::yield_now().await;
+        }
+    }
+    let error = tokio::time::timeout(Duration::from_secs(1), caller)
+        .await
+        .expect("aborted provider invocation settles")
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        matches!(error, BrokerError::Provider(CallError::Unknown(_))),
+        "aborted external effect was reported as definite: {error:?}"
+    );
+    assert_eq!(grant.cost_spent(), Money::from_dollars(2));
+    assert!(b.events().entries().iter().any(|entry| matches!(
+        &entry.event,
+        Event::InvocationFailed {
+            invocation: failed,
+            terminal: agent9_types::TerminalState::Unknown,
+            ..
+        } if *failed == invocation
+    )));
+
+    let replay = b.invoke(&token, TaskId::new(1), args).await.unwrap_err();
+    assert!(
+        matches!(replay, BrokerError::Provider(CallError::Unknown(_))),
+        "keyed replay lost the unknown outcome: {replay:?}"
+    );
+    assert_eq!(
+        external_effects.load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+    assert_eq!(grant.cost_spent(), Money::from_dollars(2));
+}
+
+#[tokio::test]
+async fn aborted_started_provider_is_unknown() {
+    assert_aborted_started_provider_is_unknown(AbortTrigger::Cancellation).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn aborted_started_provider_is_unknown_on_deadline() {
+    assert_aborted_started_provider_is_unknown(AbortTrigger::Deadline).await;
+}
+
+#[tokio::test]
+async fn provider_returned_cancellation_remains_cancelled() {
+    let b = broker();
+    let cp = ControlPlane::new(&b);
+    let mut provider = CountingProvider::new(
+        b.ids().capability().unwrap(),
+        "provider-cancelled",
+        agent9_types::ApprovalRequirement::Never,
+        agent9_types::IdempotencySemantics::KeyRequired,
+    );
+    provider.error = Some(CallError::Cancelled);
+    let target = b.register(Arc::new(provider)).unwrap();
+    let grant = root_grant(&b, Rights::INVOKE);
+    let token = *cp
+        .issue_cap(target, grant, TaskId::new(1))
+        .unwrap()
+        .token_bytes();
+
+    let error = b
+        .invoke(
+            &token,
+            TaskId::new(1),
+            serde_json::json!({"idempotency_key": "provider-cancelled-key"}),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(error, BrokerError::Provider(CallError::Cancelled)));
+}
+
+#[tokio::test]
+async fn provider_cannot_forge_progress_attribution() {
+    let b = broker();
+    let cp = ControlPlane::new(&b);
+    let target = b
+        .register(Arc::new(ProgressForgeryProvider::new(
+            b.ids().capability().unwrap(),
+        )))
+        .unwrap();
+    let grant = root_grant(&b, Rights::INVOKE);
+    let token = *cp
+        .issue_cap(target, grant.clone(), TaskId::new(1))
+        .unwrap()
+        .token_bytes();
+
+    b.invoke(&token, TaskId::new(1), serde_json::json!({}))
+        .await
+        .unwrap();
+    let invocation = requested_invocation(&b, grant.id()).await;
+    let entries = b.events().entries();
+    let progress: Vec<_> = entries
+        .iter()
+        .filter_map(|entry| match &entry.event {
+            Event::InvocationProgress { invocation, note } => Some((*invocation, note)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(progress.len(), 1);
+    assert_eq!(progress[0].0, invocation);
+    assert_eq!(progress[0].1, "provider-controlled progress");
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn completed_provider_result_wins_cancellation() {
     let b = broker();
     let cp = ControlPlane::new(&b);
     let (provider, started, release) = CountingProvider::blocking(b.ids().capability().unwrap());
     let provider = provider.with_costs(Money::from_dollars(1), Money::from_dollars(2));
+    let (provider, completed) = provider.with_completion_witness();
     let target = b.register(Arc::new(provider)).unwrap();
     let grant = root_grant(&b, Rights::INVOKE);
     let token = *cp
@@ -1048,6 +2138,8 @@ async fn completed_provider_result_wins_cancellation() {
     };
     started.notified().await;
     release.notify_one();
+    completed.await.expect("provider reports completion");
+    tokio::task::yield_now().await;
     b.cancel_in_flight(grant.id());
 
     let output = caller
@@ -1072,6 +2164,7 @@ async fn completed_provider_error_wins_cancellation() {
     let (mut provider, started, release) =
         CountingProvider::blocking(b.ids().capability().unwrap());
     provider.error = Some(CallError::Provider("completed provider error".into()));
+    let (provider, completed) = provider.with_completion_witness();
     let target = b.register(Arc::new(provider)).unwrap();
     let grant = root_grant(&b, Rights::INVOKE);
     let token = *cp
@@ -1091,6 +2184,8 @@ async fn completed_provider_error_wins_cancellation() {
     };
     started.notified().await;
     release.notify_one();
+    completed.await.expect("provider reports completion");
+    tokio::task::yield_now().await;
     b.cancel_in_flight(grant.id());
 
     let error = caller.await.unwrap().unwrap_err();
@@ -1402,7 +2497,7 @@ async fn cancellation_is_grant_scoped() {
     b.cancel_in_flight(grant_a.id());
     let cancelled = call_a.await.unwrap();
     assert!(
-        matches!(cancelled, Err(BrokerError::Provider(CallError::Cancelled))),
+        matches!(cancelled, Err(BrokerError::Provider(CallError::Unknown(_)))),
         "{cancelled:?}"
     );
 
@@ -1457,7 +2552,7 @@ async fn cancellation_is_grant_scoped() {
     assert!(
         matches!(
             ancestor_cancelled,
-            Err(BrokerError::Provider(CallError::Cancelled))
+            Err(BrokerError::Provider(CallError::Unknown(_)))
         ),
         "{ancestor_cancelled:?}"
     );
@@ -1651,7 +2746,7 @@ async fn idempotency_key_replays_outcome() {
         "idempotency_key": "dup-1",
     });
     // Approve once.
-    let digest = Broker::request_digest(capability, "0.1.0", &args);
+    let digest = Broker::request_digest(capability, "0.1.0", &args).unwrap();
     b.grant_approval(
         g.principal(),
         vec![g.id()],
@@ -1904,7 +2999,7 @@ async fn idempotency_in_flight_and_conflict_preserve_record_and_audit() {
         "request": "original",
         "idempotency_key": "concurrent-key",
     });
-    let matching_digest = Broker::request_digest(capability, "0.1.0", &args);
+    let matching_digest = Broker::request_digest(capability, "0.1.0", &args).unwrap();
 
     let original = {
         let b = b.clone();
@@ -1924,7 +3019,7 @@ async fn idempotency_in_flight_and_conflict_preserve_record_and_audit() {
         "request": "altered",
         "idempotency_key": "concurrent-key",
     });
-    let altered_digest = Broker::request_digest(capability, "0.1.0", &altered);
+    let altered_digest = Broker::request_digest(capability, "0.1.0", &altered).unwrap();
     let conflict = b.invoke(&token, TaskId::new(1), altered).await.unwrap_err();
     assert!(matches!(conflict, BrokerError::IdempotencyConflict));
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
@@ -2133,7 +3228,7 @@ async fn parent_approval_does_not_authorize_child() {
             vec![parent.id()],
             capability,
             "0.1.0".into(),
-            Broker::request_digest(capability, "0.1.0", &staging),
+            Broker::request_digest(capability, "0.1.0", &staging).unwrap(),
             Duration::from_secs(60),
             PrincipalId::new(99),
         )
@@ -2150,7 +3245,7 @@ async fn parent_approval_does_not_authorize_child() {
         child.grant_chain(),
         capability,
         "0.1.0".into(),
-        Broker::request_digest(capability, "0.1.0", &staging),
+        Broker::request_digest(capability, "0.1.0", &staging).unwrap(),
         Duration::from_secs(60),
         PrincipalId::new(99),
     )
@@ -2391,10 +3486,10 @@ fn derivation_rejects_missing_and_duplicate_paths() {
 }
 
 #[test]
-fn failed_derivation_revokes_grants_already_created() {
+fn failed_derivation_does_not_publish_partial_authority() {
     let b = broker();
     let cp = ControlPlane::new(&b);
-    let (_parent, parent_ns) = parent_with_tools(&b);
+    let (parent, parent_ns) = parent_with_tools(&b);
     let event_start = b.events().len();
     let err = cp
         .derive_namespace(
@@ -2413,20 +3508,19 @@ fn failed_derivation_revokes_grants_already_created() {
 
     let events = b.events().entries();
     let new_events = &events[event_start..];
-    let delegated: Vec<GrantId> = new_events
-        .iter()
-        .filter_map(|entry| match &entry.event {
-            Event::GrantDelegated { grant, .. } => Some(*grant),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(delegated.len(), 1);
-    for grant in delegated {
-        assert!(new_events.iter().any(|entry| matches!(
-            &entry.event,
-            Event::GrantRevoked { grant: revoked } if *revoked == grant
-        )));
-    }
+    assert!(!new_events.iter().any(|entry| matches!(
+        entry.event,
+        Event::GrantDelegated { .. }
+            | Event::GrantRevoked { .. }
+            | Event::NamespaceConstructed { .. }
+            | Event::NamespaceDerived { .. }
+    )));
+    assert!(new_events.iter().any(|entry| matches!(
+        &entry.event,
+        Event::NamespaceDerivationFailed { task, grants, .. }
+            if *task == TaskId::new(2) && grants.is_empty()
+    )));
+    assert_eq!(parent.child_link_count(), 0);
 }
 
 #[test]
@@ -2481,13 +3575,6 @@ fn derivation_events_reconstruct_provenance() {
             && grants.as_slice() == [child_grant]
     )));
 
-    let rolled_back = entries
-        .iter()
-        .find_map(|entry| match &entry.event {
-            Event::GrantDelegated { grant, .. } if *grant != child_grant => Some(*grant),
-            _ => None,
-        })
-        .expect("failed derivation delegated one grant");
     assert!(entries.iter().any(|entry| matches!(
         &entry.event,
         Event::NamespaceDerivationFailed {
@@ -2499,12 +3586,16 @@ fn derivation_events_reconstruct_provenance() {
         } if *task == failed_task
             && *parent_task == second_parent.task()
             && *parent_generation == second_parent.generation()
-            && grants.as_slice() == [rolled_back]
+            && grants.is_empty()
             && error.contains("rights")
     )));
-    assert!(entries.iter().any(|entry| matches!(
+    assert!(!entries.iter().any(|entry| matches!(
         &entry.event,
-        Event::GrantRevoked { grant } if *grant == rolled_back
+        Event::GrantDelegated { grant, .. } if *grant != child_grant
+    )));
+    assert!(!entries.iter().any(|entry| matches!(
+        &entry.event,
+        Event::GrantRevoked { grant } if *grant != child_grant
     )));
 }
 
@@ -2622,4 +3713,287 @@ async fn zero_estimate_provider_cannot_repeat_after_exhausting_budget() {
         BrokerError::Denied(ref reason) if reason.contains("cost budget exhausted")
     ));
     assert_eq!(grant.cost_spent(), Money::from_dollars(1));
+}
+
+struct ForeignArtifactProvider {
+    descriptor: Arc<agent9_types::Descriptor>,
+    artifact: agent9_types::ArtifactId,
+}
+
+#[async_trait::async_trait]
+impl agent9_capability::Capability for ForeignArtifactProvider {
+    fn descriptor(&self) -> Arc<agent9_types::Descriptor> {
+        self.descriptor.clone()
+    }
+
+    async fn invoke(
+        &self,
+        _args: serde_json::Value,
+        _cx: agent9_capability::CallContext,
+    ) -> Result<agent9_capability::Output, CallError> {
+        Ok(agent9_capability::Output {
+            value: serde_json::json!({"source": "foreign-artifact"}),
+            artifacts: vec![self.artifact],
+            cost: Money::ZERO,
+        })
+    }
+}
+
+#[tokio::test]
+async fn foreign_artifact_reference_is_unknown() {
+    let b = broker();
+    let foreign = b.artifacts().put(b"foreign".to_vec()).unwrap();
+    let descriptor = Arc::new(agent9_types::Descriptor {
+        id: b.ids().capability().unwrap(),
+        version: "1.0.0".into(),
+        input_schema: serde_json::from_value(serde_json::json!({})).unwrap(),
+        output_schema: serde_json::from_value(serde_json::json!({})).unwrap(),
+        effects: Default::default(),
+        approval: agent9_types::ApprovalRequirement::Never,
+        idempotency: agent9_types::IdempotencySemantics::None,
+        declared_cost: Money::from_dollars(1),
+    });
+    let target = b
+        .register(Arc::new(ForeignArtifactProvider {
+            descriptor,
+            artifact: foreign,
+        }))
+        .unwrap();
+    let grant = root_grant(&b, Rights::INVOKE);
+    let token = *ControlPlane::new(&b)
+        .issue_cap(target, grant.clone(), TaskId::new(1))
+        .unwrap()
+        .token_bytes();
+
+    let error = b
+        .invoke(&token, TaskId::new(1), serde_json::json!({}))
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(error, BrokerError::Provider(CallError::Unknown(_))),
+        "{error}"
+    );
+    assert_eq!(grant.cost_spent(), Money::from_dollars(1));
+    assert_eq!(grant.calls_used(), 1);
+    assert!(!b.events().entries().iter().any(|entry| matches!(
+        entry.event,
+        Event::ArtifactCommitted { .. } | Event::InvocationSucceeded { .. }
+    )));
+}
+
+struct RetainedArtifactProvider {
+    descriptor: Arc<agent9_types::Descriptor>,
+    retained: Arc<std::sync::Mutex<Option<agent9_capability::ScopedArtifactWriter>>>,
+}
+
+#[async_trait::async_trait]
+impl agent9_capability::Capability for RetainedArtifactProvider {
+    fn descriptor(&self) -> Arc<agent9_types::Descriptor> {
+        self.descriptor.clone()
+    }
+
+    async fn invoke(
+        &self,
+        _args: serde_json::Value,
+        cx: agent9_capability::CallContext,
+    ) -> Result<agent9_capability::Output, CallError> {
+        let artifact = cx.artifacts.put(b"before settlement".to_vec())?;
+        *self.retained.lock().expect("retained writer poisoned") = Some(cx.artifacts.clone());
+        Ok(agent9_capability::Output {
+            value: serde_json::json!({"source": "retained-artifact"}),
+            artifacts: vec![artifact],
+            cost: Money::from_dollars(1),
+        })
+    }
+}
+
+#[tokio::test]
+async fn retained_artifact_writer_closes_at_settlement() {
+    let b = broker();
+    let descriptor = Arc::new(agent9_types::Descriptor {
+        id: b.ids().capability().unwrap(),
+        version: "1.0.0".into(),
+        input_schema: serde_json::from_value(serde_json::json!({})).unwrap(),
+        output_schema: serde_json::from_value(serde_json::json!({})).unwrap(),
+        effects: Default::default(),
+        approval: agent9_types::ApprovalRequirement::Never,
+        idempotency: agent9_types::IdempotencySemantics::None,
+        declared_cost: Money::from_dollars(1),
+    });
+    let retained = Arc::new(std::sync::Mutex::new(None));
+    let target = b
+        .register(Arc::new(RetainedArtifactProvider {
+            descriptor,
+            retained: retained.clone(),
+        }))
+        .unwrap();
+    let grant = root_grant(&b, Rights::INVOKE);
+    let token = *ControlPlane::new(&b)
+        .issue_cap(target, grant, TaskId::new(1))
+        .unwrap()
+        .token_bytes();
+
+    let output = b
+        .invoke(&token, TaskId::new(1), serde_json::json!({}))
+        .await
+        .unwrap();
+    assert_eq!(output.artifacts.len(), 1);
+    assert_eq!(
+        b.artifacts().get(output.artifacts[0]).unwrap(),
+        b"before settlement"
+    );
+
+    let retained = retained.lock().expect("retained writer poisoned");
+    let writer = retained.as_ref().expect("provider retained its writer");
+    assert!(writer.put(b"after settlement".to_vec()).is_err());
+    let committed: Vec<_> = b
+        .events()
+        .entries()
+        .iter()
+        .filter_map(|entry| match entry.event {
+            Event::ArtifactCommitted { artifact, .. } => Some(artifact),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(committed, output.artifacts);
+}
+
+/// Swarm-final blocker: an approval is one-shot. The first invocation that
+/// consumes it authorizes; a second identical invocation must be denied even
+/// though the approval record still exists and has not expired.
+#[tokio::test]
+async fn approval_is_consumed_by_the_first_invocation() {
+    let b = broker();
+    let capability = b.ids().capability().unwrap();
+    let provider = Arc::new(CountingProvider::new(
+        capability,
+        "one-shot-approval",
+        agent9_types::ApprovalRequirement::Always,
+        agent9_types::IdempotencySemantics::None,
+    ));
+    let calls = provider.calls.clone();
+    let target = b.register(provider).unwrap();
+    let grant = root_grant(&b, Rights::INVOKE);
+    let cap = ControlPlane::new(&b)
+        .issue_cap(target, grant.clone(), TaskId::new(1))
+        .unwrap();
+    let args = serde_json::json!({"request": "one-shot-approval"});
+    let digest = Broker::request_digest(capability, "0.1.0", &args).unwrap();
+
+    b.grant_approval(
+        grant.principal(),
+        vec![grant.id()],
+        capability,
+        "0.1.0".into(),
+        digest,
+        Duration::from_secs(60),
+        PrincipalId::new(99),
+    )
+    .unwrap();
+
+    let first = b
+        .invoke(cap.token_bytes(), TaskId::new(1), args.clone())
+        .await;
+    assert!(first.is_ok(), "{first:?}");
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // Same principal, capability, digest, and a live approval: the approval
+    // was consumed, so the second invocation must be refused.
+    let second = b
+        .invoke(cap.token_bytes(), TaskId::new(1), args)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(second, BrokerError::ApprovalRequired(_)),
+        "replayed approval must be denied, got {second}"
+    );
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+/// Swarm-final blocker guard: the request digest is canonical and never
+/// empty. It binds approvals and idempotency, so a serialization fallback
+/// to an empty payload would silently collide distinct requests; the digest
+/// must be stable across argument map order and distinct per capability and
+/// version.
+#[test]
+fn request_digest_is_canonical_and_nonempty() {
+    let capability = agent9_types::CapabilityId::new(42);
+    let a = serde_json::json!({"b": 1, "a": 2});
+    let b = serde_json::json!({"a": 2, "b": 1});
+    let digest_a = Broker::request_digest(capability, "0.1.0", &a).unwrap();
+    let digest_b = Broker::request_digest(capability, "0.1.0", &b).unwrap();
+    assert_eq!(
+        digest_a, digest_b,
+        "digest must be canonical regardless of map order"
+    );
+    assert!(!digest_a.is_empty());
+    assert_ne!(
+        digest_a,
+        Broker::request_digest(capability, "0.2.0", &a).unwrap()
+    );
+    assert_ne!(
+        digest_a,
+        Broker::request_digest(agent9_types::CapabilityId::new(43), "0.1.0", &a).unwrap()
+    );
+}
+
+/// The durable idempotency reservation must be a compare-and-set: if a
+/// competing writer claims the key between the broker's in-memory check and
+/// the commit, the durable PutIfAbsent rejects the batch instead of silently
+/// overwriting the other reservation. The invocation must fail safely and
+/// the competing record must survive.
+#[tokio::test]
+async fn durable_idempotency_reservation_is_compare_and_set() {
+    let capability = agent9_types::CapabilityId::new(31);
+    // Key layout: grant id (8 BE) + capability id (8 BE) + "k1".
+    let grant_id = 1u64;
+    let competing_key = {
+        let mut key = grant_id.to_be_bytes().to_vec();
+        key.extend_from_slice(&capability.get().to_be_bytes());
+        key.extend_from_slice(b"k1");
+        key
+    };
+    let (b, store) = InjectedReservations::broker(Duration::from_secs(5), competing_key.clone());
+    let provider = Arc::new(CountingProvider::new(
+        capability,
+        "cas-witness",
+        agent9_types::ApprovalRequirement::Never,
+        agent9_types::IdempotencySemantics::KeyRequired,
+    ));
+    let calls = provider.calls.clone();
+    let target = b.register(provider).unwrap();
+    let g = root_grant(&b, Rights::INVOKE);
+    let cap = ControlPlane::new(&b)
+        .issue_cap(target, g.clone(), TaskId::new(1))
+        .unwrap();
+
+    let args = serde_json::json!({
+        "application": "billing-api",
+        "environment": "staging",
+        "idempotency_key": "k1",
+    });
+    let err = b
+        .invoke(cap.token_bytes(), TaskId::new(1), args)
+        .await
+        .expect_err("a hijacked reservation must not execute");
+    match &err {
+        BrokerError::Event(agent9_event::EventError::Storage(
+            agent9_store::StoreError::RecordExists { namespace, .. },
+        ))
+        | BrokerError::Storage(agent9_store::StoreError::RecordExists { namespace, .. }) => {
+            assert_eq!(*namespace, agent9_store::Namespace::Idempotency);
+        }
+        other => panic!("expected a durable RecordExists failure, got {other:?}"),
+    }
+    // The competing record survived: the broker never clobbered it.
+    assert!(
+        store
+            .read(agent9_store::Namespace::Idempotency, &competing_key)
+            .expect("store reads")
+            .is_some(),
+        "competing reservation must survive the rejected batch"
+    );
+    // The provider never ran.
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
 }

@@ -7,12 +7,17 @@ edition.workspace = true
 agent9-capability = { workspace = true }
 agent9-types = { workspace = true }
 async-trait = { workspace = true }
+libc = { workspace = true }
 schemars = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 
+[features]
+test-util = []
+
 [dev-dependencies]
 agent9-event = { workspace = true }
 tokio-util = { workspace = true }
+agent9-sandbox = { path = ".", features = ["test-util"] }
