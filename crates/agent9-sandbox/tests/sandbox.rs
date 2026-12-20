@@ -333,6 +333,39 @@ async fn workdir_replacement_cannot_escape() {
     let _ = std::fs::remove_dir_all(&outside);
 }
 
+#[cfg(feature = "test-util")]
+#[tokio::test]
+async fn post_spawn_capture_failure_is_unknown() {
+    // The command may already have run when the capture task dies, so the
+    // broker must see Unknown, never a definite Provider failure.
+    use agent9_capability::Capability;
+    use std::sync::Arc;
+    let command = agent9_sandbox::SandboxedCommand::new(
+        CapabilityId::new(200),
+        SandboxPolicy {
+            program: "/bin/echo".into(),
+            base_args: vec!["witness".into()],
+            allowed_root: root(),
+            env_allow: vec![],
+            timeout: Duration::from_secs(5),
+            max_output_bytes: 4096,
+        },
+    );
+    command.panic_stdout_capture();
+    let cap: Arc<dyn Capability> = Arc::new(command);
+    let err = tokio::time::timeout(
+        Duration::from_secs(8),
+        cap.invoke(serde_json::json!({"args": []}), cx()),
+    )
+    .await
+    .expect("invoke must not hang")
+    .unwrap_err();
+    assert!(
+        matches!(err, CallError::Unknown(_)),
+        "post-spawn capture failure must be Unknown, got {err:?}"
+    );
+}
+
 /// Cancellation must kill the whole process group, not just the direct child.
 /// The shell backgrounds a child that writes a heartbeat file for a while; if
 /// only the direct child is signalled, the background child survives and keeps

@@ -100,6 +100,8 @@ pub struct SandboxedCommand {
     id: CapabilityId,
     policy: SandboxPolicy,
     descriptor: Arc<Descriptor>,
+    #[cfg(feature = "test-util")]
+    panic_capture: std::sync::atomic::AtomicBool,
 }
 
 impl SandboxedCommand {
@@ -124,7 +126,18 @@ impl SandboxedCommand {
             id,
             policy,
             descriptor,
+            #[cfg(feature = "test-util")]
+            panic_capture: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// Test seam: the next invocation's stdout capture task panics after
+    /// spawn, witnessing that post-spawn capture failure is Unknown.
+    #[cfg(feature = "test-util")]
+    #[doc(hidden)]
+    pub fn panic_stdout_capture(&self) {
+        self.panic_capture
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     fn resolve_workdir(&self, workdir: Option<&str>) -> Result<PathBuf, CallError> {
@@ -239,17 +252,18 @@ impl Capability for SandboxedCommand {
         let mut child = cmd
             .spawn()
             .map_err(|e| CallError::Provider(format!("spawn: {e}")))?;
-        // Pin the working directory by descriptor before the child can race a
-        // path swap: the child inherits the descriptor's target via the
-        // current_dir we already resolved, and we never re-resolve the path.
+        // Past this point the command exists and may already have had side
+        // effects, so every failure below is Unknown, never a definite
+        // Provider error: a definite failure would release the cost estimate
+        // and let a keyed retry re-execute committed work.
         let stdout = child
             .stdout
             .take()
-            .ok_or_else(|| CallError::Provider("stdout pipe missing".into()))?;
+            .ok_or_else(|| CallError::Unknown("stdout pipe missing".into()))?;
         let stderr = child
             .stderr
             .take()
-            .ok_or_else(|| CallError::Provider("stderr pipe missing".into()))?;
+            .ok_or_else(|| CallError::Unknown("stderr pipe missing".into()))?;
 
         let cap = self.policy.max_output_bytes;
         // Capture the pid up front: the wait path moves the Child out of the
@@ -262,7 +276,20 @@ impl Capability for SandboxedCommand {
         // `cap` bytes, so a runaway producer cannot make the broker buffer an
         // unbounded amount.
         let cap_stdout = cap;
-        let stdout_fut = tokio::spawn(async move { read_bounded(stdout, cap_stdout).await });
+        #[cfg(feature = "test-util")]
+        let panic_stdout = self
+            .panic_capture
+            .swap(false, std::sync::atomic::Ordering::SeqCst);
+        #[cfg(not(feature = "test-util"))]
+        let panic_stdout = false;
+        let stdout_fut = tokio::spawn(async move {
+            if panic_stdout {
+                // Witness seam: a panicking capture after spawn must surface
+                // as Unknown, never a definite failure.
+                panic!("injected stdout capture failure");
+            }
+            read_bounded(stdout, cap_stdout).await
+        });
         let cap_stderr = cap;
         let stderr_fut = tokio::spawn(async move { read_bounded(stderr, cap_stderr).await });
 
@@ -284,21 +311,21 @@ impl Capability for SandboxedCommand {
                     kill_group(child_pid, &stdout_slot).await;
                     return Err(CallError::Deadline);
                 }
-                Ok(Err(e)) => return Err(CallError::Provider(format!("wait: {e}"))),
+                Ok(Err(e)) => return Err(CallError::Unknown(format!("wait: {e}"))),
                 Ok(Ok(status)) => status,
             }
         };
 
-        // Collect capture results; a panicking reader is a provider error.
+        // Collect capture results; a failed capture after spawn is Unknown.
         let (stdout_bytes, t1) = stdout_fut
             .await
-            .map_err(|e| CallError::Provider(format!("stdout capture: {e}")))?
-            .map_err(|e| CallError::Provider(format!("stdout read: {e}")))?;
+            .map_err(|e| CallError::Unknown(format!("stdout capture: {e}")))?
+            .map_err(|e| CallError::Unknown(format!("stdout read: {e}")))?;
         let (stdout_bytes, t1) = trim_to_cap(stdout_bytes, cap, t1);
         let (stderr_bytes, t2) = stderr_fut
             .await
-            .map_err(|e| CallError::Provider(format!("stderr capture: {e}")))?
-            .map_err(|e| CallError::Provider(format!("stderr read: {e}")))?;
+            .map_err(|e| CallError::Unknown(format!("stderr capture: {e}")))?
+            .map_err(|e| CallError::Unknown(format!("stderr read: {e}")))?;
         let (stderr_bytes, t2) = trim_to_cap(stderr_bytes, cap, t2);
         let truncated = t1 || t2;
         let stdout = String::from_utf8_lossy(&stdout_bytes).into_owned();
@@ -310,7 +337,7 @@ impl Capability for SandboxedCommand {
             code: status.code(),
             truncated,
         })
-        .map_err(|e| CallError::Provider(e.to_string()))?;
+        .map_err(|e| CallError::Unknown(e.to_string()))?;
         Ok(Output {
             value,
             artifacts: vec![],
