@@ -888,7 +888,7 @@ impl Broker {
                     batch.delete(Namespace::Approvals, approval.get().to_be_bytes().to_vec());
                 }
                 if let Some(key) = &idem_key {
-                    persistence::put_idempotency(
+                    persistence::reserve_idempotency(
                         &mut batch,
                         &IdempotencyRecord {
                             grant: grant.id(),
@@ -1187,7 +1187,7 @@ impl Broker {
                 }
                 persistence::put_invocation(&mut batch, &invocation_record)?;
                 if let Some(completed) = &completed {
-                    persistence::put_idempotency(&mut batch, completed)?;
+                    persistence::finalize_idempotency(&mut batch, completed)?;
                 }
             }
             if let Err(error) = self.events.append_many_with(terminal_events, batch) {

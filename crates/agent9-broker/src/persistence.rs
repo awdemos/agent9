@@ -136,6 +136,32 @@ pub(crate) fn put_idempotency(
     Ok(())
 }
 
+/// Reserves a key for execution. Fails with `RecordExists` if the key is
+/// already claimed: two writers must never both reserve the same key and
+/// both execute. Replacing a record is only allowed through
+/// [`finalize_idempotency`], which the owner of the reservation calls.
+pub(crate) fn reserve_idempotency(
+    batch: &mut WriteBatch,
+    record: &IdempotencyRecord,
+) -> Result<(), StoreError> {
+    batch.put_if_absent(
+        Namespace::Idempotency,
+        idempotency_key(record.grant, record.capability, &record.key),
+        serde_json::to_vec(record)?,
+    );
+    Ok(())
+}
+
+/// Replaces a reservation with its final outcome. Only ever called by the
+/// invocation that owns the reservation (broker guards the in-memory table
+/// on `record.invocation == invocation && InFlight` before reaching here).
+pub(crate) fn finalize_idempotency(
+    batch: &mut WriteBatch,
+    record: &IdempotencyRecord,
+) -> Result<(), StoreError> {
+    put_idempotency(batch, record)
+}
+
 pub(crate) fn delete_idempotency(
     batch: &mut WriteBatch,
     grant: GrantId,

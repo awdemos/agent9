@@ -55,6 +55,11 @@ pub struct McpConnection {
     stdin: tokio::sync::Mutex<ChildStdin>,
     pending: Arc<Mutex<Vec<Waiter>>>,
     next_id: AtomicU64,
+    /// How long a dispatched request waits for its reply before being
+    /// classified Unknown, in milliseconds. Production default 30 s; the
+    /// test seam may lower it so timeout witnesses do not wait half a
+    /// minute. Interior mutability because the connection is shared by Arc.
+    response_timeout_ms: AtomicU64,
     /// Held so the child lives as long as the connection; kill_on_drop
     /// reaps it.
     #[allow(dead_code)]
@@ -116,6 +121,15 @@ impl McpConnection {
         Self::new_with_pipes(child, stdin, stdout).await
     }
 
+    /// Lower the response timeout so timeout witnesses run fast. Only under
+    /// `test-util`: production keeps the 30 s default.
+    #[cfg(feature = "test-util")]
+    #[doc(hidden)]
+    pub fn set_response_timeout(&self, timeout: std::time::Duration) {
+        self.response_timeout_ms
+            .store(timeout.as_millis() as u64, Ordering::Relaxed);
+    }
+
     /// Internal construction shared by `spawn` and the `test-util` seam.
     async fn new_with_pipes(
         child: Child,
@@ -128,6 +142,7 @@ impl McpConnection {
             stdin: tokio::sync::Mutex::new(stdin),
             pending: pending.clone(),
             next_id: AtomicU64::new(1),
+            response_timeout_ms: AtomicU64::new(30_000),
             child: Mutex::new(child),
             shutdown: shutdown.clone(),
         });
@@ -279,7 +294,13 @@ impl McpConnection {
             self.remove_waiter(id);
             return Err(e);
         }
-        let waited = async { tokio::time::timeout(std::time::Duration::from_secs(30), rx).await };
+        let waited = async {
+            tokio::time::timeout(
+                std::time::Duration::from_millis(self.response_timeout_ms.load(Ordering::Relaxed)),
+                rx,
+            )
+            .await
+        };
         let outcome = match cancel {
             Some(token) => {
                 tokio::select! {
@@ -295,9 +316,11 @@ impl McpConnection {
         // reply. Flatten and classify, removing the waiter on every path.
         match outcome {
             Err(_) => {
-                // Timeout.
+                // Timeout after dispatch: the side effect may still be
+                // running or committed on the server, so this is Unknown,
+                // never a definite Provider failure (DESIGN.md section 6).
                 self.remove_waiter(id);
-                Err(McpError::Protocol("response timeout".into()))
+                Err(McpError::Unknown("response timeout".into()))
             }
             Ok(Ok(Ok(value))) => Ok(value),
             Ok(Ok(Err(McpError::Cancelled))) => {

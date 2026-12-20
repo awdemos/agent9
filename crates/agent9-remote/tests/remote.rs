@@ -798,3 +798,91 @@ async fn disconnect_cancels_server_invocation() {
         "disconnect must cancel the in-flight invocation"
     );
 }
+
+/// The client must verify the server's proof over (identity, client_nonce,
+/// server_nonce). A rogue endpoint that completes hello without proving the
+/// shared key must be refused, not trusted.
+#[tokio::test]
+async fn client_rejects_unproved_server() {
+    // A raw listener that answers hello_ok with a forged server_proof.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        // Read the hello frame properly: 4 length bytes, then the body.
+        let mut len = [0u8; 4];
+        stream.read_exact(&mut len).await.unwrap();
+        let len = u32::from_be_bytes(len) as usize;
+        let mut body = vec![0u8; len];
+        stream.read_exact(&mut body).await.unwrap();
+        let hello: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(hello["op"], "hello", "rogue listener must see a hello");
+        let reply = serde_json::json!({
+            "op": "hello_ok",
+            "server_nonce": hex([7u8; 32]),
+            // Forged: not keyed by the real key.
+            "server_proof": "00".repeat(32),
+        });
+        let frame = serde_json::to_vec(&reply).unwrap();
+        stream
+            .write_all(&(frame.len() as u32).to_be_bytes())
+            .await
+            .unwrap();
+        stream.write_all(&frame).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    });
+    let got = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        RemoteCapability::connect(addr, &CREDS),
+    )
+    .await
+    .expect("connect must not hang");
+    let err = match got {
+        Ok(_) => panic!("forged server proof must be rejected"),
+        Err(err) => err,
+    };
+    match err {
+        agent9_remote::RemoteError::Auth(msg) => {
+            assert!(msg.contains("server proof"), "{msg}");
+        }
+        other => panic!("expected Auth failure, got {other:?}"),
+    }
+    server.await.unwrap();
+}
+
+/// The per-connection in-flight cap must reflect live work: after invocations
+/// complete, their slots are released, so a long-lived connection keeps
+/// serving instead of locking out permanently.
+#[tokio::test]
+async fn inflight_slots_are_released_after_completion() {
+    let provider = Arc::new(CostlyProvider {
+        desc: descriptor(29),
+        calls: AtomicUsize::new(0),
+    });
+    let addr = serve_auth(provider.clone(), &CREDS).await;
+    let mut stream = raw_connect(addr).await;
+    hello(&mut stream, &CREDS).await;
+    // 16 is the per-connection cap. Run 20 sequential keyed invocations on
+    // one connection: without the decrement the 17th would be refused.
+    for i in 0..20u64 {
+        let args = serde_json::json!({});
+        let digest = blake3::hash(&serde_json::to_vec(&args).unwrap())
+            .to_hex()
+            .to_string();
+        send_raw(
+            &mut stream,
+            &serde_json::json!({
+                "op": "invoke", "invocation": i + 1, "args": args,
+                "request_digest": digest,
+            }),
+        )
+        .await;
+        let res = tokio::time::timeout(std::time::Duration::from_secs(5), read_raw(&mut stream))
+            .await
+            .expect("result within bound")
+            .expect("result frame");
+        assert_eq!(res["op"], "result", "invoke {i} must succeed: {res}");
+        assert_eq!(res["ok"], true, "invoke {i} must report ok: {res}");
+    }
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 20);
+}

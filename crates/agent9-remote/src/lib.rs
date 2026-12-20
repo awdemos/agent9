@@ -485,15 +485,22 @@ struct KeyReservation {
     digest: String,
 }
 
+/// Releases one in-flight connection slot when dropped, so every task exit
+/// path (normal, cancelled, crash-after-commit) frees the cap.
+struct InflightGuard(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 impl RemoteServer {
-    pub fn new(provider: Arc<dyn Capability>) -> Self {
-        RemoteServer::with_credentials(
-            provider,
-            RemoteCredentials {
-                identity: "default",
-                key: "0000000000000000",
-            },
-        )
+    /// Server requiring callers to present `creds` at the hello step.
+    /// There is deliberately no default-credentials constructor: a server
+    /// must be given real credentials, never a shipped placeholder.
+    pub fn new(provider: Arc<dyn Capability>, creds: RemoteCredentials) -> Self {
+        RemoteServer::with_credentials(provider, creds)
     }
 
     /// Server requiring callers to present `creds` at the hello step.
@@ -658,7 +665,10 @@ impl RemoteServer {
         // sends `cancel` or the connection drops. No detached tasks.
         let active: Arc<Mutex<HashMap<u64, CancellationToken>>> =
             Arc::new(Mutex::new(HashMap::new()));
-        let mut inflight = 0usize;
+        // Shared with the invocation tasks so the cap reflects live work:
+        // every task decrements on exit, including the crash-after-commit
+        // path, or the connection locks out permanently.
+        let inflight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         loop {
             let Ok(msg) = read_frame(&mut reader).await else {
                 // Disconnect: cancel everything still in flight.
@@ -708,7 +718,9 @@ impl RemoteServer {
                     idempotency_key,
                     request_digest,
                 } => {
-                    if inflight >= MAX_INFLIGHT_PER_CONNECTION {
+                    if inflight.load(std::sync::atomic::Ordering::SeqCst)
+                        >= MAX_INFLIGHT_PER_CONNECTION
+                    {
                         let _ = write_frame(
                             &mut *writer.lock().await,
                             &serde_json::json!({
@@ -738,7 +750,7 @@ impl RemoteServer {
                         None => None,
                     };
                     let reserved_digest = reservation.map(|r| r.digest);
-                    inflight += 1;
+                    inflight.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     let cancel = CancellationToken::new();
                     active
                         .lock()
@@ -764,9 +776,12 @@ impl RemoteServer {
                     let kill_fd = kill_fd.try_clone().ok();
                     let writer_for_task = writer.clone();
                     let active_for_task = active.clone();
-                    let inflight_for_task = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-                    let _ = inflight_for_task;
+                    let inflight_for_task = inflight.clone();
                     tokio::spawn(async move {
+                        // Release the connection slot exactly once, no matter
+                        // which exit path this task takes (including the
+                        // crash-after-commit shutdown below).
+                        let _inflight_guard = InflightGuard(inflight_for_task);
                         // Forward progress notes as frames.
                         let w = writer_for_task.clone();
                         let forwarder = tokio::spawn(async move {
@@ -965,7 +980,28 @@ async fn handshake(stream: &mut TcpStream, creds: &RemoteCredentials) -> Result<
     .await?;
     let msg = read_frame(stream).await?;
     match serde_json::from_value::<ServerMsg>(msg)? {
-        ServerMsg::HelloOk { .. } => Ok(()),
+        ServerMsg::HelloOk {
+            server_nonce,
+            server_proof: server_proof_value,
+        } => {
+            // Two-sided authentication: the server must prove the shared
+            // key over (identity, client_nonce, server_nonce). Without this
+            // check the handshake is one-way and any on-path peer could
+            // impersonate the provider.
+            let Some(server_nonce_bytes) = nonce_bytes(&server_nonce) else {
+                return Err(RemoteError::Auth("bad server nonce".into()));
+            };
+            let expected = server_proof(
+                creds.identity,
+                creds.key,
+                &client_nonce,
+                &server_nonce_bytes,
+            );
+            if server_proof_value != expected {
+                return Err(RemoteError::Auth("server proof mismatch".into()));
+            }
+            Ok(())
+        }
         ServerMsg::Err { message } => Err(RemoteError::Auth(message)),
         _ => Err(RemoteError::Protocol("expected hello_ok".into())),
     }

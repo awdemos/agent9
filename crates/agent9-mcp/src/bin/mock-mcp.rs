@@ -24,6 +24,18 @@ fn main() {
             continue; // notifications
         }
         let id = msg.get("id").cloned().unwrap();
+        // A tool whose name forces the mock to stay silent after the request
+        // was dispatched, so tests can witness post-dispatch timeout
+        // classification without waiting for the real 30 s timeout.
+        if method == "tools/call"
+            && msg
+                .get("params")
+                .and_then(|p| p.get("name"))
+                .and_then(Value::as_str)
+                == Some("hang")
+        {
+            continue;
+        }
         let result = match method {
             "initialize" => json!({
                 "protocolVersion": "2025-03-26",
@@ -46,6 +58,11 @@ fn main() {
                 {
                     "name": "fail",
                     "description": "Always fails.",
+                    "inputSchema": {"type": "object"}
+                },
+                {
+                    "name": "hang",
+                    "description": "Never answers; witnesses timeout classification.",
                     "inputSchema": {"type": "object"}
                 }
             ]}),

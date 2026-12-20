@@ -422,6 +422,16 @@ impl Grant {
         ) {
             return Err(AttenuationError::ArgumentSchemaEscalation);
         }
+        // Budget attenuation is decided under the parent's budget lock, the
+        // same lock `reserve_with` serializes on. Without it, N concurrent
+        // delegations could each hand out the parent's full remaining
+        // budget: the check below reads a snapshot that another delegation
+        // can change before this one commits.
+        let _budget_guard = self
+            .state
+            .budget_lock
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let max_calls = match (self.remaining_calls(), req.max_calls) {
             (Some(remaining), Some(child)) if child > remaining => {
                 return Err(AttenuationError::BudgetEscalation);
@@ -1653,6 +1663,56 @@ mod tests {
                 assert!(child.is_revoked(), "live child at iteration {iteration}");
                 assert!(child.cancellation().is_cancelled());
             }
+        }
+    }
+
+    /// A committed child must never enable spending beyond the parent's
+    /// budget, even when a concurrent invocation exhausts the parent at the
+    /// same moment as the delegation. The chain check in `reserve_with` is
+    /// the enforcement point; the delegation-time budget lock keeps the
+    /// attenuation check consistent with the counter snapshots.
+    #[test]
+    fn delegated_child_cannot_overspend_exhausted_parent() {
+        for iteration in 0..200 {
+            let parent = root(Rights::INVOKE | Rights::DELEGATE);
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let spender_parent = parent.clone();
+            let spender_barrier = barrier.clone();
+            // Spend the whole budget at the same moment as the delegation.
+            let spender = std::thread::spawn(move || {
+                spender_barrier.wait();
+                match spender_parent.reserve(Money::from_dollars(5)) {
+                    Ok(reservation) => {
+                        reservation.settle(Money::from_dollars(5));
+                        true
+                    }
+                    Err(_) => false,
+                }
+            });
+
+            barrier.wait();
+            let delegated = parent.prepare_delegate(GrantId::new(2), req(Rights::INVOKE));
+            let spent = spender.join().unwrap();
+            assert!(
+                spent,
+                "iteration {iteration}: test setup must spend the budget"
+            );
+            let child = match delegated {
+                // Exhausted parent: a child ceiling above the remaining
+                // budget must be refused outright.
+                Err(AttenuationError::BudgetEscalation) => continue,
+                Ok(pending) => pending.commit(),
+                other => panic!("unexpected delegation outcome: {other:?}"),
+            };
+            // Whichever order the two took, the exhausted ancestor chain
+            // must reject any spend through the child.
+            assert!(
+                matches!(
+                    child.reserve(Money::from_dollars(1)),
+                    Err(GrantCheckError::CostExhausted)
+                ),
+                "iteration {iteration}: child spent through an exhausted parent"
+            );
         }
     }
 
