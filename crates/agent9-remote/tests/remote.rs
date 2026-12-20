@@ -257,7 +257,6 @@ fn descriptor(id: u64) -> Arc<agent9_types::Descriptor> {
 /// Honest provider reporting a nonzero actual cost and an artifact.
 struct CostlyProvider {
     desc: Arc<agent9_types::Descriptor>,
-    store: Arc<ArtifactStore>,
     calls: AtomicUsize,
 }
 #[async_trait]
@@ -369,7 +368,6 @@ async fn read_raw(stream: &mut tokio::net::TcpStream) -> Option<serde_json::Valu
 async fn unauthenticated_invoke_and_reconcile_are_rejected() {
     let provider = Arc::new(CostlyProvider {
         desc: descriptor(21),
-        store: ArtifactStore::new(),
         calls: AtomicUsize::new(0),
     });
     let addr = serve_auth(provider.clone(), &CREDS).await;
@@ -532,7 +530,6 @@ fn hex32(s: &str) -> [u8; 32] {
 async fn reconciliation_is_identity_scoped() {
     let provider = Arc::new(CostlyProvider {
         desc: descriptor(24),
-        store: ArtifactStore::new(),
         calls: AtomicUsize::new(0),
     });
     let other = RemoteCredentials {
@@ -617,12 +614,11 @@ async fn remote_preserves_cost_errors_and_artifacts() {
     let store = ArtifactStore::new();
     let provider = Arc::new(CostlyProvider {
         desc: descriptor(25),
-        store: store.clone(),
         calls: AtomicUsize::new(0),
     });
     let addr = serve_auth(provider, &CREDS).await;
     let remote = RemoteCapability::connect(addr, &CREDS).await.unwrap();
-    let mut cx = CallContext {
+    let cx = CallContext {
         task_id: TaskId::new(1),
         invocation_id: agent9_types::InvocationId::new(1),
         deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(5),
@@ -642,7 +638,6 @@ async fn remote_preserves_cost_errors_and_artifacts() {
     assert_eq!(out.artifacts.len(), 1, "artifact ref must survive");
     let bytes = store.get(out.artifacts[0]).expect("artifact bytes");
     assert_eq!(bytes, b"payload-bytes");
-    let _ = cx;
 }
 
 /// Every CallError variant round-trips with its variant intact.

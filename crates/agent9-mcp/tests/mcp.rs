@@ -203,7 +203,7 @@ fn shell_single_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
-fn find_tool<'a>(tools: &'a [Arc<agent9_mcp::McpTool>], name: &str) -> Arc<agent9_mcp::McpTool> {
+fn find_tool(tools: &[Arc<agent9_mcp::McpTool>], name: &str) -> Arc<agent9_mcp::McpTool> {
     tools
         .iter()
         .find(|t| t.name() == name)
@@ -230,10 +230,10 @@ async fn colliding_server_request_does_not_complete_tool_call() {
         add.invoke(serde_json::json!({"a":1,"b":2}), cx()),
     )
     .await;
-    match result {
-        Ok(Ok(out)) => panic!("colliding request must not complete the call: {out:?}"),
-        // Error or timeout (no success) both satisfy the witness.
-        _ => {}
+    // A successful Output is the failure mode; error or timeout both satisfy
+    // the witness.
+    if let Ok(Ok(out)) = result {
+        panic!("colliding request must not complete the call: {out:?}");
     }
 }
 
@@ -253,9 +253,8 @@ async fn malformed_response_is_not_success() {
         add.invoke(serde_json::json!({"a":1,"b":2}), cx()),
     )
     .await;
-    match result {
-        Ok(Ok(out)) => panic!("malformed terminal frame must not be a success: {out:?}"),
-        _ => {}
+    if let Ok(Ok(out)) = result {
+        panic!("malformed terminal frame must not be a success: {out:?}");
     }
 }
 
@@ -323,9 +322,8 @@ async fn oversized_response_line_is_bounded() {
         add.invoke(serde_json::json!({"a":1,"b":2}), cx()).await
     })
     .await;
-    match result {
-        Ok(Ok(_)) => panic!("oversized line must not succeed"),
-        _ => {}
+    if let Ok(Ok(_)) = result {
+        panic!("oversized line must not succeed");
     }
 }
 
