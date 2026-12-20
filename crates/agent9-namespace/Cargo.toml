@@ -3,6 +3,9 @@ name = "agent9-namespace"
 version.workspace = true
 edition.workspace = true
 
+[features]
+test-util = []
+
 [dependencies]
 agent9-grant = { workspace = true }
 agent9-types = { workspace = true }
