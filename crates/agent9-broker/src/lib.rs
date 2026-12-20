@@ -3033,7 +3033,9 @@ mod tests {
             .unwrap();
         let first_path = AgentPath::parse("/task/tools/first").unwrap();
         let second_path = AgentPath::parse("/task/tools/second").unwrap();
-        let first = control.issue_cap(target, parent.clone(), TaskId::new(1)).unwrap();
+        let first = control
+            .issue_cap(target, parent.clone(), TaskId::new(1))
+            .unwrap();
         let second = control.issue_cap(target, parent, TaskId::new(1)).unwrap();
         let parent_ns = agent9_namespace::NamespaceBuilder::new(TaskId::new(1), None)
             .mount_capability(first_path.as_str(), first)
@@ -3072,9 +3074,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(
             err,
-            DeriveNamespaceError::Namespace(
-                agent9_namespace::NamespaceError::DuplicateToken
-            )
+            DeriveNamespaceError::Namespace(agent9_namespace::NamespaceError::DuplicateToken)
         );
         // The duplicate must be rejected before any authority is published:
         // no child capability is registered and no success event is recorded.
