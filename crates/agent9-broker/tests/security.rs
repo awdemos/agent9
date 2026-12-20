@@ -1277,7 +1277,7 @@ async fn approvals_cannot_be_replayed_with_altered_arguments() {
         "environment": "staging",
         "idempotency_key": "k1",
     });
-    let digest = Broker::request_digest(capability, "0.1.0", &staging);
+    let digest = Broker::request_digest(capability, "0.1.0", &staging).unwrap();
 
     // No approval yet: denied.
     let err = b
@@ -1334,7 +1334,7 @@ async fn excessive_approval_ttl_does_not_insert_or_block_valid_approval() {
     let grant = root_grant(&b, Rights::INVOKE);
     let cap = cp.issue_cap(target, grant.clone(), TaskId::new(1)).unwrap();
     let args = serde_json::json!({"request": "approval-ttl"});
-    let digest = Broker::request_digest(capability, "0.1.0", &args);
+    let digest = Broker::request_digest(capability, "0.1.0", &args).unwrap();
 
     let excessive = b.grant_approval(
         grant.principal(),
@@ -1406,7 +1406,7 @@ async fn approval_does_not_cross_capabilities() {
         vec![grant.id()],
         capability_a,
         "0.1.0".into(),
-        Broker::request_digest(capability_a, "0.1.0", &args),
+        Broker::request_digest(capability_a, "0.1.0", &args).unwrap(),
         Duration::from_secs(60),
         PrincipalId::new(99),
     )
@@ -1430,7 +1430,7 @@ async fn approval_does_not_cross_capabilities() {
         vec![grant.id()],
         capability_b,
         "0.1.0".into(),
-        Broker::request_digest(capability_b, "0.1.0", &args),
+        Broker::request_digest(capability_b, "0.1.0", &args).unwrap(),
         Duration::from_secs(60),
         PrincipalId::new(99),
     )
@@ -1455,7 +1455,7 @@ async fn approval_granted_records_selected_approval_once() {
     let grant = root_grant(&b, Rights::INVOKE);
     let cap = cp.issue_cap(target, grant.clone(), TaskId::new(1)).unwrap();
     let args = serde_json::json!({"request": "approval-provenance"});
-    let digest = Broker::request_digest(capability, "0.1.0", &args);
+    let digest = Broker::request_digest(capability, "0.1.0", &args).unwrap();
     let first = b
         .grant_approval(
             grant.principal(),
@@ -2635,7 +2635,7 @@ async fn idempotency_key_replays_outcome() {
         "idempotency_key": "dup-1",
     });
     // Approve once.
-    let digest = Broker::request_digest(capability, "0.1.0", &args);
+    let digest = Broker::request_digest(capability, "0.1.0", &args).unwrap();
     b.grant_approval(
         g.principal(),
         vec![g.id()],
@@ -2888,7 +2888,7 @@ async fn idempotency_in_flight_and_conflict_preserve_record_and_audit() {
         "request": "original",
         "idempotency_key": "concurrent-key",
     });
-    let matching_digest = Broker::request_digest(capability, "0.1.0", &args);
+    let matching_digest = Broker::request_digest(capability, "0.1.0", &args).unwrap();
 
     let original = {
         let b = b.clone();
@@ -2908,7 +2908,7 @@ async fn idempotency_in_flight_and_conflict_preserve_record_and_audit() {
         "request": "altered",
         "idempotency_key": "concurrent-key",
     });
-    let altered_digest = Broker::request_digest(capability, "0.1.0", &altered);
+    let altered_digest = Broker::request_digest(capability, "0.1.0", &altered).unwrap();
     let conflict = b.invoke(&token, TaskId::new(1), altered).await.unwrap_err();
     assert!(matches!(conflict, BrokerError::IdempotencyConflict));
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
@@ -3117,7 +3117,7 @@ async fn parent_approval_does_not_authorize_child() {
             vec![parent.id()],
             capability,
             "0.1.0".into(),
-            Broker::request_digest(capability, "0.1.0", &staging),
+            Broker::request_digest(capability, "0.1.0", &staging).unwrap(),
             Duration::from_secs(60),
             PrincipalId::new(99),
         )
@@ -3134,7 +3134,7 @@ async fn parent_approval_does_not_authorize_child() {
         child.grant_chain(),
         capability,
         "0.1.0".into(),
-        Broker::request_digest(capability, "0.1.0", &staging),
+        Broker::request_digest(capability, "0.1.0", &staging).unwrap(),
         Duration::from_secs(60),
         PrincipalId::new(99),
     )
@@ -3746,4 +3746,83 @@ async fn retained_artifact_writer_closes_at_settlement() {
         })
         .collect();
     assert_eq!(committed, output.artifacts);
+}
+
+/// Swarm-final blocker: an approval is one-shot. The first invocation that
+/// consumes it authorizes; a second identical invocation must be denied even
+/// though the approval record still exists and has not expired.
+#[tokio::test]
+async fn approval_is_consumed_by_the_first_invocation() {
+    let b = broker();
+    let capability = b.ids().capability().unwrap();
+    let provider = Arc::new(CountingProvider::new(
+        capability,
+        "one-shot-approval",
+        agent9_types::ApprovalRequirement::Always,
+        agent9_types::IdempotencySemantics::None,
+    ));
+    let calls = provider.calls.clone();
+    let target = b.register(provider).unwrap();
+    let grant = root_grant(&b, Rights::INVOKE);
+    let cap = ControlPlane::new(&b)
+        .issue_cap(target, grant.clone(), TaskId::new(1))
+        .unwrap();
+    let args = serde_json::json!({"request": "one-shot-approval"});
+    let digest = Broker::request_digest(capability, "0.1.0", &args).unwrap();
+
+    b.grant_approval(
+        grant.principal(),
+        vec![grant.id()],
+        capability,
+        "0.1.0".into(),
+        digest,
+        Duration::from_secs(60),
+        PrincipalId::new(99),
+    )
+    .unwrap();
+
+    let first = b
+        .invoke(cap.token_bytes(), TaskId::new(1), args.clone())
+        .await;
+    assert!(first.is_ok(), "{first:?}");
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // Same principal, capability, digest, and a live approval: the approval
+    // was consumed, so the second invocation must be refused.
+    let second = b
+        .invoke(cap.token_bytes(), TaskId::new(1), args)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(second, BrokerError::ApprovalRequired(_)),
+        "replayed approval must be denied, got {second}"
+    );
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+/// Swarm-final blocker guard: the request digest is canonical and never
+/// empty. It binds approvals and idempotency, so a serialization fallback
+/// to an empty payload would silently collide distinct requests; the digest
+/// must be stable across argument map order and distinct per capability and
+/// version.
+#[test]
+fn request_digest_is_canonical_and_nonempty() {
+    let capability = agent9_types::CapabilityId::new(42);
+    let a = serde_json::json!({"b": 1, "a": 2});
+    let b = serde_json::json!({"a": 2, "b": 1});
+    let digest_a = Broker::request_digest(capability, "0.1.0", &a).unwrap();
+    let digest_b = Broker::request_digest(capability, "0.1.0", &b).unwrap();
+    assert_eq!(
+        digest_a, digest_b,
+        "digest must be canonical regardless of map order"
+    );
+    assert!(!digest_a.is_empty());
+    assert_ne!(
+        digest_a,
+        Broker::request_digest(capability, "0.2.0", &a).unwrap()
+    );
+    assert_ne!(
+        digest_a,
+        Broker::request_digest(agent9_types::CapabilityId::new(43), "0.1.0", &a).unwrap()
+    );
 }

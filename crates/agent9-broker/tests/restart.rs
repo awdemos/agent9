@@ -466,7 +466,7 @@ fn remove_database(path: &Path) {
 }
 
 fn approve(broker: &Broker, grant: &Grant, capability: CapabilityId, version: &str, args: &Value) {
-    let digest = Broker::request_digest(capability, version, args);
+    let digest = Broker::request_digest(capability, version, args).unwrap();
     broker
         .grant_approval(
             grant.principal(),
@@ -1414,7 +1414,7 @@ async fn expired_approval_remains_expired_after_reopen() {
         "idempotency_key": "fresh-after-restart",
         "message": "requires approval"
     });
-    let digest = Broker::request_digest(capability, "1.2.3", &args);
+    let digest = Broker::request_digest(capability, "1.2.3", &args).unwrap();
     broker
         .grant_approval(
             grant.principal(),
@@ -1643,7 +1643,7 @@ async fn registration_pins_mutable_provider_policy() {
         "idempotency_key": "registered-key",
         "message": "registered policy",
     });
-    let digest = Broker::request_digest(capability, "1.0.0", &args);
+    let digest = Broker::request_digest(capability, "1.0.0", &args).unwrap();
     broker
         .grant_approval(
             grant.principal(),
@@ -1718,7 +1718,7 @@ async fn rebind_pins_mutable_provider_policy() {
         "idempotency_key": "original-key",
         "message": "original policy",
     });
-    let digest = Broker::request_digest(capability, "1.0.0", &args);
+    let digest = Broker::request_digest(capability, "1.0.0", &args).unwrap();
     broker
         .grant_approval(
             grant.principal(),
