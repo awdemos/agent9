@@ -19,7 +19,7 @@ use agent9_capability::{CallContext, CallError, Capability, Output, ScopedArtifa
 use agent9_event::{ArtifactStore, Event, EventError, EventLog};
 use agent9_grant::{Grant, GrantCheckError};
 use agent9_namespace::{Cap, CapRegistry};
-use agent9_store::{Store, StoreError, WriteBatch};
+use agent9_store::{Namespace, Store, StoreError, WriteBatch};
 use agent9_types::{
     AgentPath, ApprovalId, ApprovalRequirement, CapabilityId, GrantId, IdGen, IdGenError,
     InvocationId, Money, PrincipalId, TaskId, TerminalState,
@@ -55,6 +55,8 @@ pub enum BrokerError {
     IdempotencyConflict,
     #[error("idempotency request is in flight")]
     IdempotencyInFlight,
+    #[error("approval {0:?} was already consumed by an earlier invocation")]
+    ApprovalConsumed(ApprovalId),
     #[error("provider error: {0}")]
     Provider(#[from] CallError),
     #[error(transparent)]
@@ -100,6 +102,7 @@ impl PartialEq for BrokerError {
                 left == right
             }
             (Self::ApprovalRequired(left), Self::ApprovalRequired(right)) => left == right,
+            (Self::ApprovalConsumed(left), Self::ApprovalConsumed(right)) => left == right,
             (Self::UnregisteredGrant(left), Self::UnregisteredGrant(right)) => left == right,
             (Self::Provider(left), Self::Provider(right)) => left == right,
             (Self::Id(left), Self::Id(right)) => left == right,
@@ -550,15 +553,16 @@ impl Broker {
         capability: CapabilityId,
         capability_version: &str,
         args: &Value,
-    ) -> String {
+    ) -> Result<String, BrokerError> {
         let mut hasher = blake3::Hasher::new();
         hasher.update(&capability.get().to_le_bytes());
         hasher.update(&[0u8]);
         hasher.update(capability_version.as_bytes());
         hasher.update(&[0u8]);
-        let payload = serde_json::to_vec(args).unwrap_or_default();
+        let payload = serde_json::to_vec(args)
+            .map_err(|_| BrokerError::Denied("request arguments could not be serialized".into()))?;
         hasher.update(&payload);
-        hasher.finalize().to_hex().to_string()
+        Ok(hasher.finalize().to_hex().to_string())
     }
 
     /// Resolves an opaque token and invokes through the live registered grant.
@@ -610,7 +614,7 @@ impl Broker {
         let (provider, descriptor) = self.lookup(&cap)?;
 
         // 1. Canonical digest + request lineage.
-        let digest = Self::request_digest(descriptor.id, &descriptor.version, &args);
+        let digest = Self::request_digest(descriptor.id, &descriptor.version, &args)?;
         let idempotency_key = if matches!(
             descriptor.idempotency,
             agent9_types::IdempotencySemantics::KeyRequired
@@ -680,13 +684,6 @@ impl Broker {
         if !input_validator.is_valid(&args) {
             return Err(self.deny(invocation_record, "provider input schema violation"));
         }
-        let approval = match self.check_approval(&descriptor, grant.principal(), &grant, &digest) {
-            Ok(approval) => approval,
-            Err(error) => {
-                self.persist_denial(invocation_record, &error.to_string())?;
-                return Err(error);
-            }
-        };
 
         // 3. Grant argument constraints (narrowing schemas on the grant).
         if let Some(schema) = &grant.limits().argument_schema {
@@ -724,7 +721,25 @@ impl Broker {
                 let mut replay_terminal = None;
                 let replay = if let Some(record) = table.get(&cache_key) {
                     if record.request_digest != digest {
-                        Some(Err(BrokerError::IdempotencyConflict))
+                        // A reserved key carrying a different digest is a
+                        // conflict, but the approval check runs first:
+                        // approvals bind to one specific request, so an
+                        // unapproved altered request must report
+                        // ApprovalRequired rather than the conflict. Only
+                        // an approved altered request surfaces the conflict.
+                        drop(table);
+                        match self.check_approval(&descriptor, grant.principal(), &grant, &digest) {
+                            Ok(_) => {}
+                            Err(error) => {
+                                self.persist_denial(invocation_record, &error.to_string())?;
+                                return Err(error);
+                            }
+                        }
+                        let result = Err(BrokerError::IdempotencyConflict);
+                        if let Err(error) = &result {
+                            self.persist_denial(invocation_record, &error.to_string())?;
+                        }
+                        return result;
                     } else {
                         // Replay: return the recorded outcome, never re-execute.
                         Some(match &record.outcome {
@@ -799,6 +814,28 @@ impl Broker {
             agent9_types::IdempotencySemantics::None => None,
         };
 
+        // Approvals are checked after the replay lookup, but before any
+        // conflict is reported: a reserved key carrying a different digest is
+        // a digest conflict that fails authorization regardless (approval
+        // never carries), so the caller always sees ApprovalRequired for an
+        // unapproved altered request. A completed keyed replay is different:
+        // it replays the recorded outcome without executing, so it neither
+        // needs nor consumes an approval. A failed check must not strand the
+        // key this invocation just reserved.
+        let approval = match self.check_approval(&descriptor, grant.principal(), &grant, &digest) {
+            Ok(approval) => approval,
+            Err(error) => {
+                self.persist_denial(invocation_record, &error.to_string())?;
+                self.remove_new_idempotency(
+                    invocation,
+                    grant.id(),
+                    descriptor.id,
+                    idem_key.as_deref(),
+                );
+                return Err(error);
+            }
+        };
+
         if let Err(error) = grant.check_invoke() {
             let denial = self.deny(invocation_record, &error.to_string());
             self.remove_new_idempotency(invocation, grant.id(), descriptor.id, idem_key.as_deref());
@@ -827,6 +864,14 @@ impl Broker {
             };
             let mut authorized_events = Vec::with_capacity(2);
             if let Some(approval) = approval {
+                // Consume the approval: an approval authorizes exactly one
+                // invocation. Remove it from memory here and delete the
+                // durable record in the same batch so a restart cannot
+                // resurrect a spent approval.
+                self.approvals
+                    .lock()
+                    .expect("approvals poisoned")
+                    .remove(&approval);
                 authorized_events.push(Event::ApprovalGranted {
                     invocation,
                     approval,
@@ -839,6 +884,9 @@ impl Broker {
                     persistence::put_grant(&mut batch, snapshot)?;
                 }
                 persistence::put_invocation(&mut batch, &invocation_record)?;
+                if let Some(approval) = approval {
+                    batch.delete(Namespace::Approvals, approval.get().to_be_bytes().to_vec());
+                }
                 if let Some(key) = &idem_key {
                     persistence::put_idempotency(
                         &mut batch,
@@ -2578,7 +2626,7 @@ mod tests {
             .token_bytes();
         let key = "approval-expiry-key".to_string();
         let args = serde_json::json!({"idempotency_key": key});
-        let digest = Broker::request_digest(capability, "0.1.0", &args);
+        let digest = Broker::request_digest(capability, "0.1.0", &args).unwrap();
         let cache_key = (grant.id(), capability, key.clone());
         let budget_before = (grant.calls_used(), grant.cost_spent());
 
@@ -2731,7 +2779,7 @@ mod tests {
             .token_bytes();
         let key = "approval-identity-key".to_string();
         let args = serde_json::json!({"idempotency_key": key});
-        let digest = Broker::request_digest(capability, "0.1.0", &args);
+        let digest = Broker::request_digest(capability, "0.1.0", &args).unwrap();
         let first = b
             .grant_approval(
                 PrincipalId::new(1),
@@ -3190,13 +3238,13 @@ mod tests {
         let a: Value = serde_json::from_str(r#"{"b":1,"a":2}"#).unwrap();
         let b: Value = serde_json::from_str(r#"{"a":2,"b":1}"#).unwrap();
         assert_eq!(
-            Broker::request_digest(CapabilityId::new(1), "1.0", &a),
-            Broker::request_digest(CapabilityId::new(1), "1.0", &b)
+            Broker::request_digest(CapabilityId::new(1), "1.0", &a).unwrap(),
+            Broker::request_digest(CapabilityId::new(1), "1.0", &b).unwrap()
         );
         let c: Value = serde_json::from_str(r#"{"a":3,"b":1}"#).unwrap();
         assert_ne!(
-            Broker::request_digest(CapabilityId::new(1), "1.0", &a),
-            Broker::request_digest(CapabilityId::new(1), "1.0", &c)
+            Broker::request_digest(CapabilityId::new(1), "1.0", &a).unwrap(),
+            Broker::request_digest(CapabilityId::new(1), "1.0", &c).unwrap()
         );
     }
 
@@ -3204,8 +3252,8 @@ mod tests {
     fn digest_binds_version() {
         let a: Value = serde_json::from_str(r#"{"x":1}"#).unwrap();
         assert_ne!(
-            Broker::request_digest(CapabilityId::new(1), "1.0", &a),
-            Broker::request_digest(CapabilityId::new(1), "2.0", &a)
+            Broker::request_digest(CapabilityId::new(1), "1.0", &a).unwrap(),
+            Broker::request_digest(CapabilityId::new(1), "2.0", &a).unwrap()
         );
     }
 }

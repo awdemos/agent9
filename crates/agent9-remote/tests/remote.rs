@@ -68,7 +68,8 @@ async fn remote_invoke_through_broker() {
         "environment": "staging",
         "idempotency_key": "r1",
     });
-    let digest = Broker::request_digest(agent9_types::CapabilityId::new(7), "0.1.0", &args);
+    let digest =
+        Broker::request_digest(agent9_types::CapabilityId::new(7), "0.1.0", &args).unwrap();
     let err = broker
         .invoke(&token, TaskId::new(1), args.clone())
         .await
@@ -124,7 +125,7 @@ async fn crash_after_commit_is_unknown_and_reconciles() {
             vec![g.id()],
             agent9_types::CapabilityId::new(8),
             "0.1.0".into(),
-            Broker::request_digest(agent9_types::CapabilityId::new(8), "0.1.0", &args),
+            Broker::request_digest(agent9_types::CapabilityId::new(8), "0.1.0", &args).unwrap(),
             std::time::Duration::from_secs(60),
             PrincipalId::new(99),
         )
