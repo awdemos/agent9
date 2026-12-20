@@ -160,6 +160,11 @@ pub struct Broker {
     /// Invocations currently in flight, for cancellation fan-out.
     in_flight: Mutex<HashMap<InvocationId, InFlight>>,
     default_timeout: Duration,
+    /// Test-only: when set, `derive_namespace` mints each child capability with
+    /// this fixed token instead of a random one, so a regression test can force
+    /// an in-batch token collision deterministically. Never set in production.
+    #[cfg(feature = "test-util")]
+    forced_child_token: std::sync::Mutex<Option<[u8; 32]>>,
 }
 
 impl Broker {
@@ -182,6 +187,8 @@ impl Broker {
             revocation_hook: std::sync::OnceLock::new(),
             in_flight: Mutex::new(HashMap::new()),
             default_timeout: Duration::from_secs(30),
+            #[cfg(feature = "test-util")]
+            forced_child_token: std::sync::Mutex::new(None),
         }
     }
 
@@ -233,6 +240,8 @@ impl Broker {
             revocation_hook: std::sync::OnceLock::new(),
             in_flight: Mutex::new(HashMap::new()),
             default_timeout: Duration::from_secs(30),
+            #[cfg(feature = "test-util")]
+            forced_child_token: std::sync::Mutex::new(None),
         })
     }
 
@@ -1621,6 +1630,19 @@ impl<'a> ControlPlane<'a> {
         ControlPlane { broker }
     }
 
+    /// Test-only: forces every child capability minted by `derive_namespace` to
+    /// use `token`, so a regression test can produce an in-batch token collision
+    /// deterministically instead of waiting for a 2^-256 random accident. This
+    /// is gated behind `test-util` and is never reachable in production.
+    #[cfg(feature = "test-util")]
+    pub fn force_child_token(&self, token: [u8; 32]) {
+        *self
+            .broker
+            .forced_child_token
+            .lock()
+            .expect("forced child token poisoned") = Some(token);
+    }
+
     /// Mints and registers a capability for a provider target and grant.
     ///
     /// Issuance checks live and persistent token uniqueness before publishing
@@ -1803,8 +1825,32 @@ impl<'a> ControlPlane<'a> {
                                 parent: parent_cap.grant_id(),
                             });
                             grant_ids.push(id);
+                            #[cfg(feature = "test-util")]
+                            let cap = {
+                                let forced = self
+                                    .broker
+                                    .forced_child_token
+                                    .lock()
+                                    .expect("forced child token poisoned");
+                                match *forced {
+                                    Some(token) => Cap::with_token(
+                                        token,
+                                        target,
+                                        pending.grant().clone(),
+                                        task,
+                                    ),
+                                    None => Cap::new(target, pending.grant().clone(), task),
+                                }
+                            };
+                            #[cfg(not(feature = "test-util"))]
                             let cap = Cap::new(target, pending.grant().clone(), task);
                             if self.broker.registry.resolve(cap.token_bytes()).is_some() {
+                                return Err(agent9_namespace::NamespaceError::DuplicateToken.into());
+                            }
+                            if capabilities
+                                .iter()
+                                .any(|existing: &Cap| existing.token_bytes() == cap.token_bytes())
+                            {
                                 return Err(agent9_namespace::NamespaceError::DuplicateToken.into());
                             }
                             if let Some(store) = &self.broker.store
@@ -2936,6 +2982,119 @@ mod tests {
                 .entries()
                 .iter()
                 .any(|entry| matches!(entry.event, Event::GrantDelegated { .. }))
+        );
+    }
+
+    /// Regression for the Task 4 review finding: a duplicate capability token
+    /// minted within one derivation batch must be rejected before the durable
+    /// commit. Previously the batch committed first and only the post-commit
+    /// `registry.register` failed, which revoked the grants but left the first
+    /// capability registered and the success events intact.
+    #[cfg(feature = "test-util")]
+    #[test]
+    fn derivation_rejects_in_batch_duplicate_token_before_commit() {
+        let b = Broker::new(EventLog::new(), ArtifactStore::new());
+        let control = ControlPlane::new(&b);
+        let parent = control
+            .issue_grant(
+                PrincipalId::new(1),
+                agent9_types::Rights::INVOKE
+                    | agent9_types::Rights::DELEGATE
+                    | agent9_types::Rights::MOUNT,
+                agent9_types::GrantLimits {
+                    expires_at: SystemTime::now() + Duration::from_secs(3600),
+                    max_calls: Some(10),
+                    max_cost: Some(Money::from_dollars(10)),
+                    max_delegation_depth: 3,
+                    argument_schema: None,
+                    scopes: vec![],
+                },
+            )
+            .unwrap();
+        // Two distinct parent mounts of the same registered target, so the
+        // derivation mints two child capabilities.
+        let capability = b.ids().capability().unwrap();
+        let target = b
+            .register(Arc::new(AuditProvider {
+                descriptor: Arc::new(agent9_types::Descriptor {
+                    id: capability,
+                    version: "0.1.0".into(),
+                    input_schema: serde_json::from_value(serde_json::json!({})).unwrap(),
+                    output_schema: serde_json::from_value(serde_json::json!({})).unwrap(),
+                    effects: Default::default(),
+                    approval: ApprovalRequirement::Never,
+                    idempotency: agent9_types::IdempotencySemantics::None,
+                    declared_cost: Money::ZERO,
+                }),
+                calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                progress: false,
+                provider_error: None,
+            }))
+            .unwrap();
+        let first_path = AgentPath::parse("/task/tools/first").unwrap();
+        let second_path = AgentPath::parse("/task/tools/second").unwrap();
+        let first = control.issue_cap(target, parent.clone(), TaskId::new(1)).unwrap();
+        let second = control.issue_cap(target, parent, TaskId::new(1)).unwrap();
+        let parent_ns = agent9_namespace::NamespaceBuilder::new(TaskId::new(1), None)
+            .mount_capability(first_path.as_str(), first)
+            .unwrap()
+            .mount_capability(second_path.as_str(), second)
+            .unwrap()
+            .build();
+        // Force both child capabilities to the same token, so the second mint
+        // collides with the first inside the same batch.
+        let forced = [0xc3; 32];
+        control.force_child_token(forced);
+        let delegation = agent9_grant::DelegationRequest {
+            principal: PrincipalId::new(2),
+            rights: agent9_types::Rights::INVOKE,
+            expires_at: SystemTime::now() + Duration::from_secs(60),
+            max_calls: Some(1),
+            max_cost: Some(Money::from_dollars(1)),
+            argument_schema: None,
+            scopes: vec![],
+        };
+        let err = control
+            .derive_namespace(
+                &parent_ns,
+                TaskId::new(2),
+                &[
+                    ChildMount {
+                        path: first_path,
+                        delegation: delegation.clone(),
+                    },
+                    ChildMount {
+                        path: second_path,
+                        delegation,
+                    },
+                ],
+            )
+            .unwrap_err();
+        assert_eq!(
+            err,
+            DeriveNamespaceError::Namespace(
+                agent9_namespace::NamespaceError::DuplicateToken
+            )
+        );
+        // The duplicate must be rejected before any authority is published:
+        // no child capability is registered and no success event is recorded.
+        assert_eq!(b.capability_count(), 2, "only the two parent caps exist");
+        assert!(b.capability(&forced).is_none());
+        let entries = b.events().entries();
+        assert!(
+            !entries.iter().any(|entry| matches!(
+                entry.event,
+                Event::NamespaceConstructed { task, .. } | Event::NamespaceDerived { task, .. }
+                    if task == TaskId::new(2)
+            )),
+            "no success derivation event may be recorded"
+        );
+        assert!(
+            !entries.iter().any(|entry| matches!(
+                entry.event,
+                Event::GrantDelegated { .. } | Event::GrantRevoked { .. }
+            )),
+            "no child grant may be delegated or rolled back"
         );
     }
 

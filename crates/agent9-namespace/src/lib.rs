@@ -56,6 +56,24 @@ impl Cap {
         }
     }
 
+    /// Test-only constructor that pins the bearer token. Production tokens are
+    /// always random; this exists solely so regression tests can force a token
+    /// collision deterministically instead of waiting for a 2^-256 accident.
+    #[cfg(feature = "test-util")]
+    pub fn with_token(
+        token: [u8; 32],
+        target: TargetId,
+        grant: Arc<Grant>,
+        task: agent9_types::TaskId,
+    ) -> Cap {
+        Cap {
+            token,
+            target,
+            grant,
+            task,
+        }
+    }
+
     pub fn target(&self) -> TargetId {
         self.target
     }
