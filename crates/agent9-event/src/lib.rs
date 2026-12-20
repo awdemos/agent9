@@ -8,7 +8,7 @@
 //! storage. Large or sensitive payloads belong in the artifact store referenced
 //! by ID, never inlined into events.
 
-use agent9_store::{Namespace, Store, StoreError, WriteBatch};
+use agent9_store::{Namespace, Operation, Store, StoreError, WriteBatch};
 use agent9_types::{
     ArtifactId, CapabilityId, GrantId, InvocationId, PrincipalId, TargetId, TaskId, TerminalState,
 };
@@ -192,6 +192,16 @@ impl EventLog {
         events: Vec<Event>,
         mut batch: WriteBatch,
     ) -> Result<Vec<LoggedEvent>, EventError> {
+        if batch.operations.iter().any(|operation| match operation {
+            Operation::Put { namespace, .. }
+            | Operation::PutIfAbsent { namespace, .. }
+            | Operation::Delete { namespace, .. } => *namespace == Namespace::Events,
+        }) {
+            return Err(StoreError::InvalidRecord(
+                "caller operations cannot target event namespace".into(),
+            )
+            .into());
+        }
         let mut inner = self.inner.lock().expect("event log poisoned");
         let mut head = inner.head;
         let mut entries = Vec::with_capacity(events.len());
@@ -210,7 +220,7 @@ impl EventLog {
                 hash,
             };
             if self.store.is_some() {
-                batch.put(
+                batch.put_if_absent(
                     Namespace::Events,
                     seq.to_be_bytes().to_vec(),
                     serde_json::to_vec(&entry)?,
@@ -327,35 +337,70 @@ impl ArtifactStore {
     ///
     /// # Errors
     ///
-    /// Returns serialization or storage errors without updating either cache.
+    /// Returns serialization or storage errors without caching the uncommitted
+    /// candidate. Already-durable conflicting winners adopted during conflict
+    /// resolution remain available in both caches.
     pub fn put(&self, bytes: Vec<u8>) -> ArtifactResult<ArtifactId> {
         let digest = blake3::hash(&bytes).to_hex().to_string();
         let mut index = self.digest_index.lock().expect("artifact index poisoned");
+        let mut inner = self.inner.lock().expect("artifact store poisoned");
         if let Some(id) = index.get(&digest) {
             return Ok(*id);
         }
-        let record = ArtifactRecord {
-            id: ArtifactId::new(index.len() as u64),
+        let mut record = ArtifactRecord {
+            id: ArtifactId::new(inner.len() as u64),
             digest,
             bytes,
         };
-        if let Some(store) = &self.store {
-            let mut batch = WriteBatch::new();
-            batch.put(
-                Namespace::Artifacts,
-                record.id.get().to_be_bytes().to_vec(),
-                serde_json::to_vec(&record)?,
-            );
-            store.commit(batch)?;
+        loop {
+            if let Some(store) = &self.store {
+                let mut batch = WriteBatch::new();
+                batch.put_if_absent(
+                    Namespace::Artifacts,
+                    record.id.get().to_be_bytes().to_vec(),
+                    serde_json::to_vec(&record)?,
+                );
+                if let Err(error) = store.commit(batch) {
+                    match error {
+                        StoreError::RecordExists {
+                            namespace: Namespace::Artifacts,
+                            ..
+                        } => {}
+                        error => return Err(error.into()),
+                    }
+                    let value = store
+                        .read(Namespace::Artifacts, &record.id.get().to_be_bytes())?
+                        .ok_or_else(|| {
+                            StoreError::InvalidRecord("missing conflicting artifact".into())
+                        })?;
+                    let existing: ArtifactRecord = serde_json::from_slice(&value)?;
+                    if existing.id != record.id {
+                        return Err(
+                            StoreError::InvalidRecord("inconsistent artifact ID".into()).into()
+                        );
+                    }
+                    let existing_digest = blake3::hash(&existing.bytes).to_hex().to_string();
+                    if existing.digest != existing_digest {
+                        return Err(
+                            StoreError::InvalidRecord("artifact digest mismatch".into()).into()
+                        );
+                    }
+                    let adopt = existing.digest == record.digest && existing.bytes == record.bytes;
+                    let existing_id = existing.id;
+                    index.insert(existing.digest.clone(), existing_id);
+                    inner.insert(existing_id, existing.bytes);
+                    if adopt {
+                        return Ok(existing_id);
+                    }
+                    record.id = ArtifactId::new(inner.len() as u64);
+                    continue;
+                }
+            }
+            let id = record.id;
+            index.insert(record.digest.clone(), id);
+            inner.insert(id, record.bytes);
+            return Ok(id);
         }
-        let id = record.id;
-        index.insert(record.digest, id);
-        drop(index);
-        self.inner
-            .lock()
-            .expect("artifact store poisoned")
-            .insert(id, record.bytes);
-        Ok(id)
     }
 
     pub fn get(&self, id: ArtifactId) -> Option<Vec<u8>> {

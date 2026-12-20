@@ -8,6 +8,8 @@ agent9-capability = { workspace = true }
 agent9-event = { workspace = true }
 agent9-types = { workspace = true }
 async-trait = { workspace = true }
+blake3 = { workspace = true }
+rand = { workspace = true }
 schemars = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -21,5 +23,7 @@ agent9-broker = { workspace = true }
 agent9-namespace = { workspace = true }
 agent9-grant = { workspace = true }
 async-trait = { workspace = true }
+blake3 = { workspace = true }
+rand = { workspace = true }
 schemars = { workspace = true }
 serde = { workspace = true }

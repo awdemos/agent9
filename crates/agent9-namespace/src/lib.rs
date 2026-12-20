@@ -15,13 +15,25 @@ use std::sync::{Arc, RwLock};
 
 /// An opaque authority handle. Deliberately not `Serialize`: at an IPC
 /// boundary it is a random 256-bit token resolved by the broker, and even
-/// that token is useless without live grant state behind it.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// that token is useless without live grant state behind it. `Debug` exposes
+/// the target, grant, and task while redacting the token.
+#[derive(Clone, Serialize, Deserialize)]
 pub struct CapSnapshot {
     pub token: [u8; 32],
     pub target: TargetId,
     pub grant: GrantId,
     pub task: agent9_types::TaskId,
+}
+
+impl std::fmt::Debug for CapSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CapSnapshot")
+            .field("token", &"[redacted]")
+            .field("target", &self.target)
+            .field("grant", &self.grant)
+            .field("task", &self.task)
+            .finish()
+    }
 }
 
 #[derive(Clone)]
@@ -36,6 +48,24 @@ impl Cap {
     pub fn new(target: TargetId, grant: Arc<Grant>, task: agent9_types::TaskId) -> Cap {
         let mut token = [0u8; 32];
         rand::rng().fill_bytes(&mut token);
+        Cap {
+            token,
+            target,
+            grant,
+            task,
+        }
+    }
+
+    /// Test-only constructor that pins the bearer token. Production tokens are
+    /// always random; this exists solely so regression tests can force a token
+    /// collision deterministically instead of waiting for a 2^-256 accident.
+    #[cfg(feature = "test-util")]
+    pub fn with_token(
+        token: [u8; 32],
+        target: TargetId,
+        grant: Arc<Grant>,
+        task: agent9_types::TaskId,
+    ) -> Cap {
         Cap {
             token,
             target,
@@ -82,8 +112,10 @@ impl Cap {
 impl std::fmt::Debug for Cap {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Cap")
+            .field("token", &"[redacted]")
             .field("target", &self.target)
             .field("grant", &self.grant.id())
+            .field("task", &self.task)
             .finish()
     }
 }
@@ -545,6 +577,65 @@ mod tests {
             cap.grant(),
             grants.get(&expected.grant).unwrap()
         ));
+    }
+
+    #[test]
+    fn cap_snapshot_debug_redacts_token() {
+        let task = agent9_types::TaskId::new(9);
+        let grant = grant(Rights::INVOKE);
+        let cap = Cap::new(TargetId::new(7), grant.clone(), task);
+        let snapshot = CapSnapshot {
+            token: [0xa5; 32],
+            ..cap.snapshot()
+        };
+        let registry = CapRegistry::restore(
+            vec![CapSnapshot {
+                token: [0x5a; 32],
+                target: snapshot.target,
+                grant: snapshot.grant,
+                task: snapshot.task,
+            }],
+            &std::collections::HashMap::from([(snapshot.grant, grant)]),
+        )
+        .unwrap();
+        let registry_token = registry.snapshots()[0].token;
+        let raw_tokens = [
+            format!("{:?}", snapshot.token),
+            format!("{:#?}", snapshot.token),
+            format!("{registry_token:?}"),
+            format!("{registry_token:#?}"),
+        ];
+
+        for rendered in [
+            format!("{snapshot:?}"),
+            format!("{snapshot:#?}"),
+            format!("{registry:?}"),
+            format!("{registry:#?}"),
+            format!("{:?}", registry.snapshots()),
+            format!("{:#?}", registry.snapshots()),
+        ] {
+            for raw_token in &raw_tokens {
+                assert!(
+                    !rendered.contains(raw_token.as_str()),
+                    "raw token {raw_token} exposed: {rendered}"
+                );
+            }
+            assert!(
+                rendered.contains("redacted"),
+                "token was not redacted: {rendered}"
+            );
+            assert!(rendered.contains("target"), "target omitted: {rendered}");
+            assert!(rendered.contains("grant"), "grant omitted: {rendered}");
+            assert!(rendered.contains("task"), "task omitted: {rendered}");
+        }
+
+        let encoded = serde_json::to_vec(&snapshot).unwrap();
+        let decoded: CapSnapshot = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(decoded.token, [0xa5; 32]);
+        assert_eq!(decoded.target, snapshot.target);
+        assert_eq!(decoded.grant, snapshot.grant);
+        assert_eq!(decoded.task, snapshot.task);
+        assert_ne!(registry_token, [0xa5; 32]);
     }
 
     #[test]

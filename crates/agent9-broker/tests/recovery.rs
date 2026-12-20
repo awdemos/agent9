@@ -4,6 +4,7 @@ use agent9_broker::{Broker, BrokerError, ControlPlane, InvocationRecord, Invocat
 use agent9_capability::{CallContext, CallError, Capability, Output};
 use agent9_event::{Event, EventLog};
 use agent9_grant::in_seconds;
+use agent9_namespace::CapSnapshot;
 use agent9_store::{Namespace, SqliteStore, Store, StoreError, WriteBatch};
 use agent9_types::{
     ApprovalRequirement, CapabilityId, Descriptor, GrantLimits, IdAllocator, IdGenError,
@@ -576,6 +577,277 @@ async fn terminal_failure_immediate_replay_returns_unknown() {
     );
     assert_eq!(side_effects(&paths.provider_output), 1);
     assert_eq!(grant.cost_spent(), Money::from_dollars(1));
+    drop(broker);
+    drop(store);
+    paths.cleanup();
+}
+
+struct ArtifactReplayProvider {
+    descriptor: Arc<Descriptor>,
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl Capability for ArtifactReplayProvider {
+    fn descriptor(&self) -> Arc<Descriptor> {
+        self.descriptor.clone()
+    }
+
+    async fn invoke(&self, _args: Value, cx: CallContext) -> Result<Output, CallError> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let first = cx.artifacts.put(b"first artifact".to_vec())?;
+        let second = cx.artifacts.put(b"second artifact".to_vec())?;
+        Ok(Output {
+            value: serde_json::json!({"source": "artifact-replay"}),
+            artifacts: vec![first, second],
+            cost: Money::from_dollars(1),
+        })
+    }
+}
+
+#[tokio::test]
+async fn artifact_events_and_replay_survive_reopen() {
+    let paths = Paths::new("artifact-replay");
+    let store = SqliteStore::open(&paths.database).unwrap();
+    let broker = Arc::new(Broker::recover(store.clone()).unwrap());
+    let capability = broker.ids().capability().unwrap();
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let provider = || ArtifactReplayProvider {
+        descriptor: Arc::new(Descriptor {
+            id: capability,
+            version: "1.0.0".into(),
+            input_schema: serde_json::from_value(serde_json::json!({})).unwrap(),
+            output_schema: serde_json::from_value(serde_json::json!({})).unwrap(),
+            effects: Default::default(),
+            approval: ApprovalRequirement::Never,
+            idempotency: IdempotencySemantics::KeyRequired,
+            declared_cost: Money::from_dollars(1),
+        }),
+        calls: calls.clone(),
+    };
+    let target = broker.register(Arc::new(provider())).unwrap();
+    let control = ControlPlane::new(&broker);
+    let grant = control
+        .issue_grant(
+            PrincipalId::new(1),
+            Rights::INVOKE,
+            GrantLimits {
+                expires_at: in_seconds(3600),
+                max_calls: Some(10),
+                max_cost: Some(Money::from_dollars(10)),
+                max_delegation_depth: 0,
+                argument_schema: None,
+                scopes: vec![],
+            },
+        )
+        .unwrap();
+    let token = *control
+        .issue_cap(target, grant, TaskId::new(1))
+        .unwrap()
+        .token_bytes();
+    let request = serde_json::json!({"idempotency_key": "artifact-key"});
+
+    let original = broker
+        .invoke(&token, TaskId::new(1), request.clone())
+        .await
+        .unwrap();
+    assert_eq!(original.artifacts.len(), 2);
+    let invocation = broker
+        .events()
+        .entries()
+        .iter()
+        .find_map(|entry| match entry.event {
+            Event::CapabilityRequested { invocation, .. } => Some(invocation),
+            _ => None,
+        })
+        .expect("original invocation");
+    let terminal_events: Vec<_> = broker
+        .events()
+        .entries()
+        .iter()
+        .filter(|entry| match &entry.event {
+            Event::ArtifactCommitted {
+                invocation: event_invocation,
+                ..
+            }
+            | Event::InvocationSucceeded {
+                invocation: event_invocation,
+                ..
+            } => *event_invocation == invocation,
+            _ => false,
+        })
+        .cloned()
+        .collect();
+    assert_eq!(terminal_events.len(), 3);
+    assert!(matches!(
+        &terminal_events[0].event,
+        Event::ArtifactCommitted { artifact, .. } if *artifact == original.artifacts[0]
+    ));
+    assert!(matches!(
+        &terminal_events[1].event,
+        Event::ArtifactCommitted { artifact, .. } if *artifact == original.artifacts[1]
+    ));
+    assert!(matches!(
+        terminal_events[2].event,
+        Event::InvocationSucceeded {
+            terminal: TerminalState::Succeeded,
+            ..
+        }
+    ));
+    assert_eq!(terminal_events[0].seq + 1, terminal_events[1].seq);
+    assert_eq!(terminal_events[1].seq + 1, terminal_events[2].seq);
+
+    let immediate = broker
+        .invoke(&token, TaskId::new(1), request.clone())
+        .await
+        .unwrap();
+    assert_eq!(immediate.value, original.value);
+    assert_eq!(immediate.artifacts, original.artifacts);
+    assert_eq!(immediate.cost, Money::ZERO);
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    drop(broker);
+    drop(store);
+
+    let store = SqliteStore::open(&paths.database).unwrap();
+    let recovered = Arc::new(Broker::recover(store.clone()).unwrap());
+    recovered
+        .rebind_provider(target, Arc::new(provider()))
+        .unwrap();
+    let replay = recovered
+        .invoke(&token, TaskId::new(1), request)
+        .await
+        .unwrap();
+    assert_eq!(replay.value, original.value);
+    assert_eq!(replay.artifacts, original.artifacts);
+    assert_eq!(replay.cost, Money::ZERO);
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(
+        recovered.artifacts().get(original.artifacts[0]).unwrap(),
+        b"first artifact"
+    );
+    assert_eq!(
+        recovered.artifacts().get(original.artifacts[1]).unwrap(),
+        b"second artifact"
+    );
+    assert_eq!(
+        recovered
+            .events()
+            .entries()
+            .iter()
+            .filter(|entry| matches!(entry.event, Event::ArtifactCommitted { .. }))
+            .count(),
+        2
+    );
+    drop(recovered);
+    drop(store);
+    paths.cleanup();
+}
+
+#[test]
+fn derivation_before_final_commit_recovers_no_partial_authority() {
+    let paths = run_driver("derivation-before-commit");
+    let store = SqliteStore::open(&paths.database).unwrap();
+    assert_eq!(store.entries(Namespace::Grants).unwrap().len(), 1);
+    assert_eq!(store.entries(Namespace::Capabilities).unwrap().len(), 2);
+    let broker = Broker::recover(store.clone()).unwrap();
+    assert_eq!(broker.capability_count(), 2);
+    let parent = broker
+        .events()
+        .entries()
+        .iter()
+        .find_map(|entry| match entry.event {
+            Event::GrantIssued {
+                grant,
+                parent: None,
+                ..
+            } => broker.grant(grant),
+            _ => None,
+        })
+        .expect("root grant");
+    assert_eq!(parent.child_link_count(), 0);
+    assert!(!broker.events().entries().iter().any(|entry| matches!(
+        entry.event,
+        Event::NamespaceConstructed { task, .. } | Event::NamespaceDerived { task, .. }
+            if task == TaskId::new(2)
+    )));
+    drop(parent);
+    drop(broker);
+    drop(store);
+    paths.cleanup();
+}
+
+#[test]
+fn derivation_after_final_commit_recovers_complete_authority() {
+    let paths = run_driver("derivation-after-commit");
+    let store = SqliteStore::open(&paths.database).unwrap();
+    assert_eq!(store.entries(Namespace::Grants).unwrap().len(), 3);
+    assert_eq!(store.entries(Namespace::Capabilities).unwrap().len(), 4);
+    let broker = Broker::recover(store.clone()).unwrap();
+    assert_eq!(broker.capability_count(), 4);
+    let entries = broker.events().entries();
+    let constructed = entries
+        .iter()
+        .position(|entry| {
+            matches!(
+                entry.event,
+                Event::NamespaceConstructed { task, .. } if task == TaskId::new(2)
+            )
+        })
+        .expect("constructed event");
+    let derived = entries
+        .iter()
+        .position(|entry| {
+            matches!(
+                entry.event,
+                Event::NamespaceDerived { task, .. } if task == TaskId::new(2)
+            )
+        })
+        .expect("derived event");
+    assert_eq!(derived, constructed + 1);
+    assert!(entries[..constructed].iter().all(|entry| !matches!(
+        entry.event,
+        Event::NamespaceConstructed { task, .. } | Event::NamespaceDerived { task, .. }
+            if task == TaskId::new(2)
+    )));
+    let child_grants = match &entries[derived].event {
+        Event::NamespaceDerived { grants, .. } => grants.clone(),
+        _ => unreachable!("derived position was checked"),
+    };
+    assert_eq!(child_grants.len(), 2);
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|entry| matches!(entry.event, Event::GrantDelegated { .. }))
+            .count(),
+        2
+    );
+    let parent = broker
+        .grant(child_grants[0])
+        .expect("first recovered child")
+        .parent()
+        .and_then(|parent| broker.grant(parent))
+        .expect("recovered parent");
+    assert_eq!(parent.child_link_count(), 2);
+    let capabilities: Vec<CapSnapshot> = store
+        .entries(Namespace::Capabilities)
+        .unwrap()
+        .into_iter()
+        .map(|(_, value)| serde_json::from_slice(&value).unwrap())
+        .collect();
+    for grant in child_grants {
+        let child = broker.grant(grant).expect("recovered child grant");
+        assert_eq!(child.parent(), Some(parent.id()));
+        let snapshot = capabilities
+            .iter()
+            .find(|snapshot| snapshot.grant == grant)
+            .expect("recovered child capability snapshot");
+        let capability = broker
+            .capability(&snapshot.token)
+            .expect("registered child capability");
+        assert_eq!(capability.task(), TaskId::new(2));
+        assert_eq!(capability.grant_id(), grant);
+    }
+    drop(parent);
     drop(broker);
     drop(store);
     paths.cleanup();

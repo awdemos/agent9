@@ -1,12 +1,15 @@
-use agent9_broker::{Broker, BrokerError, ChildMount, ControlPlane, DeriveNamespaceError};
+use agent9_broker::{
+    Broker, BrokerError, ChildMount, ControlPlane, DeriveNamespaceError, InvocationRecord,
+    InvocationStage,
+};
 use agent9_capability::{CallContext, CallError, Capability, Output};
 use agent9_event::{Event, EventError};
 use agent9_grant::{DelegationRequest, Grant, in_seconds};
-use agent9_namespace::{CapSnapshot, NamespaceBuilder};
+use agent9_namespace::NamespaceBuilder;
 use agent9_store::{Namespace, SqliteStore, Store, StoreError, WriteBatch};
 use agent9_types::{
     AgentPath, ApprovalRequirement, CapabilityId, Descriptor, GrantId, GrantLimits, IdAllocator,
-    IdGenError, IdempotencySemantics, Money, PrincipalId, Rights, TaskId,
+    IdGenError, IdempotencySemantics, InvocationId, Money, PrincipalId, Rights, TargetId, TaskId,
 };
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -71,11 +74,16 @@ impl Store for FailingStore {
 
     fn commit(&self, batch: WriteBatch) -> Result<(), StoreError> {
         let success_event = batch.operations.iter().any(|operation| {
-            let agent9_store::Operation::Put {
+            let (agent9_store::Operation::Put {
                 namespace: Namespace::Events,
                 value,
                 ..
-            } = operation
+            }
+            | agent9_store::Operation::PutIfAbsent {
+                namespace: Namespace::Events,
+                value,
+                ..
+            }) = operation
             else {
                 return false;
             };
@@ -103,11 +111,16 @@ impl Store for FailingStore {
         }
         drop(fail_success);
         let history_event = batch.operations.iter().any(|operation| {
-            let agent9_store::Operation::Put {
+            let (agent9_store::Operation::Put {
                 namespace: Namespace::Events,
                 value,
                 ..
-            } = operation
+            }
+            | agent9_store::Operation::PutIfAbsent {
+                namespace: Namespace::Events,
+                value,
+                ..
+            }) = operation
             else {
                 return false;
             };
@@ -393,37 +406,34 @@ impl DerivationFixture {
             &self.mounts,
         )
     }
-
-    fn issued_grants(&self) -> Vec<GrantId> {
-        self.broker
-            .events()
-            .entries()
-            .iter()
-            .filter_map(|entry| match entry.event {
-                Event::GrantDelegated { grant, .. } => Some(grant),
-                _ => None,
-            })
-            .collect()
-    }
-
-    fn child_token(&self, grant: GrantId) -> [u8; 32] {
-        self.store
-            .entries(Namespace::Capabilities)
-            .unwrap()
-            .into_iter()
-            .map(|(_, value)| serde_json::from_slice::<CapSnapshot>(&value).unwrap())
-            .find(|snapshot| snapshot.grant == grant)
-            .expect("persisted child capability")
-            .token
-    }
 }
 
-fn assert_grants_unrevoked(broker: &Broker, issued: &[GrantId]) {
-    for id in issued {
-        let grant = broker.grant(*id).unwrap();
-        assert!(!grant.is_revoked());
-        assert!(!grant.cancellation().is_cancelled());
-    }
+fn assert_no_derived_authority(broker: &Broker, store: &dyn Store) {
+    assert_eq!(store.entries(Namespace::Grants).unwrap().len(), 1);
+    assert_eq!(store.entries(Namespace::Capabilities).unwrap().len(), 2);
+    assert_eq!(broker.capability_count(), 2);
+    let entries = broker.events().entries();
+    assert!(!entries.iter().any(|entry| matches!(
+        entry.event,
+        Event::GrantDelegated { .. } | Event::GrantRevoked { .. }
+    )));
+    assert!(!entries.iter().any(|entry| matches!(
+        entry.event,
+        Event::NamespaceConstructed { task, .. } | Event::NamespaceDerived { task, .. }
+            if task == TaskId::new(2)
+    )));
+    let parent = entries
+        .iter()
+        .find_map(|entry| match entry.event {
+            Event::GrantIssued {
+                grant,
+                parent: None,
+                ..
+            } => broker.grant(grant),
+            _ => None,
+        })
+        .expect("parent grant");
+    assert_eq!(parent.child_link_count(), 0);
 }
 
 fn assert_rollback_error(error: &DeriveNamespaceError, rollback_diagnostic: &str) {
@@ -456,7 +466,7 @@ fn remove_database(path: &Path) {
 }
 
 fn approve(broker: &Broker, grant: &Grant, capability: CapabilityId, version: &str, args: &Value) {
-    let digest = Broker::request_digest(capability, version, args);
+    let digest = Broker::request_digest(capability, version, args).unwrap();
     broker
         .grant_approval(
             grant.principal(),
@@ -670,6 +680,253 @@ async fn restart_restores_authority_and_idempotency() {
     drop(recovered);
     drop(store);
     remove_database(&path);
+}
+
+#[test]
+fn duplicate_capability_identity_is_rejected() {
+    let path = database_path("duplicate-provider-registration");
+    let store = SqliteStore::open(&path).unwrap();
+    let broker = Arc::new(Broker::recover(store.clone()).unwrap());
+    let capability = broker.ids().capability().unwrap();
+    let target = broker
+        .register(Arc::new(
+            TestProvider::new(capability, Arc::new(AtomicUsize::new(0))).without_approval(),
+        ))
+        .unwrap();
+    let events_before = broker.events().len();
+
+    let error = broker
+        .register(Arc::new(
+            TestProvider::new(capability, Arc::new(AtomicUsize::new(0))).without_approval(),
+        ))
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            BrokerError::DuplicateProviderIdentity {
+                capability: actual,
+                ref version,
+            } if actual == capability && version == "1.2.3"
+        ),
+        "unexpected duplicate registration error: {error}"
+    );
+    assert_eq!(store.entries(Namespace::Providers).unwrap().len(), 1);
+    assert_eq!(broker.events().len(), events_before);
+
+    let other_version = broker
+        .register(Arc::new(
+            TestProvider::new(capability, Arc::new(AtomicUsize::new(0)))
+                .with_version("1.2.4")
+                .without_approval(),
+        ))
+        .expect("approval binding already distinguishes provider versions");
+    assert_ne!(other_version, target);
+
+    let raced_capability = broker.ids().capability().unwrap();
+    let providers_before = store.entries(Namespace::Providers).unwrap().len();
+    let events_before = broker.events().len();
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let (first, second) = std::thread::scope(|scope| {
+        let first = {
+            let broker = broker.clone();
+            let barrier = barrier.clone();
+            scope.spawn(move || {
+                barrier.wait();
+                broker.register(Arc::new(
+                    TestProvider::new(raced_capability, Arc::new(AtomicUsize::new(0)))
+                        .without_approval(),
+                ))
+            })
+        };
+        let second = {
+            let broker = broker.clone();
+            let barrier = barrier.clone();
+            scope.spawn(move || {
+                barrier.wait();
+                broker.register(Arc::new(
+                    TestProvider::new(raced_capability, Arc::new(AtomicUsize::new(0)))
+                        .without_approval(),
+                ))
+            })
+        };
+        (first.join().unwrap(), second.join().unwrap())
+    });
+    let results = [first, second];
+    assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+    for error in results.iter().filter_map(|result| result.as_ref().err()) {
+        assert!(
+            matches!(
+                error,
+                BrokerError::DuplicateProviderIdentity {
+                    capability: actual,
+                    version,
+                } if *actual == raced_capability && version == "1.2.3"
+            ),
+            "unexpected concurrent duplicate error: {error}"
+        );
+    }
+    assert_eq!(
+        store.entries(Namespace::Providers).unwrap().len(),
+        providers_before + 1
+    );
+    assert_eq!(broker.events().len(), events_before + 1);
+    drop(broker);
+    drop(store);
+    remove_database(&path);
+
+    let path = database_path("duplicate-provider-recovery");
+    let store = SqliteStore::open(&path).unwrap();
+    let descriptor = TestProvider::new(capability, Arc::new(AtomicUsize::new(0)))
+        .without_approval()
+        .descriptor
+        .as_ref()
+        .clone();
+    for target in [TargetId::new(1), TargetId::new(2)] {
+        let record = serde_json::json!({
+            "target": target,
+            "descriptor": descriptor,
+        });
+        let mut batch = WriteBatch::new();
+        batch.put(
+            Namespace::Providers,
+            target.get().to_be_bytes().to_vec(),
+            serde_json::to_vec(&record).unwrap(),
+        );
+        store.commit(batch).unwrap();
+    }
+
+    let error = match Broker::recover(store.clone()) {
+        Ok(_) => panic!("persisted duplicate provider identities recovered"),
+        Err(error) => error,
+    };
+    assert!(
+        error.to_string().contains("duplicate provider identity"),
+        "unexpected recovery error: {error}"
+    );
+    drop(store);
+    remove_database(&path);
+}
+
+#[test]
+fn rebind_rejects_malformed_descriptor_schemas() {
+    let path = database_path("malformed-descriptor-rebind");
+    let store = SqliteStore::open(&path).unwrap();
+    let broker = Broker::recover(store.clone()).unwrap();
+    let capability = broker.ids().capability().unwrap();
+    let target = broker
+        .register(Arc::new(
+            TestProvider::new(capability, Arc::new(AtomicUsize::new(0))).without_approval(),
+        ))
+        .unwrap();
+    drop(broker);
+    drop(store);
+
+    let store = SqliteStore::open(&path).unwrap();
+    let broker = Broker::recover(store.clone()).unwrap();
+    for field in ["input", "output"] {
+        let mut provider =
+            TestProvider::new(capability, Arc::new(AtomicUsize::new(0))).without_approval();
+        let descriptor = Arc::get_mut(&mut provider.descriptor).expect("unique descriptor");
+        let schema = serde_json::from_value(serde_json::json!({"type": 42})).unwrap();
+        match field {
+            "input" => descriptor.input_schema = schema,
+            "output" => descriptor.output_schema = schema,
+            _ => unreachable!(),
+        }
+        let error = broker
+            .rebind_provider(target, Arc::new(provider))
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                BrokerError::InvalidProviderDescriptor(ref message)
+                    if message.contains(&format!("{field} schema"))
+            ),
+            "unexpected malformed {field} rebind error: {error}"
+        );
+    }
+
+    drop(broker);
+    drop(store);
+    remove_database(&path);
+}
+
+#[test]
+fn malformed_descriptor_recovery_does_not_reconcile_invocations() {
+    for field in ["input", "output"] {
+        let path = database_path(&format!("malformed-descriptor-{field}-recovery"));
+        let store = SqliteStore::open(&path).unwrap();
+        let capability = CapabilityId::new(41);
+        let mut descriptor = TestProvider::new(capability, Arc::new(AtomicUsize::new(0)))
+            .without_approval()
+            .descriptor
+            .as_ref()
+            .clone();
+        let schema = serde_json::from_value(serde_json::json!({"type": 42})).unwrap();
+        match field {
+            "input" => descriptor.input_schema = schema,
+            "output" => descriptor.output_schema = schema,
+            _ => unreachable!(),
+        }
+        let target = TargetId::new(1);
+        let provider_record = serde_json::json!({
+            "target": target,
+            "descriptor": descriptor,
+        });
+        let invocation = InvocationRecord {
+            invocation: InvocationId::new(1),
+            task: TaskId::new(2),
+            capability,
+            grant: GrantId::new(3),
+            principal: PrincipalId::new(4),
+            request_digest: "digest".into(),
+            declared_cost: Money::from_dollars(1),
+            idempotency_key: Some("key".into()),
+            stage: InvocationStage::Started,
+            terminal: None,
+        };
+        let mut batch = WriteBatch::new();
+        batch.put(
+            Namespace::Providers,
+            target.get().to_be_bytes().to_vec(),
+            serde_json::to_vec(&provider_record).unwrap(),
+        );
+        batch.put(
+            Namespace::Invocations,
+            invocation.invocation.get().to_be_bytes().to_vec(),
+            serde_json::to_vec(&invocation).unwrap(),
+        );
+        store.commit(batch).unwrap();
+
+        let error = match Broker::recover(store.clone()) {
+            Ok(_) => panic!("malformed {field} descriptor recovered"),
+            Err(error) => error,
+        };
+        assert!(
+            matches!(
+                error,
+                BrokerError::Storage(StoreError::InvalidRecord(ref message))
+                    if message.contains("invalid provider descriptor")
+                        && message.contains(&format!("{field} schema"))
+            ),
+            "unexpected malformed {field} recovery error: {error}"
+        );
+
+        let stored = store
+            .read(
+                Namespace::Invocations,
+                &invocation.invocation.get().to_be_bytes(),
+            )
+            .unwrap()
+            .expect("interrupted invocation remains stored");
+        let stored: InvocationRecord = serde_json::from_slice(&stored).unwrap();
+        assert_eq!(stored.stage, InvocationStage::Started);
+        assert_eq!(stored.terminal, None);
+        assert!(store.entries(Namespace::Events).unwrap().is_empty());
+        assert!(store.entries(Namespace::Idempotency).unwrap().is_empty());
+        drop(store);
+        remove_database(&path);
+    }
 }
 
 #[test]
@@ -969,8 +1226,8 @@ fn failed_delegation_commit_leaves_no_child_state_and_allows_retry() {
     remove_database(&path);
 }
 
-#[tokio::test]
-async fn derivation_success_event_failure_rolls_back_everything() {
+#[test]
+fn derivation_success_event_failure_publishes_no_partial_authority() {
     let (path, fixture) = DerivationFixture::new("derivation-success-event-failure");
     fixture.store.fail_derivation_success_event();
 
@@ -981,13 +1238,7 @@ async fn derivation_success_event_failure_rolls_back_everything() {
         DeriveNamespaceError::Event(EventError::Storage(StoreError::InvalidRecord(ref message)))
             if message.contains("injected success event")
     ));
-    let issued = fixture.issued_grants();
-    assert_eq!(issued.len(), 2);
-    for id in &issued {
-        let grant = fixture.broker.grant(*id).unwrap();
-        assert!(grant.is_revoked());
-        assert!(grant.cancellation().is_cancelled());
-    }
+    assert_no_derived_authority(&fixture.broker, fixture.store.as_ref());
     let entries = fixture.broker.events().entries();
     let history: Vec<_> = entries
         .iter()
@@ -1005,7 +1256,7 @@ async fn derivation_success_event_failure_rolls_back_everything() {
         } if *task == TaskId::new(2)
             && *parent_task == TaskId::new(1)
             && *parent_generation == 1
-            && grants == &issued
+            && grants.is_empty()
             && error.contains("injected success event")
     ));
     assert!(!entries.iter().any(|entry| matches!(
@@ -1014,17 +1265,6 @@ async fn derivation_success_event_failure_rolls_back_everything() {
             if task == TaskId::new(2)
     )));
 
-    let token = fixture.child_token(issued[0]);
-    let error = fixture
-        .broker
-        .invoke(
-            &token,
-            TaskId::new(2),
-            serde_json::json!({"message": "must not execute"}),
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(error, BrokerError::Denied("grant is revoked".into()));
     assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
     drop(fixture.broker);
     drop(fixture.store);
@@ -1040,9 +1280,7 @@ fn derivation_rollback_batch_failure_is_composite_and_atomic() {
     let error = fixture.derive().unwrap_err();
 
     assert_rollback_error(&error, "injected");
-    let issued = fixture.issued_grants();
-    assert_eq!(issued.len(), 2);
-    assert_grants_unrevoked(&fixture.broker, &issued);
+    assert_no_derived_authority(&fixture.broker, fixture.store.as_ref());
     let entries = fixture.broker.events().entries();
     assert!(!entries.iter().any(|entry| matches!(
         entry.event,
@@ -1058,7 +1296,7 @@ fn derivation_rollback_batch_failure_is_composite_and_atomic() {
 
     let store = SqliteStore::open(&path).unwrap();
     let recovered = Broker::recover(store.clone()).unwrap();
-    assert_grants_unrevoked(&recovered, &issued);
+    assert_no_derived_authority(&recovered, store.as_ref());
     assert!(!recovered.events().entries().iter().any(|entry| matches!(
         entry.event,
         Event::GrantRevoked { .. } | Event::NamespaceDerivationFailed { .. }
@@ -1077,9 +1315,7 @@ fn derivation_history_failure_is_composite_and_atomic() {
     let error = fixture.derive().unwrap_err();
 
     assert_rollback_error(&error, "injected history event");
-    let issued = fixture.issued_grants();
-    assert_eq!(issued.len(), 2);
-    assert_grants_unrevoked(&fixture.broker, &issued);
+    assert_no_derived_authority(&fixture.broker, fixture.store.as_ref());
     let entries = fixture.broker.events().entries();
     assert!(!entries.iter().any(|entry| matches!(
         entry.event,
@@ -1095,7 +1331,7 @@ fn derivation_history_failure_is_composite_and_atomic() {
 
     let store = SqliteStore::open(&path).unwrap();
     let recovered = Broker::recover(store.clone()).unwrap();
-    assert_grants_unrevoked(&recovered, &issued);
+    assert_no_derived_authority(&recovered, store.as_ref());
     assert!(!recovered.events().entries().iter().any(|entry| matches!(
         entry.event,
         Event::GrantRevoked { .. } | Event::NamespaceDerivationFailed { .. }
@@ -1178,7 +1414,7 @@ async fn expired_approval_remains_expired_after_reopen() {
         "idempotency_key": "fresh-after-restart",
         "message": "requires approval"
     });
-    let digest = Broker::request_digest(capability, "1.2.3", &args);
+    let digest = Broker::request_digest(capability, "1.2.3", &args).unwrap();
     broker
         .grant_approval(
             grant.principal(),
@@ -1407,7 +1643,7 @@ async fn registration_pins_mutable_provider_policy() {
         "idempotency_key": "registered-key",
         "message": "registered policy",
     });
-    let digest = Broker::request_digest(capability, "1.0.0", &args);
+    let digest = Broker::request_digest(capability, "1.0.0", &args).unwrap();
     broker
         .grant_approval(
             grant.principal(),
@@ -1482,7 +1718,7 @@ async fn rebind_pins_mutable_provider_policy() {
         "idempotency_key": "original-key",
         "message": "original policy",
     });
-    let digest = Broker::request_digest(capability, "1.0.0", &args);
+    let digest = Broker::request_digest(capability, "1.0.0", &args).unwrap();
     broker
         .grant_approval(
             grant.principal(),

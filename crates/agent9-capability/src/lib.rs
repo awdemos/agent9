@@ -12,7 +12,7 @@ use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -51,16 +51,27 @@ pub struct ProgressNote {
     pub note: String,
 }
 
+#[derive(Debug, Default)]
+struct ArtifactLedger {
+    written: Vec<ArtifactId>,
+    closed: bool,
+}
+
 /// Scoped to a single invocation; not a general artifact-store credential.
 #[derive(Clone)]
 pub struct ScopedArtifactWriter {
     store: Arc<ArtifactStore>,
     invocation: InvocationId,
+    ledger: Arc<Mutex<ArtifactLedger>>,
 }
 
 impl ScopedArtifactWriter {
     pub fn new(store: Arc<ArtifactStore>, invocation: InvocationId) -> ScopedArtifactWriter {
-        ScopedArtifactWriter { store, invocation }
+        ScopedArtifactWriter {
+            store,
+            invocation,
+            ledger: Arc::new(Mutex::new(ArtifactLedger::default())),
+        }
     }
 
     pub fn invocation(&self) -> InvocationId {
@@ -68,9 +79,30 @@ impl ScopedArtifactWriter {
     }
 
     pub fn put(&self, bytes: Vec<u8>) -> Result<ArtifactId, CallError> {
-        self.store
+        let mut ledger = self.ledger.lock().expect("artifact ledger poisoned");
+        if ledger.closed {
+            return Err(CallError::Unknown("artifact writer is closed".into()));
+        }
+        let id = self
+            .store
             .put(bytes)
-            .map_err(|e| CallError::Provider(e.to_string()))
+            .map_err(|e| CallError::Provider(e.to_string()))?;
+        if !ledger.written.contains(&id) {
+            ledger.written.push(id);
+        }
+        Ok(id)
+    }
+
+    pub fn written(&self) -> Vec<ArtifactId> {
+        self.ledger
+            .lock()
+            .expect("artifact ledger poisoned")
+            .written
+            .clone()
+    }
+
+    pub fn close(&self) {
+        self.ledger.lock().expect("artifact ledger poisoned").closed = true;
     }
 }
 
@@ -195,11 +227,12 @@ impl<T: TypedCapability> Capability for TypedAdapter<T> {
             serde_json::from_value(args).map_err(|e| CallError::Validation(e.to_string()))?;
         let out = self.inner.call(input, &cx).await?;
         let value = serde_json::to_value(&out)
-            .map_err(|e| CallError::Provider(format!("output serialization: {e}")))?;
-        self.validate_output(&value)?;
+            .map_err(|e| CallError::Unknown(format!("output serialization: {e}")))?;
+        self.validate_output(&value)
+            .map_err(|e| CallError::Unknown(format!("output schema validation: {e}")))?;
         Ok(Output {
             value,
-            artifacts: vec![],
+            artifacts: cx.artifacts.written(),
             cost: self.descriptor.declared_cost,
         })
     }
@@ -269,5 +302,134 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, CallError::Validation(_)), "{err}");
+    }
+
+    struct ArtifactWriter;
+
+    #[async_trait]
+    impl TypedCapability for ArtifactWriter {
+        type Input = EchoIn;
+        type Output = EchoOut;
+
+        fn metadata() -> CapabilityMetadata {
+            CapabilityMetadata {
+                version: "0.1.0".into(),
+                effects: Default::default(),
+                approval: agent9_types::ApprovalRequirement::Never,
+                idempotency: agent9_types::IdempotencySemantics::None,
+                declared_cost: Money::ZERO,
+            }
+        }
+
+        async fn call(&self, input: EchoIn, cx: &CallContext) -> Result<EchoOut, CallError> {
+            let repeated = cx.artifacts.put(b"repeated".to_vec())?;
+            assert_eq!(repeated, cx.artifacts.put(b"repeated".to_vec())?);
+            cx.artifacts.put(b"distinct".to_vec())?;
+            Ok(EchoOut {
+                echoed: input.message,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn typed_adapter_preserves_artifacts() {
+        let adapter = TypedAdapter::new(agent9_types::CapabilityId::new(2), ArtifactWriter);
+        let cx = test_cx();
+        let artifacts = cx.artifacts.store.clone();
+        let out = adapter
+            .invoke(serde_json::json!({"message": "artifacts"}), cx)
+            .await
+            .unwrap();
+
+        assert_eq!(out.artifacts.len(), 2);
+        assert_eq!(artifacts.get(out.artifacts[0]).unwrap(), b"repeated");
+        assert_eq!(artifacts.get(out.artifacts[1]).unwrap(), b"distinct");
+    }
+
+    #[derive(JsonSchema)]
+    struct SerializationFailure {
+        #[allow(dead_code)]
+        value: String,
+    }
+
+    impl Serialize for SerializationFailure {
+        fn serialize<S>(&self, _serializer: S) -> Result<S::Ok, S::Error>
+        where
+            S: serde::Serializer,
+        {
+            Err(serde::ser::Error::custom("injected serialization failure"))
+        }
+    }
+
+    struct SerializationFailureProvider;
+
+    #[async_trait]
+    impl TypedCapability for SerializationFailureProvider {
+        type Input = EchoIn;
+        type Output = SerializationFailure;
+
+        fn metadata() -> CapabilityMetadata {
+            ArtifactWriter::metadata()
+        }
+
+        async fn call(
+            &self,
+            _input: EchoIn,
+            _cx: &CallContext,
+        ) -> Result<SerializationFailure, CallError> {
+            Ok(SerializationFailure {
+                value: "unserializable".into(),
+            })
+        }
+    }
+
+    #[derive(JsonSchema, Serialize)]
+    struct SchemaFailure {
+        #[schemars(length(min = 3))]
+        echoed: String,
+    }
+
+    struct SchemaFailureProvider;
+
+    #[async_trait]
+    impl TypedCapability for SchemaFailureProvider {
+        type Input = EchoIn;
+        type Output = SchemaFailure;
+
+        fn metadata() -> CapabilityMetadata {
+            ArtifactWriter::metadata()
+        }
+
+        async fn call(
+            &self,
+            _input: EchoIn,
+            _cx: &CallContext,
+        ) -> Result<SchemaFailure, CallError> {
+            Ok(SchemaFailure { echoed: "x".into() })
+        }
+    }
+
+    #[tokio::test]
+    async fn typed_output_serialization_failure_is_unknown() {
+        let serialization = TypedAdapter::new(
+            agent9_types::CapabilityId::new(3),
+            SerializationFailureProvider,
+        )
+        .invoke(serde_json::json!({"message": "serialization"}), test_cx())
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(serialization, CallError::Unknown(ref message) if message.contains("output serialization")),
+            "{serialization}"
+        );
+    }
+
+    #[tokio::test]
+    async fn typed_output_schema_failure_is_unknown() {
+        let schema = TypedAdapter::new(agent9_types::CapabilityId::new(4), SchemaFailureProvider)
+            .invoke(serde_json::json!({"message": "schema"}), test_cx())
+            .await
+            .unwrap_err();
+        assert!(matches!(schema, CallError::Unknown(_)), "{schema}");
     }
 }

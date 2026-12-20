@@ -5,12 +5,12 @@ use agent9_grant::{Grant, GrantSnapshot};
 use agent9_namespace::{CapRegistry, CapSnapshot};
 use agent9_store::{Namespace, Store, StoreError, WriteBatch};
 use agent9_types::{
-    ApprovalId, CapabilityId, Descriptor, GrantId, IdAllocator, IdGen, InvocationId, Money,
-    PrincipalId, TargetId, TaskId, TerminalState,
+    ApprovalId, ArtifactId, CapabilityId, Descriptor, GrantId, IdAllocator, IdGen, InvocationId,
+    Money, PrincipalId, TargetId, TaskId, TerminalState,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -47,6 +47,8 @@ pub(crate) enum IdempotencyOutcome {
     Completed {
         result: Result<Value, CallError>,
         terminal: TerminalState,
+        #[serde(default)]
+        artifacts: Vec<ArtifactId>,
     },
 }
 
@@ -134,6 +136,32 @@ pub(crate) fn put_idempotency(
     Ok(())
 }
 
+/// Reserves a key for execution. Fails with `RecordExists` if the key is
+/// already claimed: two writers must never both reserve the same key and
+/// both execute. Replacing a record is only allowed through
+/// [`finalize_idempotency`], which the owner of the reservation calls.
+pub(crate) fn reserve_idempotency(
+    batch: &mut WriteBatch,
+    record: &IdempotencyRecord,
+) -> Result<(), StoreError> {
+    batch.put_if_absent(
+        Namespace::Idempotency,
+        idempotency_key(record.grant, record.capability, &record.key),
+        serde_json::to_vec(record)?,
+    );
+    Ok(())
+}
+
+/// Replaces a reservation with its final outcome. Only ever called by the
+/// invocation that owns the reservation (broker guards the in-memory table
+/// on `record.invocation == invocation && InFlight` before reaching here).
+pub(crate) fn finalize_idempotency(
+    batch: &mut WriteBatch,
+    record: &IdempotencyRecord,
+) -> Result<(), StoreError> {
+    put_idempotency(batch, record)
+}
+
 pub(crate) fn delete_idempotency(
     batch: &mut WriteBatch,
     grant: GrantId,
@@ -181,10 +209,22 @@ pub(crate) fn load_providers(
     store: &Arc<dyn Store>,
 ) -> Result<HashMap<TargetId, Arc<Descriptor>>, BrokerError> {
     let mut providers = HashMap::new();
+    let mut identities = HashSet::new();
     for (key, value) in store.entries(Namespace::Providers)? {
         let record: ProviderRecord = serde_json::from_slice(&value).map_err(StoreError::from)?;
         if key != record.target.get().to_be_bytes() {
             return Err(invalid_record("provider key mismatch"));
+        }
+        crate::validate_descriptor_input_schema(&record.descriptor)
+            .map_err(|error| invalid_record(&format!("invalid provider descriptor: {error}")))?;
+        crate::validate_descriptor_output_schema(&record.descriptor)
+            .map_err(|error| invalid_record(&format!("invalid provider descriptor: {error}")))?;
+        let identity = (record.descriptor.id, record.descriptor.version.clone());
+        if !identities.insert(identity) {
+            return Err(invalid_record(&format!(
+                "duplicate provider identity: {:?} version {}",
+                record.descriptor.id, record.descriptor.version
+            )));
         }
         providers.insert(record.target, Arc::new(record.descriptor));
     }
@@ -262,6 +302,7 @@ pub(crate) fn reconcile_interrupted(
                 outcome: IdempotencyOutcome::Completed {
                     result: Err(error.clone()),
                     terminal: TerminalState::Unknown,
+                    artifacts: vec![],
                 },
             })
         });
@@ -339,6 +380,7 @@ mod tests {
             outcome: IdempotencyOutcome::Completed {
                 result: Ok(serde_json::json!({"winner": "second"})),
                 terminal: TerminalState::Succeeded,
+                artifacts: vec![],
             },
         };
         let mut batch = WriteBatch::new();
@@ -364,6 +406,7 @@ mod tests {
             IdempotencyOutcome::Completed {
                 result: Ok(Value::Object(_)),
                 terminal: TerminalState::Succeeded,
+                ..
             }
         ));
         let cached = idempotency.get(&(grant, capability, key)).unwrap();
@@ -386,5 +429,20 @@ mod tests {
             file.push(suffix);
             let _ = std::fs::remove_file(file);
         }
+    }
+
+    #[test]
+    fn legacy_completed_outcome_decodes_without_artifacts() {
+        let legacy = serde_json::json!({
+            "Completed": {
+                "result": {"Ok": {"legacy": true}},
+                "terminal": "Succeeded"
+            }
+        });
+
+        let decoded: IdempotencyOutcome = serde_json::from_value(legacy).unwrap();
+        let encoded = serde_json::to_value(decoded).unwrap();
+
+        assert_eq!(encoded["Completed"]["artifacts"], serde_json::json!([]));
     }
 }
