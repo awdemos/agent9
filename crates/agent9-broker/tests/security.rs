@@ -509,6 +509,117 @@ impl std::fmt::Debug for ReservedCommitStore {
     }
 }
 
+/// Wraps a store and injects one competing idempotency reservation into the
+/// first batch that would otherwise reserve the given key, exercising the
+/// check-then-reserve window the broker's in-memory table cannot see.
+struct InjectedReservations {
+    inner: Arc<agent9_store::SqliteStore>,
+    path: std::path::PathBuf,
+    injected: std::sync::atomic::AtomicBool,
+    competing_key: Vec<u8>,
+    competing_record: Vec<u8>,
+}
+
+impl InjectedReservations {
+    fn broker(timeout: Duration, competing_key: Vec<u8>) -> (Arc<Broker>, Arc<Self>) {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock is after the epoch")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "agent9-security-cas-{}-{nonce}.sqlite3",
+            std::process::id()
+        ));
+        let inner = agent9_store::SqliteStore::open(&path).expect("temporary store opens");
+        let store = Arc::new(Self {
+            inner,
+            path,
+            injected: std::sync::atomic::AtomicBool::new(false),
+            competing_key,
+            competing_record: br#"{"injected":true}"#.to_vec(),
+        });
+        let broker = Arc::new(
+            Broker::recover(store.clone())
+                .expect("empty store recovers")
+                .with_timeout(timeout),
+        );
+        (broker, store)
+    }
+}
+
+impl Drop for InjectedReservations {
+    fn drop(&mut self) {
+        for suffix in ["", "-wal", "-shm"] {
+            let mut file = self.path.as_os_str().to_os_string();
+            file.push(suffix);
+            let _ = std::fs::remove_file(file);
+        }
+    }
+}
+
+impl std::fmt::Debug for InjectedReservations {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("InjectedReservations")
+            .finish_non_exhaustive()
+    }
+}
+
+impl IdAllocator for InjectedReservations {
+    fn next_id(&self) -> Result<u64, IdGenError> {
+        self.inner.next_id()
+    }
+
+    fn reserve_next(&self, expected: u64, next: u64) -> Result<(), IdGenError> {
+        self.inner.reserve_next(expected, next)
+    }
+}
+
+impl agent9_store::Store for InjectedReservations {
+    fn read(
+        &self,
+        namespace: agent9_store::Namespace,
+        key: &[u8],
+    ) -> Result<Option<Vec<u8>>, agent9_store::StoreError> {
+        self.inner.read(namespace, key)
+    }
+
+    fn entries(
+        &self,
+        namespace: agent9_store::Namespace,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, agent9_store::StoreError> {
+        self.inner.entries(namespace)
+    }
+
+    fn commit(&self, batch: agent9_store::WriteBatch) -> Result<(), agent9_store::StoreError> {
+        // First batch that reserves the watched key: slip a competing
+        // reservation in ahead of it, as a parallel invocation would.
+        let reserves_watched = batch.operations.iter().any(|operation| {
+            matches!(operation,
+                agent9_store::Operation::PutIfAbsent {
+                    namespace: agent9_store::Namespace::Idempotency,
+                    key,
+                    ..
+                } if *key == self.competing_key
+            )
+        });
+        if reserves_watched
+            && !self
+                .injected
+                .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            self.inner.commit(agent9_store::WriteBatch {
+                operations: vec![agent9_store::Operation::Put {
+                    namespace: agent9_store::Namespace::Idempotency,
+                    key: self.competing_key.clone(),
+                    value: self.competing_record.clone(),
+                }],
+            })?;
+        }
+        self.inner.commit(batch)
+    }
+}
+
 impl IdAllocator for ReservedCommitStore {
     fn next_id(&self) -> Result<u64, IdGenError> {
         self.inner.next_id()
@@ -3825,4 +3936,64 @@ fn request_digest_is_canonical_and_nonempty() {
         digest_a,
         Broker::request_digest(agent9_types::CapabilityId::new(43), "0.1.0", &a).unwrap()
     );
+}
+
+/// The durable idempotency reservation must be a compare-and-set: if a
+/// competing writer claims the key between the broker's in-memory check and
+/// the commit, the durable PutIfAbsent rejects the batch instead of silently
+/// overwriting the other reservation. The invocation must fail safely and
+/// the competing record must survive.
+#[tokio::test]
+async fn durable_idempotency_reservation_is_compare_and_set() {
+    let capability = agent9_types::CapabilityId::new(31);
+    // Key layout: grant id (8 BE) + capability id (8 BE) + "k1".
+    let grant_id = 1u64;
+    let competing_key = {
+        let mut key = grant_id.to_be_bytes().to_vec();
+        key.extend_from_slice(&capability.get().to_be_bytes());
+        key.extend_from_slice(b"k1");
+        key
+    };
+    let (b, store) = InjectedReservations::broker(Duration::from_secs(5), competing_key.clone());
+    let provider = Arc::new(CountingProvider::new(
+        capability,
+        "cas-witness",
+        agent9_types::ApprovalRequirement::Never,
+        agent9_types::IdempotencySemantics::KeyRequired,
+    ));
+    let calls = provider.calls.clone();
+    let target = b.register(provider).unwrap();
+    let g = root_grant(&b, Rights::INVOKE);
+    let cap = ControlPlane::new(&b)
+        .issue_cap(target, g.clone(), TaskId::new(1))
+        .unwrap();
+
+    let args = serde_json::json!({
+        "application": "billing-api",
+        "environment": "staging",
+        "idempotency_key": "k1",
+    });
+    let err = b
+        .invoke(cap.token_bytes(), TaskId::new(1), args)
+        .await
+        .expect_err("a hijacked reservation must not execute");
+    match &err {
+        BrokerError::Event(agent9_event::EventError::Storage(
+            agent9_store::StoreError::RecordExists { namespace, .. },
+        ))
+        | BrokerError::Storage(agent9_store::StoreError::RecordExists { namespace, .. }) => {
+            assert_eq!(*namespace, agent9_store::Namespace::Idempotency);
+        }
+        other => panic!("expected a durable RecordExists failure, got {other:?}"),
+    }
+    // The competing record survived: the broker never clobbered it.
+    assert!(
+        store
+            .read(agent9_store::Namespace::Idempotency, &competing_key)
+            .expect("store reads")
+            .is_some(),
+        "competing reservation must survive the rejected batch"
+    );
+    // The provider never ran.
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
 }

@@ -30,7 +30,7 @@ async fn tools_list_becomes_capabilities() {
         })
         .await
         .unwrap();
-    assert_eq!(tools.len(), 2);
+    assert_eq!(tools.len(), 3);
     let add = tools.iter().find(|t| t.name() == "add").unwrap();
     use agent9_capability::Capability;
     let d = add.descriptor();
@@ -256,6 +256,27 @@ async fn malformed_response_is_not_success() {
     if let Ok(Ok(out)) = result {
         panic!("malformed terminal frame must not be a success: {out:?}");
     }
+}
+
+/// A timeout after the request was dispatched is Unknown, never a definite
+/// Provider failure: the server may still commit the side effect.
+#[tokio::test]
+async fn response_timeout_is_unknown() {
+    // Handshake + list complete; the call is dispatched and then the server
+    // stays silent, so the waiter times out after dispatch.
+    let (conn, tools) = scripted_conn(&["sleep 30".to_string()]).await;
+    conn.set_response_timeout(std::time::Duration::from_millis(200));
+    let add = find_tool(&tools, "add");
+    let err = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        add.invoke(serde_json::json!({"a":1,"b":2}), cx()).await
+    })
+    .await
+    .expect("timeout must fire well inside the witness bound")
+    .expect_err("timeout after dispatch must not succeed");
+    assert!(
+        matches!(err, CallError::Unknown(_)),
+        "post-dispatch timeout must be Unknown, got {err:?}"
+    );
 }
 
 /// EOF after the request was dispatched is Unknown, never a definite failure.
