@@ -80,8 +80,9 @@ one-byte probe), so a runaway producer cannot make the broker buffer an
 unbounded amount. On Unix each child becomes a session leader and
 cancellation, timeout, and drop signal the whole process group by negative pid,
 so background descendants are reaped with the direct child. The validated
-working directory is canonicalized once and never re-resolved, so a swapped
-symlink cannot redirect the command outside the root.
+working directory is canonicalized once and never re-resolved after that; a
+caller swapping the resolved directory before spawn is a residual risk bounded
+by the sandbox root's own permissions, not by path re-resolution.
 
 - Capability tokens are random 256-bit values resolved through the broker's
   private registry. Each capability is bound to a task. Capability mounts

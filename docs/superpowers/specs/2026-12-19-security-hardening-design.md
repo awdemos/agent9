@@ -54,7 +54,7 @@ Argument templates consume exactly the supplied argument count by default. Surpl
 
 Stdout and stderr are read concurrently with incremental bounded readers. Each retains at most its configured cap plus enough information to mark truncation. Excess bytes are drained or the process is terminated without allowing unbounded memory growth.
 
-On Unix, each child receives a new process group. Cancellation, timeout, and future drop terminate the complete group. Working-directory validation binds the validated directory to an open descriptor and uses that descriptor for child execution, preventing pathname replacement from changing the selected directory.
+On Unix, each child receives a new process group. Cancellation, timeout, and future drop terminate the complete group. Working-directory validation canonicalizes the selected directory and passes the canonical path to the child; the path is not re-resolved by the sandbox afterward. A concurrent swap of the canonical directory remains a residual risk bounded by the sandbox root's own write permissions; an open-descriptor pin (openat2/O_PATH plus `fchdir`) is future hardening, not current behavior.
 
 Kill, wait, and post-spawn I/O failures produce `CallError::Unknown` when the command may have executed. Tests use real descendants and output floods as witnesses.
 

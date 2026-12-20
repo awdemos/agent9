@@ -580,7 +580,9 @@ Current provider implementations include:
    child becomes a session leader and cancellation, timeout, and drop signal the
    whole process group, so background descendants are reaped with the direct
    child. The validated working directory is canonicalized once and never
-   re-resolved.
+   re-resolved; a concurrent swap of the canonical directory remains a
+   residual risk bounded by the root's write permissions (open-descriptor
+   pin is future hardening).
 
 3. **Remote provider**
    The `agent9-remote` crate speaks an authenticated protocol v2: broker
