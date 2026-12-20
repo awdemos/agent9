@@ -26,7 +26,8 @@ async fn serve(
     provider: Arc<dyn agent9_capability::Capability>,
     kill: bool,
 ) -> std::net::SocketAddr {
-    let server = RemoteServer::new(provider).with_kill_after_commit(kill);
+    let server =
+        RemoteServer::with_credentials(provider, CREDS.clone()).with_kill_after_commit(kill);
     server
         .serve("127.0.0.1:0".parse().unwrap())
         .await
@@ -39,7 +40,7 @@ async fn serve(
 #[tokio::test]
 async fn remote_invoke_through_broker() {
     let addr = serve(deploy(agent9_types::CapabilityId::new(7)), false).await;
-    let remote = RemoteCapability::connect(addr).await.unwrap();
+    let remote = RemoteCapability::connect(addr, &CREDS).await.unwrap();
 
     let events = EventLog::new();
     let broker = Arc::new(Broker::new(events.clone(), ArtifactStore::new()));
@@ -100,7 +101,7 @@ async fn remote_invoke_through_broker() {
 #[tokio::test]
 async fn crash_after_commit_is_unknown_and_reconciles() {
     let addr = serve(deploy(agent9_types::CapabilityId::new(8)), true).await;
-    let remote = RemoteCapability::connect(addr).await.unwrap();
+    let remote = RemoteCapability::connect(addr, &CREDS).await.unwrap();
     let events = EventLog::new();
     let broker = Arc::new(Broker::new(events.clone(), ArtifactStore::new()));
     let target = broker.register(remote).unwrap();
@@ -145,7 +146,7 @@ async fn crash_after_commit_is_unknown_and_reconciles() {
     ));
 
     // Reconciliation: the server did commit.
-    let outcome = reconcile(addr, "crash-1").await.unwrap();
+    let outcome = reconcile(addr, &CREDS, "crash-1").await.unwrap();
     assert!(outcome.is_some(), "committed outcome must be recoverable");
     assert_eq!(outcome.unwrap()["deployed"], "billing-api");
 }
@@ -199,7 +200,7 @@ async fn remote_progress_streams() {
         false,
     )
     .await;
-    let remote = RemoteCapability::connect(addr).await.unwrap();
+    let remote = RemoteCapability::connect(addr, &CREDS).await.unwrap();
     let events = EventLog::new();
     let broker = Arc::new(Broker::new(events.clone(), ArtifactStore::new()));
     let target = broker.register(remote).unwrap();
@@ -221,4 +222,583 @@ async fn remote_progress_streams() {
         .filter(|e| matches!(e.event, agent9_event::Event::InvocationProgress { .. }))
         .count();
     assert_eq!(notes, 3, "progress notes must reach the event log");
+}
+
+// ---------------------------------------------------------------------------
+// Task 5: authenticated protocol v2 regressions
+// ---------------------------------------------------------------------------
+
+use agent9_capability::{CallContext, Capability};
+use agent9_remote::RemoteCredentials;
+use agent9_types::{ApprovalRequirement, CapabilityId, EffectSpec, IdempotencySemantics};
+use async_trait::async_trait;
+use serde_json::Value;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+const CREDS: RemoteCredentials = RemoteCredentials {
+    identity: "test-identity",
+    key: "0123456789abcdef",
+};
+
+fn descriptor(id: u64) -> Arc<agent9_types::Descriptor> {
+    Arc::new(agent9_types::Descriptor {
+        id: CapabilityId::new(id),
+        version: "0.1.0".into(),
+        input_schema: serde_json::from_value(serde_json::json!({"type": "object"})).unwrap(),
+        output_schema: serde_json::from_value(serde_json::json!({"type": "object"})).unwrap(),
+        effects: EffectSpec::default(),
+        approval: ApprovalRequirement::Never,
+        idempotency: IdempotencySemantics::None,
+        declared_cost: Money::ZERO,
+    })
+}
+
+/// Honest provider reporting a nonzero actual cost and an artifact.
+struct CostlyProvider {
+    desc: Arc<agent9_types::Descriptor>,
+    store: Arc<ArtifactStore>,
+    calls: AtomicUsize,
+}
+#[async_trait]
+impl Capability for CostlyProvider {
+    fn descriptor(&self) -> Arc<agent9_types::Descriptor> {
+        self.desc.clone()
+    }
+    async fn invoke(
+        &self,
+        _args: Value,
+        cx: CallContext,
+    ) -> Result<agent9_capability::Output, CallError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let id = cx.artifacts.put(b"payload-bytes".to_vec())?;
+        Ok(agent9_capability::Output {
+            value: serde_json::json!({"done": true}),
+            artifacts: vec![id],
+            cost: Money::from_dollars(2),
+        })
+    }
+}
+
+/// Provider whose invocation future stays pending until cancellation fires.
+struct HangingProvider {
+    desc: Arc<agent9_types::Descriptor>,
+    started: Arc<tokio::sync::Notify>,
+    cancelled: Arc<AtomicUsize>,
+}
+#[async_trait]
+impl Capability for HangingProvider {
+    fn descriptor(&self) -> Arc<agent9_types::Descriptor> {
+        self.desc.clone()
+    }
+    async fn invoke(
+        &self,
+        _args: Value,
+        cx: CallContext,
+    ) -> Result<agent9_capability::Output, CallError> {
+        self.started.notify_waiters();
+        tokio::select! {
+            _ = cx.cancellation.cancelled() => {
+                self.cancelled.fetch_add(1, Ordering::SeqCst);
+                Err(CallError::Cancelled)
+            }
+            _ = std::future::pending::<()>() => unreachable!(),
+        }
+    }
+}
+
+/// Minimal provider for handshake/framing tests; never actually invoked.
+struct NoopProvider {
+    desc: Arc<agent9_types::Descriptor>,
+}
+#[async_trait]
+impl Capability for NoopProvider {
+    fn descriptor(&self) -> Arc<agent9_types::Descriptor> {
+        self.desc.clone()
+    }
+    async fn invoke(
+        &self,
+        _args: Value,
+        _cx: CallContext,
+    ) -> Result<agent9_capability::Output, CallError> {
+        Err(CallError::Provider("noop".into()))
+    }
+}
+
+async fn serve_auth(
+    provider: Arc<dyn Capability>,
+    creds: &RemoteCredentials,
+) -> std::net::SocketAddr {
+    let mut map = std::collections::HashMap::new();
+    map.insert(creds.identity.to_string(), creds.key.to_string());
+    RemoteServer::with_credentials_map(provider, map)
+        .serve("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap()
+        .addr()
+}
+
+async fn raw_connect(addr: std::net::SocketAddr) -> tokio::net::TcpStream {
+    tokio::net::TcpStream::connect(addr).await.unwrap()
+}
+
+async fn send_raw(stream: &mut tokio::net::TcpStream, msg: &serde_json::Value) {
+    let buf = serde_json::to_vec(msg).unwrap();
+    stream
+        .write_all(&(buf.len() as u32).to_be_bytes())
+        .await
+        .unwrap();
+    stream.write_all(&buf).await.unwrap();
+}
+
+async fn read_raw(stream: &mut tokio::net::TcpStream) -> Option<serde_json::Value> {
+    let mut len = [0u8; 4];
+    if stream.read_exact(&mut len).await.is_err() {
+        return None;
+    }
+    let mut buf = vec![0u8; u32::from_be_bytes(len) as usize];
+    if stream.read_exact(&mut buf).await.is_err() {
+        return None;
+    }
+    serde_json::from_slice(&buf).ok()
+}
+
+/// A raw, unauthenticated peer must not be able to describe, invoke, or
+/// reconcile: no provider call, no outcome disclosure.
+#[tokio::test]
+async fn unauthenticated_invoke_and_reconcile_are_rejected() {
+    let provider = Arc::new(CostlyProvider {
+        desc: descriptor(21),
+        store: ArtifactStore::new(),
+        calls: AtomicUsize::new(0),
+    });
+    let addr = serve_auth(provider.clone(), &CREDS).await;
+    let mut peer = raw_connect(addr).await;
+    send_raw(&mut peer, &serde_json::json!({"op": "describe"})).await;
+    let reply = tokio::time::timeout(std::time::Duration::from_millis(250), read_raw(&mut peer))
+        .await
+        .expect("server must answer, but only with a protocol error")
+        .expect("frame");
+    assert_eq!(
+        reply["op"], "err",
+        "unauthenticated describe must be rejected, not served"
+    );
+    send_raw(
+        &mut peer,
+        &serde_json::json!({"op": "invoke", "invocation": 1, "args": {}}),
+    )
+    .await;
+    let reply = tokio::time::timeout(std::time::Duration::from_millis(250), read_raw(&mut peer))
+        .await
+        .expect("server must answer, but only with a protocol error")
+        .expect("frame");
+    assert_eq!(reply["op"], "err", "must reject with a protocol error");
+    drop(peer);
+
+    let mut peer = raw_connect(addr).await;
+    send_raw(
+        &mut peer,
+        &serde_json::json!({"op": "reconcile", "key": "anything"}),
+    )
+    .await;
+    let reply = tokio::time::timeout(std::time::Duration::from_millis(250), read_raw(&mut peer))
+        .await
+        .expect("server must answer, but only with a protocol error")
+        .expect("frame");
+    assert_eq!(
+        reply["op"], "err",
+        "unauthenticated reconcile must be rejected, not served"
+    );
+    assert_eq!(
+        provider.calls.load(Ordering::SeqCst),
+        0,
+        "provider must never run for an unauthenticated peer"
+    );
+}
+
+/// A peer-controlled frame length must be rejected before allocation, not
+/// trusted as a u32 byte count.
+#[tokio::test]
+async fn oversized_frame_is_rejected_before_allocation() {
+    let addr = serve_auth(
+        Arc::new(NoopProvider {
+            desc: descriptor(22),
+        }),
+        &CREDS,
+    )
+    .await;
+    let mut peer = raw_connect(addr).await;
+    // 4 GiB request with no body behind it.
+    peer.write_all(&[0xff, 0xff, 0xff, 0xff]).await.unwrap();
+    let reply = tokio::time::timeout(std::time::Duration::from_millis(500), read_raw(&mut peer))
+        .await
+        .expect("server must reject without allocating 4 GiB")
+        .expect("the server must answer, not just hang");
+    assert_eq!(reply["op"], "err");
+}
+
+/// Wrong credentials must be rejected before any operation is served.
+#[tokio::test]
+async fn wrong_key_is_rejected_at_hello() {
+    let addr = serve_auth(
+        Arc::new(NoopProvider {
+            desc: descriptor(23),
+        }),
+        &CREDS,
+    )
+    .await;
+    let mut peer = raw_connect(addr).await;
+    let bad = RemoteCredentials {
+        identity: CREDS.identity,
+        key: "ffffffffffffffff",
+    };
+    // A wrong key must be refused at the handshake, before any op is served.
+    let mut client_nonce = [0u8; 32];
+    use rand::Rng;
+    rand::rng().fill_bytes(&mut client_nonce);
+    send_raw(
+        &mut peer,
+        &serde_json::json!({
+            "op": "hello",
+            "version": 2,
+            "identity": bad.identity,
+            "client_nonce": hex(client_nonce),
+            "client_proof": client_keyed_proof(&bad, &client_nonce),
+        }),
+    )
+    .await;
+    let reply = read_raw(&mut peer).await.expect("hello must be answered");
+    assert_eq!(reply["op"], "err", "wrong key must be rejected: {reply}");
+    drop(peer);
+
+    // An unauthenticated op on a fresh connection is refused, not served.
+    let mut peer = raw_connect(addr).await;
+    send_raw(&mut peer, &serde_json::json!({"op": "describe"})).await;
+    let reply = read_raw(&mut peer).await.expect("must be answered");
+    assert_eq!(
+        reply["op"], "err",
+        "unauthenticated describe refused: {reply}"
+    );
+}
+
+/// Complete the hello handshake with a client key; returns the server nonce.
+async fn hello(stream: &mut tokio::net::TcpStream, creds: &RemoteCredentials) -> [u8; 32] {
+    use rand::Rng;
+    let mut client_nonce = [0u8; 32];
+    rand::rng().fill_bytes(&mut client_nonce);
+    let hello = serde_json::json!({
+        "op": "hello",
+        "version": 2,
+        "identity": creds.identity,
+        "client_nonce": hex(client_nonce),
+        "client_proof": client_keyed_proof(creds, &client_nonce),
+    });
+    send_raw(stream, &hello).await;
+    let reply = tokio::time::timeout(std::time::Duration::from_millis(500), read_raw(stream))
+        .await
+        .expect("hello reply")
+        .expect("hello reply frame");
+    assert_eq!(reply["op"], "hello_ok", "hello must be accepted: {reply}");
+    hex32(reply["server_nonce"].as_str().unwrap())
+}
+
+/// Mirror of the client's keyed-hash proof over (identity, client_nonce).
+fn client_keyed_proof(creds: &RemoteCredentials, client_nonce: &[u8; 32]) -> String {
+    let mut key_bytes = [0u8; 32];
+    let k = creds.key.as_bytes();
+    key_bytes[..k.len().min(32)].copy_from_slice(&k[..k.len().min(32)]);
+    let mut t = Vec::with_capacity(64 + 32);
+    t.extend_from_slice(creds.identity.as_bytes());
+    t.extend_from_slice(client_nonce);
+    blake3::keyed_hash(&key_bytes, &t).to_hex().to_string()
+}
+
+fn hex(bytes: [u8; 32]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn hex32(s: &str) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).unwrap();
+    }
+    out
+}
+
+/// Reconciliation must be scoped to the authenticated identity: one identity
+/// cannot read another's keyed outcome, and keys from different identities do
+/// not collide.
+#[tokio::test]
+async fn reconciliation_is_identity_scoped() {
+    let provider = Arc::new(CostlyProvider {
+        desc: descriptor(24),
+        store: ArtifactStore::new(),
+        calls: AtomicUsize::new(0),
+    });
+    let other = RemoteCredentials {
+        identity: "other-identity",
+        key: "fedcba9876543210",
+    };
+    // Server accepts both identities so the test can exercise cross-identity
+    // isolation of outcome records.
+    let mut creds_map = std::collections::HashMap::new();
+    creds_map.insert(CREDS.identity.to_string(), CREDS.key.to_string());
+    creds_map.insert(other.identity.to_string(), other.key.to_string());
+    let addr = RemoteServer::with_credentials_map(provider.clone(), creds_map)
+        .serve("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap()
+        .addr();
+    // Identity A commits a keyed call through the wire client.
+    let mut a = raw_connect(addr).await;
+    hello(&mut a, &CREDS).await;
+    let args = serde_json::json!({});
+    let digest = blake3::hash(&serde_json::to_vec(&args).unwrap())
+        .to_hex()
+        .to_string();
+    send_raw(
+        &mut a,
+        &serde_json::json!({
+            "op": "invoke", "invocation": 1, "args": args,
+            "idempotency_key": "shared-key",
+            "request_digest": digest,
+        }),
+    )
+    .await;
+    let res = read_raw(&mut a).await.expect("result");
+    assert_eq!(res["op"], "result");
+    assert_eq!(res["ok"], true);
+
+    // Identity B uses the same key; it must not read A's outcome, and its own
+    // invocation must not be silently satisfied by A's record.
+    let mut b = raw_connect(addr).await;
+    hello(&mut b, &other).await;
+    send_raw(
+        &mut b,
+        &serde_json::json!({"op": "reconcile", "key": "shared-key"}),
+    )
+    .await;
+    let rec = read_raw(&mut b).await.expect("reconcile reply");
+    assert!(
+        rec["op"] == "err" || rec["outcome"].is_null(),
+        "identity B must not see identity A's outcome: {rec}"
+    );
+    // And a duplicate key from the same identity cannot overwrite the outcome.
+    let mut a2 = raw_connect(addr).await;
+    hello(&mut a2, &CREDS).await;
+    let args2 = serde_json::json!({});
+    let digest2 = blake3::hash(&serde_json::to_vec(&args2).unwrap())
+        .to_hex()
+        .to_string();
+    send_raw(
+        &mut a2,
+        &serde_json::json!({
+            "op": "invoke", "invocation": 2, "args": args2,
+            "idempotency_key": "shared-key",
+            "request_digest": digest2,
+        }),
+    )
+    .await;
+    let dup = read_raw(&mut a2).await.expect("dup reply");
+    assert_eq!(
+        dup["op"], "err",
+        "a duplicate key for the same identity must be refused: {dup}"
+    );
+    assert_eq!(
+        provider.calls.load(Ordering::SeqCst),
+        1,
+        "the duplicate must not re-run the provider"
+    );
+}
+
+/// Costs, structured errors, and artifacts must survive the wire.
+#[tokio::test]
+async fn remote_preserves_cost_errors_and_artifacts() {
+    let store = ArtifactStore::new();
+    let provider = Arc::new(CostlyProvider {
+        desc: descriptor(25),
+        store: store.clone(),
+        calls: AtomicUsize::new(0),
+    });
+    let addr = serve_auth(provider, &CREDS).await;
+    let remote = RemoteCapability::connect(addr, &CREDS).await.unwrap();
+    let mut cx = CallContext {
+        task_id: TaskId::new(1),
+        invocation_id: agent9_types::InvocationId::new(1),
+        deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(5),
+        cancellation: tokio_util::sync::CancellationToken::new(),
+        artifacts: agent9_capability::ScopedArtifactWriter::new(
+            store.clone(),
+            agent9_types::InvocationId::new(1),
+        ),
+        progress: tokio::sync::mpsc::unbounded_channel().0,
+    };
+    let out = remote
+        .invoke(serde_json::json!({}), cx.clone())
+        .await
+        .unwrap();
+    assert_eq!(out.value["done"], true);
+    assert_eq!(out.cost, Money::from_dollars(2), "actual cost must survive");
+    assert_eq!(out.artifacts.len(), 1, "artifact ref must survive");
+    let bytes = store.get(out.artifacts[0]).expect("artifact bytes");
+    assert_eq!(bytes, b"payload-bytes");
+    let _ = cx;
+}
+
+/// Every CallError variant round-trips with its variant intact.
+#[tokio::test]
+async fn structured_errors_round_trip() {
+    struct ErrProvider {
+        desc: Arc<agent9_types::Descriptor>,
+        err: CallError,
+    }
+    #[async_trait]
+    impl Capability for ErrProvider {
+        fn descriptor(&self) -> Arc<agent9_types::Descriptor> {
+            self.desc.clone()
+        }
+        async fn invoke(
+            &self,
+            _args: Value,
+            _cx: CallContext,
+        ) -> Result<agent9_capability::Output, CallError> {
+            Err(self.err.clone())
+        }
+    }
+    let cases = vec![
+        CallError::Deadline,
+        CallError::Cancelled,
+        CallError::Budget,
+        CallError::Provider("boom".into()),
+        CallError::Unknown("maybe committed".into()),
+        CallError::Validation("bad args".into()),
+    ];
+    for err in cases {
+        let addr = serve_auth(
+            Arc::new(ErrProvider {
+                desc: descriptor(26),
+                err: err.clone(),
+            }),
+            &CREDS,
+        )
+        .await;
+        let remote = RemoteCapability::connect(addr, &CREDS).await.unwrap();
+        let got = remote
+            .invoke(
+                serde_json::json!({}),
+                CallContext {
+                    task_id: TaskId::new(1),
+                    invocation_id: agent9_types::InvocationId::new(1),
+                    deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(5),
+                    cancellation: tokio_util::sync::CancellationToken::new(),
+                    artifacts: agent9_capability::ScopedArtifactWriter::new(
+                        ArtifactStore::new(),
+                        agent9_types::InvocationId::new(1),
+                    ),
+                    progress: tokio::sync::mpsc::unbounded_channel().0,
+                },
+            )
+            .await
+            .expect_err("must fail");
+        match (&err, &got) {
+            (CallError::Unknown(_), CallError::Unknown(_)) => {}
+            (a, b) => assert_eq!(
+                std::mem::discriminant(a),
+                std::mem::discriminant(b),
+                "variant lost: sent {a:?}, got {b:?}"
+            ),
+        }
+    }
+}
+
+/// A client cancel must reach the provider and stop it.
+#[tokio::test]
+async fn remote_cancel_reaches_provider() {
+    let started = Arc::new(tokio::sync::Notify::new());
+    let cancelled = Arc::new(AtomicUsize::new(0));
+    let addr = serve_auth(
+        Arc::new(HangingProvider {
+            desc: descriptor(27),
+            started: started.clone(),
+            cancelled: cancelled.clone(),
+        }),
+        &CREDS,
+    )
+    .await;
+    let remote = RemoteCapability::connect(addr, &CREDS).await.unwrap();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let cx = CallContext {
+        task_id: TaskId::new(1),
+        invocation_id: agent9_types::InvocationId::new(1),
+        deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(30),
+        cancellation: cancel.clone(),
+        artifacts: agent9_capability::ScopedArtifactWriter::new(
+            ArtifactStore::new(),
+            agent9_types::InvocationId::new(1),
+        ),
+        progress: tokio::sync::mpsc::unbounded_channel().0,
+    };
+    let handle = tokio::spawn(async move { remote.invoke(serde_json::json!({}), cx).await });
+    started.notified().await;
+    cancel.cancel();
+    let got = tokio::time::timeout(std::time::Duration::from_secs(5), handle)
+        .await
+        .expect("client must observe cancellation")
+        .unwrap()
+        .expect_err("cancelled call must fail");
+    assert!(matches!(got, CallError::Cancelled), "{got:?}");
+    // The server saw the cancel and released the provider task.
+    for _ in 0..50 {
+        if cancelled.load(Ordering::SeqCst) > 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(
+        cancelled.load(Ordering::SeqCst) > 0,
+        "provider task must be cancelled"
+    );
+}
+
+/// Dropping the connection must cancel the server-side invocation instead of
+/// leaving a detached task running forever.
+#[tokio::test]
+async fn disconnect_cancels_server_invocation() {
+    let started = Arc::new(tokio::sync::Notify::new());
+    let cancelled = Arc::new(AtomicUsize::new(0));
+    let addr = serve_auth(
+        Arc::new(HangingProvider {
+            desc: descriptor(28),
+            started: started.clone(),
+            cancelled: cancelled.clone(),
+        }),
+        &CREDS,
+    )
+    .await;
+    let mut peer = raw_connect(addr).await;
+    hello(&mut peer, &CREDS).await;
+    let args = serde_json::json!({});
+    let digest = blake3::hash(&serde_json::to_vec(&args).unwrap())
+        .to_hex()
+        .to_string();
+    send_raw(
+        &mut peer,
+        &serde_json::json!({
+            "op": "invoke", "invocation": 1, "args": args,
+            "request_digest": digest,
+        }),
+    )
+    .await;
+    started.notified().await;
+    drop(peer);
+    for _ in 0..50 {
+        if cancelled.load(Ordering::SeqCst) > 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(
+        cancelled.load(Ordering::SeqCst) > 0,
+        "disconnect must cancel the in-flight invocation"
+    );
 }
