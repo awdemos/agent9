@@ -571,13 +571,38 @@ Current provider implementations include:
    The `agent9-provider` crate contains test and demo providers.
 
 2. **Native provider with sandboxing**
-   The `agent9-sandbox` crate executes scoped child processes with scrubbed environments, working-directory containment, cancellation, and timeout handling.
+   The `agent9-sandbox` crate executes scoped child processes with scrubbed
+   environments and working-directory containment. Argument templates consume
+   exactly the supplied argument count, surplus arguments are rejected before
+   spawn, and a cancellation present at entry prevents spawn. Stdout and stderr
+   are read concurrently by bounded readers capped at the configured limit, so a
+   runaway producer cannot make the broker buffer unbounded data. On Unix each
+   child becomes a session leader and cancellation, timeout, and drop signal the
+   whole process group, so background descendants are reaped with the direct
+   child. The validated working directory is canonicalized once and never
+   re-resolved.
 
 3. **Remote provider**
-   The `agent9-remote` crate provides streaming, cancellation, crash-after-commit `Unknown` outcomes, and reconciliation.
+   The `agent9-remote` crate speaks an authenticated protocol v2: broker
+   identities with pre-shared keys, a nonce-based keyed-BLAKE3 handshake, and
+   rejection of any operation before authentication. Protocol limits are
+   enforced before allocation and outbound lengths use checked conversion.
+   Reconciliation outcomes are namespaced by authenticated identity and bound to
+   a key, invocation, and request digest. Wire results carry structured
+   `CallError`, actual cost, and digest-verified artifact payloads. Connection
+   closure cancels outstanding calls, and provider completion finalizes
+   independently of progress forwarding.
 
 4. **MCP provider**
-   The `agent9-mcp` crate presents MCP server tools as capabilities while the broker owns grants, approval, budgets, provenance, and revocation. MCP credentials stay inside the provider boundary. Presenting MCP resources as namespace resources remains future work.
+   The `agent9-mcp` crate presents MCP server tools as capabilities while the
+   broker owns grants, approval, budgets, provenance, and revocation. MCP
+   credentials stay inside the provider boundary. Incoming `method` messages are
+   never treated as responses; a terminal frame must carry exactly one of
+   `result` or `error`, and response lines are size bounded while reading.
+   Dropping the last connection handle reaps the child. A definitive tool error
+   is a provider failure; EOF, timeout, or a malformed terminal frame after
+   dispatch is `CallError::Unknown`. Presenting MCP resources as namespace
+   resources remains future work.
 
 A future **WASM provider** can support portable, resource-limited tools with explicitly supplied host functions.
 

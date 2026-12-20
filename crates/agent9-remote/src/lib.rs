@@ -623,7 +623,7 @@ impl RemoteServer {
                     let server_nonce = random_nonce();
                     let server_proof_value =
                         server_proof(&identity, &key, &client_nonce_bytes, &server_nonce);
-                    let _ = write_frame(
+                    write_frame(
                         &mut *writer.lock().await,
                         &serde_json::to_value(ServerMsg::HelloOk {
                             server_nonce: to_hex(&server_nonce),
@@ -930,7 +930,7 @@ impl RemoteCapability {
         creds: &RemoteCredentials,
     ) -> Result<Arc<dyn Capability>, RemoteError> {
         let mut stream = TcpStream::connect(addr).await?;
-        let _ = handshake(&mut stream, creds).await?;
+        handshake(&mut stream, creds).await?;
         write_frame(&mut stream, &serde_json::json!({"op": "describe"})).await?;
         let msg = read_frame(&mut stream).await?;
         let descriptor = match serde_json::from_value::<ServerMsg>(msg)? {

@@ -99,16 +99,25 @@ impl McpConnection {
             .stdout
             .take()
             .ok_or(McpError::Protocol("no stdout".into()))?;
-        Self::from_parts(child, stdin, stdout).await
+        Self::new_with_pipes(child, stdin, stdout).await
     }
 
     /// Build a connection from already-spawned child + pipes, run the
     /// `initialize` handshake, and start the bounded reader loop. Shared by
     /// `spawn` and the test seam. Public only under `test-util`: production
     /// code must go through `spawn`, which owns the process lifecycle.
-    #[cfg_attr(feature = "test-util", doc = "")]
     #[cfg(feature = "test-util")]
+    #[doc(hidden)]
     pub async fn from_parts(
+        child: Child,
+        stdin: ChildStdin,
+        stdout: impl AsyncRead + Send + Unpin + 'static,
+    ) -> Result<Arc<McpConnection>, McpError> {
+        Self::new_with_pipes(child, stdin, stdout).await
+    }
+
+    /// Internal construction shared by `spawn` and the `test-util` seam.
+    async fn new_with_pipes(
         child: Child,
         stdin: ChildStdin,
         stdout: impl AsyncRead + Send + Unpin + 'static,

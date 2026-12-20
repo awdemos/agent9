@@ -25,12 +25,63 @@ separate, unforgeable capability grant.**
 
 ## Implemented runtime boundaries
 
-Slices 1-8 of DESIGN.md section 10, secure delegation hardening, and durable
-process-crash recovery are implemented. Remote providers with reconciliation,
-native sandboxed providers, and MCP interoperability are also included.
-Transport tests live in `crates/agent9-remote/tests/remote.rs`, sandbox tests in
+Slices 1-8 of DESIGN.md section 10, secure delegation hardening, durable
+process-crash recovery, and the 2026-12-19 security-hardening milestone are
+implemented. Remote providers with reconciliation, native sandboxed providers,
+and MCP interoperability are also included. Transport tests live in
+`crates/agent9-remote/tests/remote.rs`, sandbox tests in
 `crates/agent9-sandbox/tests/sandbox.rs`, and MCP tests in
 `crates/agent9-mcp/tests/mcp.rs`.
+
+The standard test command includes the crash-recovery suite:
+
+```sh
+CARGO_TARGET_DIR="$PWD/target" forge test --workspace --all-features
+```
+
+### Hardened remote provider (protocol v2)
+
+`agent9-remote` speaks an authenticated protocol v2. `RemoteServer` is
+configured with a set of broker identities, each with a 32-byte pre-shared key,
+and `RemoteCapability::connect` requires matching credentials. The handshake
+exchanges random client and server nonces and keyed BLAKE3 proofs bound to the
+protocol version, both identities, and both nonces; any operation before a
+successful handshake is rejected. Authentication proves broker identity but
+does not encrypt traffic, so untrusted networks still need a protected
+transport. Protocol limits (maximum frame size, active invocations, and
+progress bytes) are enforced before allocation, oversized frames are refused
+before buffering, and outbound lengths use checked conversion. Reconciliation
+outcomes are namespaced by authenticated identity and bound to a key,
+invocation, and request digest; conflicting reuse fails and identical retries
+replay the original outcome. Wire results carry structured `CallError`, actual
+cost, and artifact payloads with digests, which the client verifies and writes
+through the invocation-scoped artifact writer.
+
+### Hardened MCP adapter
+
+Incoming MCP messages carrying a `method` are requests or notifications, never
+responses. A response must be JSON-RPC 2.0, match a pending id, and contain
+exactly one of `result` or `error`; a malformed terminal frame resolves the
+request with a protocol error, never null success. Response lines are size
+bounded while reading. Pending waiters are removed on write failure, timeout,
+receiver loss, and cancellation. The reader owns only independent pending state
+and a shutdown signal, so dropping the last public handle wakes the reader and
+reaps the child process. A definitive tool or JSON-RPC error is a provider
+failure; EOF, timeout, or a malformed terminal frame after dispatch is
+`CallError::Unknown`, because a side effect may have committed.
+
+### Hardened native sandbox
+
+Argument templates consume exactly the supplied argument count; surplus
+arguments are a validation error before spawn, and a cancellation present at
+entry prevents spawn entirely. Stdout and stderr are read concurrently by
+bounded readers that retain at most the configured cap (plus a trimmed
+one-byte probe), so a runaway producer cannot make the broker buffer an
+unbounded amount. On Unix each child becomes a session leader and
+cancellation, timeout, and drop signal the whole process group by negative pid,
+so background descendants are reaped with the direct child. The validated
+working directory is canonicalized once and never re-resolved, so a swapped
+symlink cannot redirect the command outside the root.
 
 - Capability tokens are random 256-bit values resolved through the broker's
   private registry. Each capability is bound to a task. Capability mounts
@@ -167,6 +218,10 @@ prints the validity of the event hash chain.
 
 ```sh
 forge build --workspace
-forge test --workspace
+forge test --workspace --all-features
 forge run -p agent9d
 ```
+
+`--all-features` is required for the standard test run: it enables the
+`test-util` crash-recovery suite and the gated fault-injection seams used by the
+regression witnesses. Production builds do not enable it.
