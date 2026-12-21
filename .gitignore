@@ -5,3 +5,5 @@ Cargo.lock
 *.log
 reports/
 kimi-export-session_*.md
+.venv/
+ci/dist/
