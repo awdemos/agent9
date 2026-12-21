@@ -355,7 +355,7 @@ impl DerivationFixture {
         let parent = control
             .issue_grant(
                 PrincipalId::new(1),
-                Rights::INVOKE | Rights::DELEGATE,
+                Rights::INVOKE | Rights::DELEGATE | Rights::MOUNT,
                 limits(2),
             )
             .unwrap();

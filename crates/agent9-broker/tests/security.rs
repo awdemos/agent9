@@ -1141,7 +1141,7 @@ async fn derivation_rejects_unregistered_parent_capability() {
     ));
     let calls = provider.calls.clone();
     let target = b.register(provider).unwrap();
-    let parent = root_grant(&b, Rights::INVOKE | Rights::DELEGATE);
+    let parent = root_grant(&b, Rights::INVOKE | Rights::DELEGATE | Rights::MOUNT);
     let unregistered = Cap::new(target, parent, TaskId::new(1));
     let token = *unregistered.token_bytes();
 
@@ -3366,7 +3366,7 @@ async fn child_token_rejects_parent_task() {
     ));
     let calls = provider.calls.clone();
     let target = b.register(provider).unwrap();
-    let parent = root_grant(&b, Rights::INVOKE | Rights::DELEGATE);
+    let parent = root_grant(&b, Rights::INVOKE | Rights::DELEGATE | Rights::MOUNT);
     let path = AgentPath::parse("/task/tools/editor").unwrap();
     let parent_ns = NamespaceBuilder::new(TaskId::new(1), None)
         .mount_capability(
@@ -4127,4 +4127,47 @@ async fn settlement_is_clamped_to_remaining_budget() {
     assert!(matches!(err, BrokerError::Denied(_)), "unexpected error: {err}");
     assert_eq!(err.to_string(), "denied: cost budget exhausted");
     assert_eq!(grant.cost_spent(), Money::from_dollars(2));
+}
+
+/// Deriving a child namespace is an authority transfer: the parent grant must
+/// hold MOUNT, not merely DELEGATE. A DELEGATE-only parent is refused before
+/// any child grant is issued. (assurance: MOUNT enforcement)
+#[test]
+fn derivation_requires_mount_right() {
+    let b = broker();
+    let cp = ControlPlane::new(&b);
+    let target = b.register(echo(b.ids().capability().unwrap())).unwrap();
+    // DELEGATE but deliberately no MOUNT.
+    let parent = root_grant(&b, Rights::INVOKE | Rights::DELEGATE);
+    let path = AgentPath::parse("/task/tools/editor").unwrap();
+    let parent_ns = NamespaceBuilder::new(TaskId::new(1), None)
+        .mount_capability(
+            path.as_str(),
+            cp.issue_cap(target, parent, TaskId::new(1)).unwrap(),
+        )
+        .unwrap()
+        .build();
+    let err = cp
+        .derive_namespace(
+            &parent_ns,
+            TaskId::new(2),
+            &[selected(path.as_str(), Rights::INVOKE)],
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, DeriveNamespaceError::MissingMountRight),
+        "expected MissingMountRight, got {err:?}"
+    );
+
+    // With MOUNT the same derivation succeeds.
+    let mounted = root_grant(&b, Rights::INVOKE | Rights::DELEGATE | Rights::MOUNT);
+    let parent_ns = NamespaceBuilder::new(TaskId::new(1), None)
+        .mount_capability(
+            path.as_str(),
+            cp.issue_cap(target, mounted, TaskId::new(1)).unwrap(),
+        )
+        .unwrap()
+        .build();
+    cp.derive_namespace(&parent_ns, TaskId::new(2), &[selected(path.as_str(), Rights::INVOKE)])
+        .unwrap();
 }
