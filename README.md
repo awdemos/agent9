@@ -8,10 +8,10 @@ separate, unforgeable capability grant.**
 
 A terminal recording of the `agent9d` demo run (amber phosphor CRT style,
 generated from the real demo output). Full 62-second version:
-[agent9_demo.mp4](docs/assets/agent9_demo.mp4).
+[release v0.1.0](https://github.com/awdemos/agent9/releases/tag/v0.1.0).
 
 <p align="center">
-  <img src="docs/assets/agent9_demo_preview.gif" alt="agent9 demo" width="720">
+  <img src="docs/assets/agent9_demo_preview.gif" alt="agent9 demo" width="640">
 </p>
 
 ## Crates
