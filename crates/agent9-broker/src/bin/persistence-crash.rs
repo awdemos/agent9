@@ -101,7 +101,7 @@ async fn main() {
         .issue_grant(
             PrincipalId::new(1),
             if deriving {
-                Rights::INVOKE | Rights::DELEGATE
+                Rights::INVOKE | Rights::DELEGATE | Rights::MOUNT
             } else {
                 Rights::INVOKE
             },

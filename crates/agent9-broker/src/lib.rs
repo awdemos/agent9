@@ -1644,6 +1644,8 @@ pub enum DeriveNamespaceError {
     MissingMount(agent9_types::AgentPath),
     #[error("parent capability is not registered with this broker: {0}")]
     UnregisteredCapability(agent9_types::AgentPath),
+    #[error("parent grant lacks MOUNT right")]
+    MissingMountRight,
     #[error(transparent)]
     Attenuation(#[from] agent9_grant::AttenuationError),
     #[error(transparent)]
@@ -1875,6 +1877,22 @@ impl<'a> ControlPlane<'a> {
                 let mut capabilities = Vec::new();
                 let mut events = Vec::new();
                 let mut batch = WriteBatch::new();
+                // Mounting into a child namespace is an authority transfer:
+                // the parent grant must hold MOUNT, not merely DELEGATE.
+                // Resolution is checked first so a missing path still reports
+                // MissingMount rather than the right check.
+                for selected in mounts {
+                    match parent.resolve(&selected.path) {
+                        Some(agent9_namespace::Mount::Capability(cap))
+                            if cap.grant().rights().contains(agent9_types::Rights::MOUNT) => {}
+                        Some(agent9_namespace::Mount::Resource { grant, .. })
+                            if grant.rights().contains(agent9_types::Rights::MOUNT) => {}
+                        Some(_) => return Err(DeriveNamespaceError::MissingMountRight),
+                        None => {
+                            return Err(DeriveNamespaceError::MissingMount(selected.path.clone()))
+                        }
+                    }
+                }
                 for selected in mounts {
                     let mount = parent
                         .resolve(&selected.path)
