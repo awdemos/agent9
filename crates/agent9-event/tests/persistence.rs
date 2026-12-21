@@ -345,10 +345,15 @@ fn recovery_rejects_a_broken_event_chain() {
     store.commit(batch).unwrap();
 
     let error = EventLog::recover(store).unwrap_err();
-    assert!(matches!(
-        error,
-        agent9_event::EventError::Storage(StoreError::EventChain(_))
-    ));
+    assert!(
+        matches!(
+            error,
+            agent9_event::EventError::Storage(
+                StoreError::EventChain(_) | StoreError::InvalidRecord(_)
+            )
+        ),
+        "unexpected error: {error:?}"
+    );
 }
 
 #[test]
@@ -591,4 +596,36 @@ fn failed_artifact_commit_does_not_update_caches() {
     ));
     assert!(!artifacts.contains(ArtifactId::new(0)));
     assert_eq!(artifacts.get(ArtifactId::new(0)), None);
+}
+
+#[test]
+fn recovery_rejects_a_truncated_event_chain_tail() {
+    let database = TestDatabase::new("truncated-tail");
+    let store = SqliteStore::open(database.path()).unwrap();
+    let events = EventLog::recover(store.clone()).unwrap();
+    for _ in 0..3 {
+        events
+            .append(Event::NamespaceConstructed {
+                task: TaskId::new(4),
+                generation: 1,
+            })
+            .unwrap();
+    }
+    drop(events);
+
+    // An attacker deletes the most recent entries. The surviving prefix still
+    // chains internally, so only the head anchor can expose the truncation.
+    let mut batch = WriteBatch::new();
+    batch.delete(Namespace::Events, 2_u64.to_be_bytes().to_vec());
+    batch.delete(Namespace::Events, 1_u64.to_be_bytes().to_vec());
+    store.commit(batch).unwrap();
+
+    let error = EventLog::recover(store).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            agent9_event::EventError::Storage(StoreError::InvalidRecord(_))
+        ),
+        "truncation must be rejected, got: {error:?}"
+    );
 }

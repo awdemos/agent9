@@ -18,6 +18,13 @@ use std::sync::{Arc, Mutex};
 
 pub type Hash32 = [u8; 32];
 
+/// Durable anchor for the event chain head, committed in the same write batch
+/// as the events it covers. Recovery refuses a log whose reconstructed head
+/// does not match, so truncating the tail of the chain is detected instead of
+/// silently accepted.
+const HEAD_ANCHOR_KEY: &[u8] = b"event_chain_head";
+const EMPTY_HEAD: Hash32 = [0u8; 32];
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum Event {
@@ -164,7 +171,26 @@ impl EventLog {
             })
             .collect::<Result<Vec<_>, _>>()?;
         entries.sort_by_key(|entry| entry.seq);
-        let head = entries.last().map_or([0; 32], |entry| entry.hash);
+        let head = entries.last().map_or(EMPTY_HEAD, |entry| entry.hash);
+        // Hold the reconstructed chain to the published head anchor. Without
+        // this, deleting the tail of the log would rebuild a shorter "valid"
+        // chain and the truncation would go unnoticed.
+        match store.read(Namespace::Meta, HEAD_ANCHOR_KEY)? {
+            None if entries.is_empty() => {}
+            None => {
+                return Err(StoreError::InvalidRecord(
+                    "event chain head anchor is missing".into(),
+                )
+                .into());
+            }
+            Some(anchor) if anchor.as_slice() == &head => {}
+            Some(_) => {
+                return Err(StoreError::InvalidRecord(
+                    "event chain head anchor does not match the stored chain".into(),
+                )
+                .into());
+            }
+        }
         let log = Arc::new(EventLog {
             inner: Mutex::new(LogInner { entries, head }),
             store: Some(store),
@@ -230,6 +256,14 @@ impl EventLog {
             entries.push(entry);
         }
         if let Some(store) = &self.store {
+            // The anchor is committed in the same batch as the events: a crash
+            // can never leave events without their head, and recovery can hold
+            // the reconstructed chain to the published head.
+            batch.put(
+                Namespace::Meta,
+                HEAD_ANCHOR_KEY.to_vec(),
+                head.to_vec(),
+            );
             store.commit(batch)?;
         } else if !batch.operations.is_empty() {
             return Err(
