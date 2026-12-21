@@ -4,3 +4,4 @@ Cargo.lock
 .env
 *.log
 reports/
+kimi-export-session_*.md
