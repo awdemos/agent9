@@ -3997,3 +3997,46 @@ async fn durable_idempotency_reservation_is_compare_and_set() {
     // The provider never ran.
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
 }
+
+/// An over-long caller-supplied idempotency key is rejected outright instead
+/// of being stored as a durable key or an unbounded in-memory entry.
+#[tokio::test]
+async fn oversized_idempotency_key_is_denied() {
+    let b = broker();
+    let capability = b.ids().capability().unwrap();
+    let target = b.register(deploy(capability)).unwrap();
+    let g = root_grant(&b, Rights::INVOKE);
+    let cap = ControlPlane::new(&b)
+        .issue_cap(target, g.clone(), TaskId::new(1))
+        .unwrap();
+
+    let long_key = "x".repeat(4097);
+    let args = serde_json::json!({"idempotency_key": long_key});
+    let err = b
+        .invoke(cap.token_bytes(), TaskId::new(1), args)
+        .await
+        .unwrap_err();
+    match err {
+        BrokerError::Denied(reason) => {
+            assert!(reason.contains("idempotency key exceeds"), "{reason}")
+        }
+        other => panic!("expected Denied, got {other:?}"),
+    }
+
+    // A key exactly at the cap passes the length gate: it must reach the
+    // approval stage (deploy is destructive), not be length-denied.
+    let ok_key = "x".repeat(4096);
+    let args = serde_json::json!({
+        "application": "billing-api",
+        "environment": "staging",
+        "idempotency_key": ok_key,
+    });
+    let err = b
+        .invoke(cap.token_bytes(), TaskId::new(1), args)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, BrokerError::ApprovalRequired(_)),
+        "cap-length key must clear the length gate, got {err:?}"
+    );
+}

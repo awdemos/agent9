@@ -32,6 +32,10 @@ use std::time::{Duration, SystemTime};
 
 const MAX_RESOURCE_BINDINGS: usize = 128;
 const MAX_RESOURCE_BINDING_BYTES: usize = 4096;
+/// Idempotency keys become durable store keys and in-memory table entries,
+/// so an unbounded caller-supplied key is an unbounded-memory vector. Capped
+/// at the same 4096 bytes the resource bindings allow.
+const MAX_IDEMPOTENCY_KEY_BYTES: usize = 4096;
 
 #[derive(Debug, thiserror::Error)]
 pub enum BrokerError {
@@ -619,9 +623,30 @@ impl Broker {
             descriptor.idempotency,
             agent9_types::IdempotencySemantics::KeyRequired
         ) {
-            args.get("idempotency_key")
+            let key = args
+                .get("idempotency_key")
                 .and_then(Value::as_str)
-                .map(str::to_owned)
+                .map(str::to_owned);
+            if let Some(key) = &key
+                && key.len() > MAX_IDEMPOTENCY_KEY_BYTES
+            {
+                return Err(self.deny(
+                    InvocationRecord {
+                        invocation,
+                        task: task_id,
+                        capability: descriptor.id,
+                        grant: grant.id(),
+                        principal: grant.principal(),
+                        request_digest: digest.clone(),
+                        declared_cost: descriptor.declared_cost,
+                        idempotency_key: None,
+                        stage: InvocationStage::Requested,
+                        terminal: None,
+                    },
+                    "idempotency key exceeds the maximum length",
+                ));
+            }
+            key
         } else {
             None
         };
