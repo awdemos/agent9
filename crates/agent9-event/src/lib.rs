@@ -178,12 +178,11 @@ impl EventLog {
         match store.read(Namespace::Meta, HEAD_ANCHOR_KEY)? {
             None if entries.is_empty() => {}
             None => {
-                return Err(StoreError::InvalidRecord(
-                    "event chain head anchor is missing".into(),
-                )
-                .into());
+                return Err(
+                    StoreError::InvalidRecord("event chain head anchor is missing".into()).into(),
+                );
             }
-            Some(anchor) if anchor.as_slice() == &head => {}
+            Some(anchor) if anchor.as_slice() == head => {}
             Some(_) => {
                 return Err(StoreError::InvalidRecord(
                     "event chain head anchor does not match the stored chain".into(),
@@ -259,11 +258,7 @@ impl EventLog {
             // The anchor is committed in the same batch as the events: a crash
             // can never leave events without their head, and recovery can hold
             // the reconstructed chain to the published head.
-            batch.put(
-                Namespace::Meta,
-                HEAD_ANCHOR_KEY.to_vec(),
-                head.to_vec(),
-            );
+            batch.put(Namespace::Meta, HEAD_ANCHOR_KEY.to_vec(), head.to_vec());
             store.commit(batch)?;
         } else if !batch.operations.is_empty() {
             return Err(
