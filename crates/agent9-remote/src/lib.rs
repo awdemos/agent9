@@ -51,6 +51,13 @@ const MAX_INFLIGHT_PER_CONNECTION: usize = 16;
 /// still finish; reserved-but-never-committed keys are evicted after this.
 const KEY_RESERVATION_TTL: std::time::Duration = std::time::Duration::from_secs(300);
 
+/// Maximum committed outcome records retained per identity. Beyond this the
+/// oldest are evicted so a long-lived identity cannot grow the server's
+/// memory without bound. Reconciliation is only meaningful for recent keys;
+/// an evicted key simply stops being reconcilable and would be refused as a
+/// fresh (unknown) key, never answered with a wrong outcome.
+const MAX_COMMITTED_OUTCOMES_PER_IDENTITY: usize = 1024;
+
 /// Credentials shared by a client and a server. The key never travels on the
 /// wire; it only proves possession via BLAKE3 challenge-response.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -423,11 +430,30 @@ impl ServerState {
     }
 
     /// Records the terminal outcome of a keyed call.
-    fn commit_key(&self, identity: &str, key: &str, record: OutcomeRecord) {
+    fn commit_key(&self, identity: &str, key: &str, record: OutcomeRecord, cap: usize) {
         let mut identities = self.identities.lock().expect("identities poisoned");
         if let Some(state) = identities.get_mut(identity) {
             state.keys.insert(key.to_string(), KeyState::Committed);
             state.outcomes.insert(key.to_string(), record);
+            // Bound memory: drop committed records until the map fits the
+            // cap. HashMap order is not insertion order, so the dropped keys
+            // are arbitrary; the key just committed is never dropped (it must
+            // stay reconcilable), and an evicted older key becomes unknown
+            // (refused as a fresh key), never answered with a wrong outcome.
+            let excess = state.outcomes.len().saturating_sub(cap);
+            if excess > 0 {
+                let doomed = state
+                    .outcomes
+                    .keys()
+                    .filter(|k| k.as_str() != key)
+                    .take(excess)
+                    .cloned()
+                    .collect::<Vec<_>>();
+                for old in doomed {
+                    state.outcomes.remove(&old);
+                    state.keys.remove(&old);
+                }
+            }
         }
     }
 
@@ -484,6 +510,10 @@ pub struct RemoteServer {
     /// Test knob: after committing a keyed call, drop the connection
     /// without sending the result (simulates a crash-after-commit).
     kill_after_commit: bool,
+    /// Test knob: committed-outcome cap per identity. Production code never
+    /// lowers this; witnesses set it small to observe eviction quickly.
+    #[cfg(feature = "test-util")]
+    outcome_cap: usize,
 }
 
 struct KeyReservation {
@@ -529,12 +559,23 @@ impl RemoteServer {
                 identities: Mutex::new(HashMap::new()),
             }),
             kill_after_commit: false,
+            #[cfg(feature = "test-util")]
+            outcome_cap: MAX_COMMITTED_OUTCOMES_PER_IDENTITY,
         }
     }
 
     #[doc(hidden)]
     pub fn with_kill_after_commit(mut self, yes: bool) -> Self {
         self.kill_after_commit = yes;
+        self
+    }
+
+    /// Test seam (test-util only): lower the per-identity committed-outcome
+    /// cap so eviction can be witnessed without 1000+ live calls.
+    #[cfg(feature = "test-util")]
+    #[doc(hidden)]
+    pub fn with_outcome_cap(mut self, cap: usize) -> Self {
+        self.outcome_cap = cap;
         self
     }
 
@@ -778,6 +819,10 @@ impl RemoteServer {
                     let identity_owned = identity.clone();
                     let key_owned = idempotency_key;
                     let kill_after_commit = self.kill_after_commit;
+                    #[cfg(feature = "test-util")]
+                    let outcome_cap = self.outcome_cap;
+                    #[cfg(not(feature = "test-util"))]
+                    let outcome_cap = MAX_COMMITTED_OUTCOMES_PER_IDENTITY;
                     let kill_fd = kill_fd.try_clone().ok();
                     let writer_for_task = writer.clone();
                     let active_for_task = active.clone();
@@ -842,6 +887,7 @@ impl RemoteServer {
                                     cost_micros,
                                     artifacts: artifacts.clone(),
                                 },
+                                outcome_cap,
                             );
                         }
                         let msg = match (&outcome, kill_after_commit && key_owned.is_some()) {

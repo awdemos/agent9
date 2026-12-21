@@ -17,11 +17,15 @@ thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 
+[features]
+test-util = []
+
 [dev-dependencies]
 agent9-provider = { workspace = true }
 agent9-broker = { workspace = true }
 agent9-namespace = { workspace = true }
 agent9-grant = { workspace = true }
+agent9-remote = { path = ".", features = ["test-util"] }
 async-trait = { workspace = true }
 blake3 = { workspace = true }
 rand = { workspace = true }

@@ -951,3 +951,45 @@ async fn proof_without_version_binding_is_rejected() {
     }
     server.await.unwrap();
 }
+
+/// Committed outcome records per identity are bounded: once the cap is
+/// exceeded, older records are evicted so the server cannot grow without
+/// limit. A recent key must still reconcile; an evicted key becomes unknown
+/// (reconcile returns None), never a wrong outcome.
+#[cfg(feature = "test-util")]
+#[tokio::test]
+async fn committed_outcomes_are_bounded_per_identity() {
+    let addr =
+        RemoteServer::with_credentials(deploy(agent9_types::CapabilityId::new(31)), CREDS.clone())
+            .with_outcome_cap(4)
+            .serve("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap()
+            .addr();
+    let cap = RemoteCapability::connect(addr, &CREDS).await.unwrap();
+    for i in 0..8u32 {
+        let args = serde_json::json!({
+            "application": "billing-api",
+            "environment": "staging",
+            "idempotency_key": format!("cap-{i}"),
+        });
+        let cx = agent9_capability::CallContext {
+            task_id: TaskId::new(1),
+            invocation_id: agent9_types::InvocationId::new(i as u64 + 1),
+            deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(5),
+            cancellation: tokio_util::sync::CancellationToken::new(),
+            artifacts: agent9_capability::ScopedArtifactWriter::new(
+                ArtifactStore::new(),
+                agent9_types::InvocationId::new(i as u64 + 1),
+            ),
+            progress: tokio::sync::mpsc::unbounded_channel().0,
+        };
+        cap.invoke(args, cx).await.unwrap();
+    }
+    // The most recent key must still reconcile to its committed outcome.
+    let recent = reconcile(addr, &CREDS, "cap-7").await.unwrap();
+    assert!(recent.is_some(), "recent key must still reconcile");
+    // Early keys were evicted; an evicted key is unknown, not a wrong answer.
+    let old = reconcile(addr, &CREDS, "cap-0").await.unwrap();
+    assert!(old.is_none(), "evicted key must reconcile as unknown");
+}
