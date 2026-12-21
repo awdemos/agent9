@@ -438,10 +438,14 @@ impl ServerState {
 }
 
 /// Proof of holding the key over a two-sided transcript: the client proves
-/// (identity, client_nonce) keyed by the server key; the server proves
-/// (identity, client_nonce, server_nonce) keyed by the same key.
+/// (protocol version, identity, client_nonce) keyed by the server key; the
+/// server proves (protocol version, identity, client_nonce, server_nonce)
+/// keyed by the same key. The version binds the proof to the protocol the
+/// peers actually negotiated, so a captured proof cannot be replayed against
+/// a different version's handshake.
 fn client_proof(identity: &str, key: &str, client_nonce: &[u8; 32]) -> String {
-    let mut t = Vec::with_capacity(64 + 32);
+    let mut t = Vec::with_capacity(4 + 64 + 32);
+    t.extend_from_slice(&PROTOCOL_VERSION.to_be_bytes());
     t.extend_from_slice(identity.as_bytes());
     t.extend_from_slice(client_nonce);
     keyed_hash(key, &t)
@@ -453,7 +457,8 @@ fn server_proof(
     client_nonce: &[u8; 32],
     server_nonce: &[u8; 32],
 ) -> String {
-    let mut t = Vec::with_capacity(64 + 32 + 32);
+    let mut t = Vec::with_capacity(4 + 64 + 32 + 32);
+    t.extend_from_slice(&PROTOCOL_VERSION.to_be_bytes());
     t.extend_from_slice(identity.as_bytes());
     t.extend_from_slice(client_nonce);
     t.extend_from_slice(server_nonce);

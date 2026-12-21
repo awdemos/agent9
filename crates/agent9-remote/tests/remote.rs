@@ -506,7 +506,8 @@ fn client_keyed_proof(creds: &RemoteCredentials, client_nonce: &[u8; 32]) -> Str
     let mut key_bytes = [0u8; 32];
     let k = creds.key.as_bytes();
     key_bytes[..k.len().min(32)].copy_from_slice(&k[..k.len().min(32)]);
-    let mut t = Vec::with_capacity(64 + 32);
+    let mut t = Vec::with_capacity(4 + 64 + 32);
+    t.extend_from_slice(&agent9_remote::PROTOCOL_VERSION.to_be_bytes());
     t.extend_from_slice(creds.identity.as_bytes());
     t.extend_from_slice(client_nonce);
     blake3::keyed_hash(&key_bytes, &t).to_hex().to_string()
@@ -885,4 +886,68 @@ async fn inflight_slots_are_released_after_completion() {
         assert_eq!(res["ok"], true, "invoke {i} must report ok: {res}");
     }
     assert_eq!(provider.calls.load(Ordering::SeqCst), 20);
+}
+
+/// The handshake proof must be bound to the protocol version: a proof
+/// computed without the version prefix (as an old or rogue peer would send)
+/// must be rejected even when the key, identity, and nonces are all correct.
+#[tokio::test]
+async fn proof_without_version_binding_is_rejected() {
+    // A rogue listener that speaks the old (unbound) transcript: right key,
+    // right nonces, but the proof omits the version prefix.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let key = CREDS.key.to_string();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut len = [0u8; 4];
+        stream.read_exact(&mut len).await.unwrap();
+        let len = u32::from_be_bytes(len) as usize;
+        let mut body = vec![0u8; len];
+        stream.read_exact(&mut body).await.unwrap();
+        let hello: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(hello["op"], "hello");
+        // Replay the client's own (version-bound) proof is not the point here;
+        // answer with a proof computed WITHOUT the version prefix.
+        let client_nonce = hex32(hello["client_nonce"].as_str().unwrap());
+        let mut key_bytes = [0u8; 32];
+        let k = key.as_bytes();
+        key_bytes[..k.len().min(32)].copy_from_slice(&k[..k.len().min(32)]);
+        let mut t = Vec::new();
+        t.extend_from_slice(CREDS.identity.as_bytes());
+        t.extend_from_slice(&client_nonce);
+        let server_nonce = [9u8; 32];
+        let mut t2 = t.clone();
+        t2.extend_from_slice(&server_nonce);
+        let unbound_proof = blake3::keyed_hash(&key_bytes, &t2).to_hex().to_string();
+        let reply = serde_json::json!({
+            "op": "hello_ok",
+            "server_nonce": hex(server_nonce),
+            "server_proof": unbound_proof,
+        });
+        let frame = serde_json::to_vec(&reply).unwrap();
+        stream
+            .write_all(&(frame.len() as u32).to_be_bytes())
+            .await
+            .unwrap();
+        stream.write_all(&frame).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    });
+    let got = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        RemoteCapability::connect(addr, &CREDS),
+    )
+    .await
+    .expect("connect must not hang");
+    let err = match got {
+        Ok(_) => panic!("unbound server proof must be rejected"),
+        Err(err) => err,
+    };
+    match err {
+        agent9_remote::RemoteError::Auth(msg) => {
+            assert!(msg.contains("server proof"), "{msg}");
+        }
+        other => panic!("expected Auth failure, got {other:?}"),
+    }
+    server.await.unwrap();
 }
