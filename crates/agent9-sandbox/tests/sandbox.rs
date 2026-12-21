@@ -18,7 +18,16 @@ fn cx() -> CallContext {
 }
 
 fn root() -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!("agent9-sandbox-test-{}", std::process::id()));
+    // Unique per run: tests share one process, and a stale directory from a
+    // previous run (same pid reuse across invocations) must not collide.
+    let dir = std::env::temp_dir().join(format!(
+        "agent9-sandbox-test-{}-{:?}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
     std::fs::create_dir_all(&dir).unwrap();
     dir
 }
@@ -422,4 +431,72 @@ async fn cancellation_kills_process_group() {
             "background child {pid} survived cancellation"
         );
     }
+}
+
+/// The workdir is pinned to a kernel fd resolved without following symlinks.
+/// A workdir path that is a symlink is refused at pin time, so the child can
+/// never be redirected into a directory the path validation would have
+/// rejected. (hardening: open-descriptor pin)
+#[tokio::test]
+async fn workdir_pin_refuses_symlink() {
+    let r = root();
+    let real = r.join("real");
+    std::fs::create_dir_all(&real).unwrap();
+    let outside = std::env::temp_dir().join(format!("agent9-pin-out-{}", std::process::id()));
+    std::fs::create_dir_all(&outside).unwrap();
+    // A symlink inside the root pointing outside it.
+    let link = r.join("link");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside, &link).unwrap();
+
+    let cap = sandboxed(
+        CapabilityId::new(105),
+        SandboxPolicy {
+            program: "/bin/pwd".into(),
+            base_args: vec![],
+            allowed_root: r.clone(),
+            env_allow: vec![],
+            timeout: Duration::from_secs(5),
+            max_output_bytes: 4096,
+        },
+    );
+    let err = cap
+        .invoke(serde_json::json!({"args": [], "workdir": "link"}), cx())
+        .await
+        .unwrap_err();
+    // Either the root-containment check or the no-symlink pin refuses it.
+    assert!(
+        matches!(err, CallError::Denied(_) | CallError::Validation(_)),
+        "symlinked workdir must be refused, got {err:?}"
+    );
+    let _ = std::fs::remove_dir_all(&outside);
+}
+
+/// A normal directory inside the root still runs, and the child's reported
+/// working directory is exactly the pinned directory.
+#[tokio::test]
+async fn workdir_pin_lands_on_pinned_directory() {
+    let r = root();
+    let sub = r.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    let cap = sandboxed(
+        CapabilityId::new(106),
+        SandboxPolicy {
+            program: "/bin/pwd".into(),
+            base_args: vec![],
+            allowed_root: r.clone(),
+            env_allow: vec![],
+            timeout: Duration::from_secs(5),
+            max_output_bytes: 4096,
+        },
+    );
+    let out = cap
+        .invoke(serde_json::json!({"args": [], "workdir": "sub"}), cx())
+        .await
+        .unwrap();
+    let printed = out.value["stdout"].as_str().unwrap().trim();
+    assert_eq!(
+        std::path::Path::new(printed),
+        sub.canonicalize().unwrap().as_path()
+    );
 }

@@ -20,11 +20,74 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io;
+use std::os::unix::io::RawFd;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
+
+/// `openat2` syscall number (x86_64/aarch64 Linux >= 5.6).
+#[cfg(target_arch = "x86_64")]
+const SYS_OPENAT2: libc::c_long = 437;
+#[cfg(target_arch = "aarch64")]
+const SYS_OPENAT2: libc::c_long = 428;
+
+/// Kernel `struct open_how` for `openat2`: flags, mode, resolve.
+#[repr(C)]
+struct OpenHow {
+    flags: libc::c_ulong,
+    mode: libc::c_uint,
+    resolve: libc::c_ulong,
+}
+
+const RESOLVE_NO_SYMLINKS: libc::c_ulong = 0x04;
+
+/// Pin the working directory to a kernel file descriptor resolved without
+/// following any symlink. Returns the fd (O_PATH, directory) or an error. The
+/// caller must close the fd; on success the child inherits it and `fchdir`s
+/// onto it, so a workdir swapped after `canonicalize` cannot redirect the
+/// child to a different directory.
+#[cfg(unix)]
+fn pin_workdir(path: &Path) -> io::Result<RawFd> {
+    // O_PATH is not in libc's openat flag set on all platforms; use the
+    // kernel constant.
+    const O_PATH: libc::c_ulong = 0o4000000;
+    let c_path = std::ffi::CString::new(path.as_os_str().to_string_lossy().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "workdir contains NUL"))?;
+    let how = OpenHow {
+        flags: O_PATH,
+        mode: 0,
+        resolve: RESOLVE_NO_SYMLINKS,
+    };
+    let fd = unsafe {
+        libc::syscall(
+            SYS_OPENAT2,
+            libc::AT_FDCWD,
+            c_path.as_ptr(),
+            &how as *const OpenHow,
+            std::mem::size_of::<OpenHow>(),
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // Reject anything that is not a directory before handing the fd to a child.
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd as RawFd, &mut stat) } != 0 {
+        let err = io::Error::last_os_error();
+        unsafe { libc::close(fd as RawFd) };
+        return Err(err);
+    }
+    if stat.st_mode & libc::S_IFMT != libc::S_IFDIR {
+        unsafe { libc::close(fd as RawFd) };
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "workdir is not a directory",
+        ));
+    }
+    Ok(fd as RawFd)
+}
 
 /// Read from a pipe until EOF or `limit` bytes, never buffering more than
 /// `limit + 1`. Returns (bytes, hit_limit). The extra byte distinguishes
@@ -181,6 +244,14 @@ impl Capability for SandboxedCommand {
         let input: RunIn =
             serde_json::from_value(args).map_err(|e| CallError::Validation(e.to_string()))?;
         let workdir = self.resolve_workdir(input.workdir.as_deref())?;
+        // Pin the workdir to a kernel fd resolved without following symlinks.
+        // The child fchdir's onto this fd in pre_exec, so a directory swapped
+        // after canonicalize cannot redirect the child elsewhere.
+        #[cfg(unix)]
+        let pinned = pin_workdir(&workdir)
+            .map_err(|e| CallError::Validation(format!("workdir pin failed: {e}")))?;
+        #[cfg(not(unix))]
+        let pinned = ();
 
         // Fill the argv template: base args first, then `{arg}` slots.
         let mut argv: Vec<String> = vec![self.policy.program.clone()];
@@ -239,19 +310,36 @@ impl Capability for SandboxedCommand {
         // the whole tree, not just the direct child.
         #[cfg(unix)]
         unsafe {
-            cmd.pre_exec(|| {
+            let pinned_fd: RawFd = pinned;
+            cmd.pre_exec(move || {
                 // setsid makes the child a group leader; a failure here is
                 // fatal to isolation, so propagate it.
                 if libc::setsid() == -1 {
                     return Err(io::Error::last_os_error());
                 }
+                // Enter the pinned directory by fd, not path: the fd was
+                // resolved without symlinks before spawn, so this lands on
+                // the exact directory the parent validated even if the path
+                // was replaced between canonicalize and now.
+                if libc::fchdir(pinned_fd) == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                // The fd is no longer needed in the child once we are inside.
+                libc::close(pinned_fd);
                 Ok(())
             });
         }
+        #[cfg(not(unix))]
+        let _ = pinned;
 
         let mut child = cmd
             .spawn()
             .map_err(|e| CallError::Provider(format!("spawn: {e}")))?;
+        // The child has the fd it needs; the parent no longer holds it.
+        #[cfg(unix)]
+        unsafe {
+            libc::close(pinned as RawFd);
+        }
         // Past this point the command exists and may already have had side
         // effects, so every failure below is Unknown, never a definite
         // Provider error: a definite failure would release the cost estimate
