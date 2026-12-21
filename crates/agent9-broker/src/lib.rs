@@ -1149,6 +1149,21 @@ impl Broker {
             apply_audit_failure(&mut terminal, &mut result, audit_error);
         }
 
+        // A provider-attested cost is capped at the grant's budget: spending
+        // may never exceed max_cost. The reservation pre-charged this call's
+        // declared estimate (reserve adds it to cost_spent, settle_with
+        // releases it and books `actual`), so the honest ceiling is the budget
+        // minus spend from earlier calls. An over-attesting provider lands the
+        // grant exactly on the cap and further invocations are refused.
+        let actual = if let Some(maximum) = grant.limits().max_cost {
+            let spent_before_this_call =
+                grant.cost_spent().micros.saturating_sub(descriptor.declared_cost.micros);
+            let remaining = maximum.micros.saturating_sub(spent_before_this_call);
+            actual.min(Money { micros: remaining })
+        } else {
+            actual
+        };
+
         let cache_key = idem_key
             .as_ref()
             .map(|key| (grant.id(), descriptor.id, key.clone()));
