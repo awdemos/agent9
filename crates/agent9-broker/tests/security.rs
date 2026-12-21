@@ -4124,7 +4124,10 @@ async fn settlement_is_clamped_to_remaining_budget() {
         .invoke(&token, TaskId::new(1), serde_json::json!({}))
         .await
         .unwrap_err();
-    assert!(matches!(err, BrokerError::Denied(_)), "unexpected error: {err}");
+    assert!(
+        matches!(err, BrokerError::Denied(_)),
+        "unexpected error: {err}"
+    );
     assert_eq!(err.to_string(), "denied: cost budget exhausted");
     assert_eq!(grant.cost_spent(), Money::from_dollars(2));
 }
@@ -4168,6 +4171,10 @@ fn derivation_requires_mount_right() {
         )
         .unwrap()
         .build();
-    cp.derive_namespace(&parent_ns, TaskId::new(2), &[selected(path.as_str(), Rights::INVOKE)])
-        .unwrap();
+    cp.derive_namespace(
+        &parent_ns,
+        TaskId::new(2),
+        &[selected(path.as_str(), Rights::INVOKE)],
+    )
+    .unwrap();
 }

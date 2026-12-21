@@ -1156,8 +1156,10 @@ impl Broker {
         // minus spend from earlier calls. An over-attesting provider lands the
         // grant exactly on the cap and further invocations are refused.
         let actual = if let Some(maximum) = grant.limits().max_cost {
-            let spent_before_this_call =
-                grant.cost_spent().micros.saturating_sub(descriptor.declared_cost.micros);
+            let spent_before_this_call = grant
+                .cost_spent()
+                .micros
+                .saturating_sub(descriptor.declared_cost.micros);
             let remaining = maximum.micros.saturating_sub(spent_before_this_call);
             actual.min(Money { micros: remaining })
         } else {
@@ -1889,7 +1891,7 @@ impl<'a> ControlPlane<'a> {
                             if grant.rights().contains(agent9_types::Rights::MOUNT) => {}
                         Some(_) => return Err(DeriveNamespaceError::MissingMountRight),
                         None => {
-                            return Err(DeriveNamespaceError::MissingMount(selected.path.clone()))
+                            return Err(DeriveNamespaceError::MissingMount(selected.path.clone()));
                         }
                     }
                 }
