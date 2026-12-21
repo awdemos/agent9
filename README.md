@@ -7,10 +7,12 @@ Central rule: **a namespace path is only a name; authority comes from a
 separate, unforgeable capability grant.**
 
 A 62-second terminal recording of the `agent9d` demo run (amber phosphor CRT
-style, generated from the real demo output). Play it inline, or download the
+style, generated from the real demo output). Watch it here, or download the
 [MP4](docs/assets/agent9_demo.mp4):
 
-https://github.com/awdemos/agent9/raw/main/docs/assets/agent9_demo.mp4
+<video src="https://github.com/awdemos/agent9/raw/main/docs/assets/agent9_demo.mp4" controls width="960">
+  Your browser does not support video. <a href="docs/assets/agent9_demo.mp4">Download the MP4</a>.
+</video>
 
 ## Crates
 
