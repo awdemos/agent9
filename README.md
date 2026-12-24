@@ -1,18 +1,26 @@
 # agent9
 
-A Plan 9-style agent runtime in Rust. See [DESIGN.md](DESIGN.md) for the full
-design; this repo is the implementation.
+A Plan 9-style agent runtime in Rust. The central rule: **a namespace path is only a name; authority comes from a separate, unforgeable capability grant.** See [DESIGN.md](DESIGN.md) for the design; this repo is the implementation.
 
-Central rule: **a namespace path is only a name; authority comes from a
-separate, unforgeable capability grant.**
-
-A terminal recording of the `agent9d` demo run (amber phosphor CRT style,
-generated from the real demo output). Full 62-second version:
-[release v0.1.0](https://github.com/awdemos/agent9/releases/tag/v0.1.0).
+A terminal recording of the `agent9d` demo run (amber phosphor CRT style, generated from the real demo output). Full 62-second version: [release v0.1.0](https://github.com/awdemos/agent9/releases/tag/v0.1.0).
 
 <p align="center">
   <img src="docs/assets/agent9_demo_preview.gif" alt="agent9 demo" width="640">
 </p>
+
+## Getting started
+
+Prerequisites: a Rust toolchain that supports edition 2024 (the workspace declares `edition = "2024"`), and a C toolchain for the bundled SQLite build used by `rusqlite`.
+
+```sh
+forge build --workspace
+forge test --workspace --all-features
+forge run -p agent9d
+```
+
+`agent9d` is a demo binary that runs the control plane and broker in process. Persistence is a single SQLite file managed by `agent9-store`. Read [DESIGN.md](DESIGN.md) before the code; the design history is in [docs/superpowers/specs](docs/superpowers/specs).
+
+`--all-features` is required for the standard test run: it enables the `test-util` crash-recovery suite and the gated fault-injection seams used by the regression witnesses. Production builds do not enable it.
 
 ## Crates
 
@@ -28,213 +36,83 @@ generated from the real demo output). Full 62-second version:
 | `agent9-provider` | in-process test/demo providers |
 | `agent9-remote` | remote provider transport with streaming, cancellation, and reconciliation |
 | `agent9-sandbox` | native sandboxed provider with scoped child processes and scrubbed environments |
-| `agent9-mcp` | MCP stdio adapter presenting server tools as capabilities |
+| `agent9-mcp` | MCP (Model Context Protocol) stdio adapter presenting server tools as capabilities |
 | `agent9d` | in-process control-plane and broker demo binary |
 
-## Implemented runtime boundaries
+## What the runtime does today
 
-Slices 1-8 of DESIGN.md section 10, secure delegation hardening, durable
-process-crash recovery, and the 2026-12-19 security-hardening milestone are
-implemented. Remote providers with reconciliation, native sandboxed providers,
-and MCP interoperability are also included. Transport tests live in
-`crates/agent9-remote/tests/remote.rs`, sandbox tests in
-`crates/agent9-sandbox/tests/sandbox.rs`, and MCP tests in
-`crates/agent9-mcp/tests/mcp.rs`.
+The broker authorizes and executes calls against capability grants, derives namespaces, records events and artifacts, and recovers durable state after a process crash. Remote providers, native sandboxed providers, and MCP interoperability are included. Transport tests live in `crates/agent9-remote/tests/remote.rs`, sandbox tests in `crates/agent9-sandbox/tests/sandbox.rs`, and MCP tests in `crates/agent9-mcp/tests/mcp.rs`.
 
-The standard test command includes the crash-recovery suite:
+## Remote provider protocol
 
-```sh
-CARGO_TARGET_DIR="$PWD/target" forge test --workspace --all-features
-```
+`agent9-remote` speaks an authenticated protocol v2.
 
-### Hardened remote provider (protocol v2)
+- `RemoteServer` is configured with a set of broker identities, each with a 32-byte pre-shared key, and `RemoteCapability::connect` requires matching credentials.
+- The handshake exchanges random client and server nonces and keyed BLAKE3 (a hash function) proofs bound to the protocol version, both identities, and both nonces. Any operation before a successful handshake is rejected.
+- Authentication proves broker identity but does not encrypt traffic, so untrusted networks still need a protected transport.
+- Protocol limits (maximum frame size, active invocations, progress bytes) are enforced before allocation. Oversized frames are refused before buffering, and outbound lengths use checked conversion.
+- Reconciliation outcomes are namespaced by authenticated identity and bound to a key, invocation, and request digest. Conflicting reuse fails; identical retries replay the original outcome.
+- Wire results carry structured `CallError`, actual cost, and artifact payloads with digests. The client verifies them and writes artifacts through the invocation-scoped artifact writer.
 
-`agent9-remote` speaks an authenticated protocol v2. `RemoteServer` is
-configured with a set of broker identities, each with a 32-byte pre-shared key,
-and `RemoteCapability::connect` requires matching credentials. The handshake
-exchanges random client and server nonces and keyed BLAKE3 proofs bound to the
-protocol version, both identities, and both nonces; any operation before a
-successful handshake is rejected. Authentication proves broker identity but
-does not encrypt traffic, so untrusted networks still need a protected
-transport. Protocol limits (maximum frame size, active invocations, and
-progress bytes) are enforced before allocation, oversized frames are refused
-before buffering, and outbound lengths use checked conversion. Reconciliation
-outcomes are namespaced by authenticated identity and bound to a key,
-invocation, and request digest; conflicting reuse fails and identical retries
-replay the original outcome. Wire results carry structured `CallError`, actual
-cost, and artifact payloads with digests, which the client verifies and writes
-through the invocation-scoped artifact writer.
+## MCP adapter
 
-### Hardened MCP adapter
+MCP is the Model Context Protocol; the adapter speaks JSON-RPC 2.0 over stdio.
 
-Incoming MCP messages carrying a `method` are requests or notifications, never
-responses. A response must be JSON-RPC 2.0, match a pending id, and contain
-exactly one of `result` or `error`; a malformed terminal frame resolves the
-request with a protocol error, never null success. Response lines are size
-bounded while reading. Pending waiters are removed on write failure, timeout,
-receiver loss, and cancellation. The reader owns only independent pending state
-and a shutdown signal, so dropping the last public handle wakes the reader and
-reaps the child process. A definitive tool or JSON-RPC error is a provider
-failure; EOF, timeout, or a malformed terminal frame after dispatch is
-`CallError::Unknown`, because a side effect may have committed.
+- Incoming messages carrying a `method` are requests or notifications, never responses.
+- A response must be JSON-RPC 2.0, match a pending id, and contain exactly one of `result` or `error`. A malformed terminal frame resolves the request with a protocol error, never null success. Response lines are size bounded while reading.
+- Pending waiters are removed on write failure, timeout, receiver loss, and cancellation.
+- The reader owns only independent pending state and a shutdown signal, so dropping the last public handle wakes the reader and reaps the child process.
+- A definitive tool or JSON-RPC error is a provider failure. EOF, timeout, or a malformed terminal frame after dispatch is `CallError::Unknown`, because a side effect may have committed.
 
-### Hardened native sandbox
+## Native sandbox
 
-Argument templates consume exactly the supplied argument count; surplus
-arguments are a validation error before spawn, and a cancellation present at
-entry prevents spawn entirely. Stdout and stderr are read concurrently by
-bounded readers that retain at most the configured cap (plus a trimmed
-one-byte probe), so a runaway producer cannot make the broker buffer an
-unbounded amount. On Unix each child becomes a session leader and
-cancellation, timeout, and drop signal the whole process group by negative pid,
-so background descendants are reaped with the direct child. The validated
-working directory is canonicalized once and never re-resolved after that; a
-caller swapping the resolved directory before spawn is a residual risk bounded
-by the sandbox root's own permissions, not by path re-resolution.
+- Argument templates consume exactly the supplied argument count. Surplus arguments are a validation error before spawn, and a cancellation present at entry prevents spawn entirely.
+- Stdout and stderr are read concurrently by bounded readers that retain at most the configured cap (plus a trimmed one-byte probe), so a runaway producer cannot make the broker buffer an unbounded amount.
+- On Unix each child becomes a session leader, and cancellation, timeout, and drop signal the whole process group by negative pid, so background descendants are reaped with the direct child.
+- The validated working directory is canonicalized once and never re-resolved. A caller swapping the resolved directory before spawn is a residual risk bounded by the sandbox root's own permissions, not by path re-resolution.
 
-- Capability tokens are random 256-bit values resolved through the broker's
-  private registry. Each capability is bound to a task. Capability mounts
-  require `INVOKE` and a matching task, and invocation checks the task again.
-  A builder with a base snapshot preserves the base task across generations.
-- Derived namespaces contain only selected parent mounts. Derivation rejects
-  inconsistent parent capability task identity and checks registered capability
-  identity, target, grant, and provider before issuing a child capability.
-  Grants remain attenuated, with atomic reservations across the complete
-  ancestor chain.
-- `Broker::grant_approval` returns `Result<ApprovalId, BrokerError>`. Excessive
-  TTL returns `BrokerError::InvalidApprovalExpiry` without insertion. Request
-  digests bind capability ID, capability version, and canonical arguments.
-  Approvals match the principal, exact grant chain, capability identity and
-  version, digest, and expiry. An approval-gated invocation that reaches
-  authorization emits one `ApprovalGranted` with the selected approval ID
-  immediately before `InvocationAuthorized`. Idempotency records are scoped by
-  grant, capability, and key, with request-digest conflict detection.
-- Parent schema trees containing plain `$ref` require exact inheritance to
-  prevent duplicate-anchor and resource rebinding. The same equality safeguard
-  covers dynamic references and unevaluated keywords. Scope containment
-  conservatively rejects non-identical child patterns containing nonterminal
-  `**`; identical patterns and terminal recursive children such as
-  `/repo/agent9/**` retain prior behavior.
-- Malformed grant schemas return `BrokerError::InvalidGrantSchema`, and an
-  unrepresentable invocation deadline returns `BrokerError::InvalidTimeout`.
-  Both produce denial events without reserving invocation budget.
-- Invocation supervision continues settlement after caller abandonment.
-  Successful calls settle actual provider cost across the grant chain.
-  Buffered progress is drained during progress-channel shutdown, including
-  when a provider retains a cloned call context.
-- Each invocation has its own cancellation child token. Grant-scoped
-  cancellation selects matching in-flight calls without revoking the grant or
-  preventing later calls. Revocation cancels the live descendant grant tree.
-- Completed idempotency replays return the recorded success or error without
-  re-executing the provider. Each replay emits a terminal event for its new
-  invocation ID.
-- Every denial after token and provider resolution has a
-  `CapabilityRequested` and an `InvocationDenied` event joined by the same
-  invocation ID. Successful derivation emits `NamespaceConstructed` and
-  `NamespaceDerived`; failed derivation records rollback with `GrantRevoked`
-  and `NamespaceDerivationFailed`. Control-plane revocation emits
-  `GrantRevoked` for every grant in the live revocation tree.
+## Capability and grant invariants
+
+- Capability tokens are random 256-bit values resolved through the broker's private registry, and each capability is bound to a task. Capability mounts require `INVOKE` and a matching task, and invocation checks the task again. A builder with a base snapshot preserves the base task across generations.
+- Derived namespaces contain only selected parent mounts. Derivation rejects inconsistent parent capability task identity and checks registered capability identity, target, grant, and provider before issuing a child capability. Grants remain attenuated, with atomic reservations across the complete ancestor chain.
+- `Broker::grant_approval` returns `Result<ApprovalId, BrokerError>`. Excessive TTL (time to live) returns `BrokerError::InvalidApprovalExpiry` without insertion. Request digests bind capability ID, capability version, and canonical arguments. Approvals match the principal, exact grant chain, capability identity and version, digest, and expiry. An approval-gated invocation that reaches authorization emits one `ApprovalGranted` with the selected approval ID immediately before `InvocationAuthorized`. Idempotency records are scoped by grant, capability, and key, with request-digest conflict detection.
+- Parent JSON schema trees containing plain `$ref` require exact inheritance to prevent duplicate-anchor and resource rebinding. The same equality safeguard covers dynamic references and unevaluated keywords. Scope containment conservatively rejects non-identical child patterns containing nonterminal `**` (recursive glob); identical patterns and terminal recursive children such as `/repo/agent9/**` retain prior behavior.
+- Malformed grant schemas return `BrokerError::InvalidGrantSchema`, and an unrepresentable invocation deadline returns `BrokerError::InvalidTimeout`. Both produce denial events without reserving invocation budget.
+- Invocation supervision continues settlement after caller abandonment. Successful calls settle actual provider cost across the grant chain. Buffered progress is drained during progress-channel shutdown, including when a provider retains a cloned call context.
+- Each invocation has its own cancellation child token. Grant-scoped cancellation selects matching in-flight calls without revoking the grant or preventing later calls. Revocation cancels the live descendant grant tree.
+- Completed idempotency replays return the recorded success or error without re-executing the provider. Each replay emits a terminal event for its new invocation ID.
+- Every denial after token and provider resolution has a `CapabilityRequested` and an `InvocationDenied` event joined by the same invocation ID. Successful derivation emits `NamespaceConstructed` and `NamespaceDerived`; failed derivation records rollback with `GrantRevoked` and `NamespaceDerivationFailed`. Control-plane revocation emits `GrantRevoked` for every grant in the live revocation tree.
 
 ## Persistence and crash recovery
 
-`agent9-store` provides a `Store` trait, transactional `WriteBatch` values, and
-`SqliteStore`. `SqliteStore::open(path)` returns
-`Result<Arc<SqliteStore>, StoreError>`, creates or opens schema v1, and rejects
-a newer schema. One SQLite database is shared by broker state, events, and
-artifacts so a batch commits their records atomically. The connection uses an
-exclusive lock with no busy wait: a second live writer fails with
-`StoreError::WriterLocked`, and process exit releases the lock for a later
-recovery process. WAL with `synchronous=NORMAL` targets process crashes. It does
-not claim host power-loss durability.
+`agent9-store` provides a `Store` trait, transactional `WriteBatch` values, and `SqliteStore`. `SqliteStore::open(path)` returns `Result<Arc<SqliteStore>, StoreError>`, creates or opens schema v1, and rejects a newer schema. One SQLite database is shared by broker state, events, and artifacts so a batch commits their records atomically. The connection uses an exclusive lock with no busy wait: a second live writer fails with `StoreError::WriterLocked`, and process exit releases the lock for a later recovery process. WAL (write-ahead log) with `synchronous=NORMAL` targets process crashes. It does not claim host power-loss durability.
 
-`Broker::recover(store)` validates persisted records and the event hash chain,
-restores grants, stable capability tokens, approvals, idempotency outcomes,
-events, artifacts, and the persistent ID high-water mark, then reconciles
-interrupted invocations. Recovery is fallible and does not execute providers.
-Provider trait objects are not serialized. `Broker::rebind_provider` installs an
-implementation only when its complete descriptor equals the persisted
-descriptor, including ID, version, schemas, effects, approval, idempotency, and
-declared cost. Existing tokens remain unavailable until their target is rebound.
-Capability issuance checks both the live registry and persistent records for
-token uniqueness.
+`Broker::recover(store)` validates persisted records and the event hash chain, restores grants, stable capability tokens, approvals, idempotency outcomes, events, artifacts, and the persistent ID high-water mark, then reconciles interrupted invocations. Recovery is fallible and does not execute providers. Provider trait objects are not serialized. `Broker::rebind_provider` installs an implementation only when its complete descriptor equals the persisted descriptor, including ID, version, schemas, effects, approval, idempotency, and declared cost. Existing tokens remain unavailable until their target is rebound. Capability issuance checks both the live registry and persistent records for token uniqueness.
 
-Persistent ID allocation advances the durable high-water mark before returning
-an ID. A later failure or crash can leave permanent ID gaps, but IDs are not
-reused. ID allocation, event append, artifact commit, provider registration,
-approval insertion, and control-plane issuance, delegation, derivation, and
-revocation return `Result`. Failed commits do not publish new event or artifact
-cache entries or control-plane mutations. A failed terminal settlement retains
-the previously committed estimates and surfaces structured `Unknown`.
-Registration and control-plane errors retain structured ID, storage, event,
-namespace, and provider-binding failures.
+Persistent ID allocation advances the durable high-water mark before returning an ID. A later failure or crash can leave permanent ID gaps, but IDs are not reused. ID allocation, event append, artifact commit, provider registration, approval insertion, and control-plane issuance, delegation, derivation, and revocation return `Result`. Failed commits do not publish new event or artifact cache entries or control-plane mutations. A failed terminal settlement retains the previously committed estimates and surfaces structured `Unknown`. Registration and control-plane errors retain structured ID, storage, event, namespace, and provider-binding failures.
 
-Grant reservation and settlement plan exact snapshots for the full ancestor
-chain and commit them before publishing counter changes. Revocation uses the
-same per-grant budget locks as reservation and settlement, as well as the shared
-tree lock, so committed counters and revocation cannot overwrite one another.
-The declared estimate and one call attempt are reserved at every ancestor before
-provider execution. Completed calls adjust the estimate to actual cost atomically
-with their terminal event and idempotency outcome.
+Grant reservation and settlement plan exact snapshots for the full ancestor chain and commit them before publishing counter changes. Revocation uses the same per-grant budget locks as reservation and settlement, as well as the shared tree lock, so committed counters and revocation cannot overwrite one another. The declared estimate and one call attempt are reserved at every ancestor before provider execution. Completed calls adjust the estimate to actual cost atomically with their terminal event and idempotency outcome.
 
-Persistent invocations have `Requested`, `Reserved`, `Started`, and `Completed`
-stages. On restart, every non-completed record becomes `Unknown` with one
-terminal event, without provider re-execution. A requested-only interruption has
-no reserved budget. Reserved or started interruptions retain exactly the declared
-estimate and consumed call attempt; recovery never infers actual provider cost.
-A matching idempotency key is completed with structured `CallError::Unknown`, so
-replay returns that error instead of executing the provider, even when the
-reserved estimate exhausted the budget. Recovery does not overwrite a newer
-outcome owned by another invocation for the same key. Completed invocations are
-left unchanged, and repeated recovery is idempotent.
+Persistent invocations have `Requested`, `Reserved`, `Started`, and `Completed` stages. On restart, every non-completed record becomes `Unknown` with one terminal event, without provider re-execution. A requested-only interruption has no reserved budget. Reserved or started interruptions retain exactly the declared estimate and consumed call attempt; recovery never infers actual provider cost. A matching idempotency key is completed with structured `CallError::Unknown`, so replay returns that error instead of executing the provider, even when the reserved estimate exhausted the budget. Recovery does not overwrite a newer outcome owned by another invocation for the same key. Completed invocations are left unchanged, and repeated recovery is idempotent.
 
-In-memory constructors remain available for tests and the demo. Multiple live
-writers, online migration, replication, host power-loss durability, and
-authenticated control-plane identities are outside the current scope.
+In-memory constructors remain available for tests and the demo. Multiple live writers, online migration, replication, host power-loss durability, and authenticated control-plane identities are outside the current scope.
 
 ## Trust boundary
 
-`ControlPlane`, provider registration through `Broker::register`, provider
-rebinding, and approval insertion through `Broker::grant_approval` are trusted
-in-process APIs. Agents receive only namespaces and opaque tokens.
+`ControlPlane`, provider registration through `Broker::register`, provider rebinding, and approval insertion through `Broker::grant_approval` are trusted in-process APIs. Agents receive only namespaces and opaque tokens.
 
 ## Recovery and invariant tests
 
-The `test-util` feature enables the subprocess crash driver and gated crash
-controls used by `crates/agent9-broker/tests/recovery.rs`. These tests terminate
-real child processes after requested, reserved, started, provider-side-effect,
-and completed stages, then verify exact accounting, structured `Unknown` replay,
-stable tokens, no duplicate provider execution, and idempotent recovery. The
-crash controls are test support, not production crash hooks.
+The `test-util` feature enables the subprocess crash driver and gated crash controls used by `crates/agent9-broker/tests/recovery.rs`. These tests terminate real child processes after requested, reserved, started, provider-side-effect, and completed stages, then verify exact accounting, structured `Unknown` replay, stable tokens, no duplicate provider execution, and idempotent recovery. The crash controls are test support, not production crash hooks.
 
-Property tests in `agent9-grant` check accepted schema narrowing against
-generated JSON instances and checked reservation arithmetic at generated
-boundaries. `agent9-types` property-tests that accepted scope containment never
-broadens the set of matching concrete paths. Store, namespace, and restart
-suites also cover transaction rollback, writer exclusion, schema rejection,
-event-chain and artifact validation, token uniqueness, and descriptor-mismatch
-rejection.
+Property tests in `agent9-grant` check accepted schema narrowing against generated JSON instances and checked reservation arithmetic at generated boundaries. `agent9-types` property-tests that accepted scope containment never broadens the set of matching concrete paths. Store, namespace, and restart suites also cover transaction rollback, writer exclusion, schema rejection, event-chain and artifact validation, token uniqueness, and descriptor-mismatch rejection.
 
 ## Demo
 
-The `agent9d` demo derives a child namespace with only the editor capability.
-It shows one successful child call, `Denied("call budget exhausted")` on the
-second call, an absent deploy mount, and `Denied("grant is revoked")` after
-parent revocation. It also checks the resolved child grant's revocation and
-cancellation state, prints full-tree revocation events, and verifies and
-prints the validity of the event hash chain.
+The `agent9d` demo derives a child namespace with only the editor capability. It shows one successful child call, `Denied("call budget exhausted")` on the second call, an absent deploy mount, and `Denied("grant is revoked")` after parent revocation. It also checks the resolved child grant's revocation and cancellation state, prints full-tree revocation events, and verifies and prints the validity of the event hash chain.
 
-The terminal recording at the top of this README plays that run end to end;
-the full-resolution MP4 is
-[docs/assets/agent9_demo.mp4](docs/assets/agent9_demo.mp4).
+The recording at the top of this README plays that run end to end; the full-resolution version is in the v0.1.0 release assets.
 
-## Build
+## License
 
-```sh
-forge build --workspace
-forge test --workspace --all-features
-forge run -p agent9d
-```
-
-`--all-features` is required for the standard test run: it enables the
-`test-util` crash-recovery suite and the gated fault-injection seams used by the
-regression witnesses. Production builds do not enable it.
+See [LICENSE](LICENSE).
