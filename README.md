@@ -1,6 +1,8 @@
 # agent9
 
-A Plan 9-style agent runtime in Rust. The central rule: **a namespace path is only a name; authority comes from a separate, unforgeable capability grant.** See [DESIGN.md](DESIGN.md) for the design; this repo is the implementation.
+**agent9 is a capability-based RPC broker for sandboxed AI tool calls.**
+
+Built in Rust, it gives agents explicit, revocable authority over local and remote tools rather than ambient access. Its Plan 9 influence is discipline about names and authority, not filesystem compatibility: **a namespace path is only a name; authority comes from a separate, unforgeable capability grant.** Grants carry budgets, expiry, and delegation limits, remote calls travel over an authenticated RPC protocol with cancellation and idempotent reconciliation, and sandboxed providers run with scrubbed environments. See [DESIGN.md](DESIGN.md) for the design; this repo is the implementation.
 
 A terminal recording of the `agent9d` demo run (amber phosphor CRT style, generated from the real demo output). Full 62-second version: [release v0.1.0](https://github.com/awdemos/agent9/releases/tag/v0.1.0).
 
