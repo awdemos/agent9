@@ -25,7 +25,7 @@ Classic RBAC answers "which role has which permission on which resource." agent9
 | Attribute / argument conditions | `GrantLimits.argument_schema` (JSON Schema) | Narrows allowed call arguments per role, for example `{"properties": {"environment": {"const": "staging"}}}` to allow staging deploys but deny production. |
 | Rate, spend, and lifetime limits | `max_calls`, `max_cost` (exact dollar micro-units), `expires_at`, `max_delegation_depth` | Caps how many times a tool can be called, how much budget it can spend, when authority expires, and how deep sub-agents can delegate. |
 | Human-in-the-loop gates | `Descriptor.approval` (`ApprovalRequirement`: `Never`, `Always`, `WhenDestructive`, `WhenCostExceeds`) and `Broker::grant_approval` | Requires explicit human approval for sensitive or costly calls. Approvals bind to the principal, grant chain, capability version, argument digest, and expiry. |
-| Offboarding / revocation | `ControlPlane::revoke` | Revoking a parent grant cascades to its entire descendant grant tree and cancels its in-flight invocations. |
+| Offboarding / revocation | `ControlPlane::revoke` | Revoking a parent grant cascades to its entire descendant grant tree, revoking descendant grants and signalling their cancellation tokens. |
 | Auditability | Hash-chained `EventLog` with durable `SqliteStore` persistence | Records `CapabilityRequested`, `InvocationAuthorized`, `InvocationDenied`, and revocation events, and verifies the log chain on recovery. |
 
 Only the trusted in-process `ControlPlane` issues, delegates, and revokes grants; agents themselves receive only namespaces and opaque tokens (see [Trust boundary](#trust-boundary)).
