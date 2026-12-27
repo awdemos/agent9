@@ -50,6 +50,10 @@ fn host_config(dir: &std::path::Path, key_note: &str) -> HostConfig {
                 env_allow: vec!["PATH".into()],
                 timeout_secs: 10,
                 max_output_bytes: 32768,
+                landlock: true,
+                extra_ro_paths: vec![],
+                extra_rw_paths: vec![],
+                require_idempotency_key: false,
             },
             HostTool {
                 name: "work".into(),
@@ -60,6 +64,10 @@ fn host_config(dir: &std::path::Path, key_note: &str) -> HostConfig {
                 env_allow: vec!["PATH".into()],
                 timeout_secs: 2,
                 max_output_bytes: 32768,
+                landlock: true,
+                extra_ro_paths: vec![],
+                extra_rw_paths: vec![],
+                require_idempotency_key: false,
             },
             HostTool {
                 name: "env".into(),
@@ -70,6 +78,10 @@ fn host_config(dir: &std::path::Path, key_note: &str) -> HostConfig {
                 env_allow: vec!["PATH".into()],
                 timeout_secs: 10,
                 max_output_bytes: 32768,
+                landlock: true,
+                extra_ro_paths: vec![],
+                extra_rw_paths: vec![],
+                require_idempotency_key: false,
             },
         ],
     }
@@ -99,6 +111,7 @@ async fn setup_bridge(
             max_cost_micros: None,
             max_delegation_depth: 0,
         },
+        allow_ephemeral_fallback: false,
         remotes: vec![
             RemoteToolEntry {
                 name: "spark_info".into(),
@@ -313,6 +326,7 @@ fn real_binaries_end_to_end_over_stdio_and_tcp() {
             max_cost_micros: None,
             max_delegation_depth: 0,
         },
+        allow_ephemeral_fallback: false,
         remotes: addrs
             .iter()
             .enumerate()
@@ -374,5 +388,235 @@ fn real_binaries_end_to_end_over_stdio_and_tcp() {
 
     let _ = host_child.kill();
     let _ = host_child.wait();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn bridge_refuses_ephemeral_fallback_by_default() {
+    let dir = scratch_dir("fail-closed");
+    let (_first, cfg) = setup_bridge(&dir, Some(10)).await;
+    let second = Bridge::open(cfg.clone()).await;
+    let err = match second {
+        Ok(_) => panic!("second bridge must not open an ephemeral broker by default"),
+        Err(e) => e,
+    };
+    assert!(err.contains("refusing ephemeral fallback"), "{err}");
+
+    let mut opt_in = cfg.clone();
+    opt_in.allow_ephemeral_fallback = true;
+    let fallback = Bridge::open(opt_in).await.unwrap();
+    assert!(!fallback.is_persistent());
+
+    let json_cfg = serde_json::to_value(&cfg).unwrap();
+    assert_eq!(
+        json_cfg.get("allow_ephemeral_fallback"),
+        Some(&Value::Bool(false))
+    );
+    let mut minimal = json_cfg.clone();
+    minimal.as_object_mut().unwrap().remove("allow_ephemeral_fallback");
+    let parsed: BridgeConfig = serde_json::from_value(minimal).unwrap();
+    assert!(!parsed.allow_ephemeral_fallback);
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+async fn http_exchange(addr: std::net::SocketAddr, raw_request: &str) -> (u16, String) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    stream.write_all(raw_request.as_bytes()).await.unwrap();
+    stream.flush().await.unwrap();
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let n = tokio::time::timeout(Duration::from_secs(15), stream.read(&mut chunk))
+            .await
+            .expect("http response timed out")
+            .unwrap();
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = find_subslice(&buf, b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&buf[..pos]).to_string();
+            if let Some(cl) = head.lines().find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                if k.eq_ignore_ascii_case("content-length") {
+                    v.trim().parse::<usize>().ok()
+                } else {
+                    None
+                }
+            }) && buf.len() >= pos + 4 + cl {
+                break;
+            }
+            if head.contains("202 Accepted") {
+                break;
+            }
+        }
+    }
+    let text = String::from_utf8_lossy(&buf).to_string();
+    let status: u16 = text
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let body = text.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("").to_string();
+    (status, body)
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn post_raw(body: &Value) -> String {
+    let s = serde_json::to_string(body).unwrap();
+    format!(
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        s.len(),
+        s
+    )
+}
+
+#[tokio::test]
+async fn http_bridge_serves_mcp_and_shares_budget_across_connections() {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+    let dir = scratch_dir("http-bridge");
+    let (bridge, _cfg) = setup_bridge(&dir, Some(1)).await;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_bridge = bridge.clone();
+    tokio::spawn(async move {
+        agent9_pilot::http::serve_http(server_bridge, listener).await.ok();
+    });
+
+    let init = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}});
+    let (status, body) = http_exchange(addr, &post_raw(&init)).await;
+    assert_eq!(status, 200, "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["result"]["serverInfo"]["name"], "agent9-mcp-bridge");
+
+    let note = json!({"jsonrpc":"2.0","method":"notifications/initialized"});
+    let (status, _body) = http_exchange(addr, &post_raw(&note)).await;
+    assert_eq!(status, 202);
+
+    let (status, _body) = http_exchange(addr, "GET /mcp HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").await;
+    assert_eq!(status, 405);
+    let (status, body) = http_exchange(addr, "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").await;
+    assert_eq!(status, 200);
+    assert!(body.contains("\"persistent\":true"));
+
+    // Two keep-alive-free independent TCP connections must share the same grant budget.
+    let call1 = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"spark_info","arguments":{"args":[]}}});
+    let (status, body1) = http_exchange(addr, &post_raw(&call1)).await;
+    assert_eq!(status, 200, "{body1}");
+    let r1: Value = serde_json::from_str(&body1).unwrap();
+    assert_eq!(r1["result"]["isError"], false, "{body1}");
+
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    stream.write_all(post_raw(&call1).as_bytes()).await.unwrap();
+    stream.flush().await.unwrap();
+    let mut reader = tokio::io::BufReader::new(stream);
+    let mut status_line = String::new();
+    reader.read_line(&mut status_line).await.unwrap();
+    assert!(status_line.contains("200"), "{status_line}");
+    let mut cl = 0usize;
+    loop {
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        if line == "\r\n" || line == "\n" { break; }
+        if let Some((k, v)) = line.split_once(':')
+            && k.eq_ignore_ascii_case("content-length")
+        {
+            cl = v.trim().parse().unwrap();
+        }
+    }
+    let mut body2 = vec![0u8; cl];
+    reader.read_exact(&mut body2).await.unwrap();
+    let r2: Value = serde_json::from_slice(&body2).unwrap();
+    assert_eq!(r2["result"]["isError"], true, "second connection must hit shared budget: {r2}");
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn idempotent_key_forwarding_dedupes_provider_execution_and_budget() {
+    let dir = scratch_dir("idempotency");
+    let key_path = dir.join("remote.key");
+    std::fs::write(&key_path, b"0123456789abcdef0123456789abcdef-test-key\n").unwrap();
+    let code = "import pathlib\np=pathlib.Path('count.txt')\nn=int(p.read_text())+1 if p.exists() else 1\np.write_text(str(n))\nprint(n)\n";
+    let hc = HostConfig {
+        bind_addr: "127.0.0.1".into(),
+        identity: "fedora-broker".into(),
+        root: dir.clone(),
+        tools: vec![HostTool {
+            name: "counter".into(),
+            capability_id: Some(900),
+            port: 0,
+            program: python_bin(),
+            base_args: vec!["-c".into(), code.into()],
+            env_allow: vec!["PATH".into()],
+            timeout_secs: 10,
+            max_output_bytes: 8192,
+            landlock: true,
+            extra_ro_paths: vec![],
+            extra_rw_paths: vec![],
+            require_idempotency_key: true,
+        }],
+    };
+    let addrs = host::start_servers(&hc, "0123456789abcdef0123456789abcdef-test-key")
+        .await
+        .unwrap();
+    let cfg = BridgeConfig {
+        db_path: dir.join("bridge.sqlite3"),
+        state_path: dir.join("state.json"),
+        identity: "fedora-broker".into(),
+        key_file: key_path,
+        principal_id: 1,
+        task_id: 1,
+        grant: BridgeGrantLimits {
+            expires_secs: 3600,
+            max_calls: Some(2),
+            max_cost_micros: None,
+            max_delegation_depth: 0,
+        },
+        remotes: vec![RemoteToolEntry {
+            name: "counter".into(),
+            description: "Count invocations".into(),
+            addr: addrs[0],
+        }],
+        allow_ephemeral_fallback: false,
+    };
+    let bridge = Bridge::open(cfg).await.unwrap();
+
+    let call = |id: u64, key: Option<&str>, arg_key: Option<&str>| {
+        let mut params = json!({"name": "counter", "arguments": {"args": []}});
+        if let Some(k) = key {
+            params["_meta"] = json!({"idempotencyKey": k});
+        }
+        if let Some(k) = arg_key {
+            params["arguments"]["idempotency_key"] = json!(k);
+        }
+        json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": params})
+    };
+
+    let r_no_key = mcp::process_message_async(&bridge, &call(1, None, None)).await.unwrap();
+    assert_eq!(r_no_key["result"]["isError"], true, "{r_no_key}");
+
+    let r1 = mcp::process_message_async(&bridge, &call(2, Some("k1"), None)).await.unwrap();
+    assert_eq!(r1["result"]["isError"], false, "{r1}");
+    assert_eq!(std::fs::read_to_string(dir.join("count.txt")).unwrap(), "1");
+
+    let r1_replay = mcp::process_message_async(&bridge, &call(3, Some("k1"), None)).await.unwrap();
+    assert_eq!(r1_replay["result"]["isError"], false, "{r1_replay}");
+    assert_eq!(std::fs::read_to_string(dir.join("count.txt")).unwrap(), "1", "replay re-executed provider");
+
+    let r2 = mcp::process_message_async(&bridge, &call(4, None, Some("k2"))).await.unwrap();
+    assert_eq!(r2["result"]["isError"], false, "{r2}");
+    assert_eq!(std::fs::read_to_string(dir.join("count.txt")).unwrap(), "2");
+
+    let r3 = mcp::process_message_async(&bridge, &call(5, None, Some("k3"))).await.unwrap();
+    assert_eq!(r3["result"]["isError"], true, "third distinct key must exhaust max_calls=2: {r3}");
+    assert_eq!(std::fs::read_to_string(dir.join("count.txt")).unwrap(), "2");
+
     std::fs::remove_dir_all(&dir).ok();
 }

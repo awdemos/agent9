@@ -4,6 +4,7 @@
 pub mod bridge;
 pub mod config;
 pub mod host;
+pub mod http;
 pub mod mcp;
 
 use std::path::Path;

@@ -1,8 +1,8 @@
 //! Slice 7 tests: sandboxed native providers.
 
-use agent9_capability::{CallContext, CallError, ScopedArtifactWriter};
+use agent9_capability::{CallContext, CallError, Capability, ScopedArtifactWriter};
 use agent9_event::ArtifactStore;
-use agent9_sandbox::{SandboxPolicy, sandboxed};
+use agent9_sandbox::{SandboxPolicy, SandboxedCommand, sandboxed};
 use agent9_types::{CapabilityId, InvocationId, TaskId};
 use std::time::Duration;
 
@@ -499,4 +499,133 @@ async fn workdir_pin_lands_on_pinned_directory() {
         std::path::Path::new(printed),
         sub.canonicalize().unwrap().as_path()
     );
+}
+
+fn python_bin() -> &'static str {
+    if std::path::Path::new("/usr/bin/python3").exists() {
+        "/usr/bin/python3"
+    } else {
+        "/bin/sh"
+    }
+}
+
+#[tokio::test]
+async fn landlock_blocks_read_outside_allowed_root() {
+    let r = root();
+    let outside = root();
+    let canary = "TOP_SECRET_CANARY_9f27a4";
+    let secret_path = outside.join("secret.txt");
+    std::fs::write(&secret_path, canary).unwrap();
+    assert_eq!(std::fs::read_to_string(&secret_path).unwrap(), canary);
+
+    let code = "import sys\ntry:\n    print(open(sys.argv[1]).read())\nexcept Exception as e:\n    print(type(e).__name__, file=sys.stderr)\n    sys.exit(1)\n";
+    let cap = SandboxedCommand::new(
+        CapabilityId::new(50),
+        SandboxPolicy {
+            program: python_bin().into(),
+            base_args: vec!["-c".into(), code.into(), "{arg}".into()],
+            allowed_root: r,
+            env_allow: vec![],
+            timeout: Duration::from_secs(10),
+            max_output_bytes: 8192,
+        },
+    );
+    let out = cap
+        .invoke(
+            serde_json::json!({"args": [secret_path.to_string_lossy()]}),
+            cx(),
+        )
+        .await
+        .unwrap();
+    assert_ne!(out.value["code"], 0, "landlock allowed outside read: {out:?}");
+    assert!(!out.value["stdout"].as_str().unwrap_or("").contains(canary));
+    assert!(out.value["stderr"].as_str().unwrap_or("").contains("PermissionError"));
+}
+
+#[tokio::test]
+async fn landlock_workdir_write_and_extra_ro_opt_in() {
+    let r = root();
+    let outside = root();
+    let canary = "EXTRA_RO_ALLOWED_7712";
+    let secret_path = outside.join("data.txt");
+    std::fs::write(&secret_path, canary).unwrap();
+
+    let write_code = "open('written.txt', 'w').write('inside-ok')\nprint(open('written.txt').read())\n";
+    let writer = SandboxedCommand::new(
+        CapabilityId::new(51),
+        SandboxPolicy {
+            program: python_bin().into(),
+            base_args: vec!["-c".into(), write_code.into()],
+            allowed_root: r.clone(),
+            env_allow: vec![],
+            timeout: Duration::from_secs(10),
+            max_output_bytes: 8192,
+        },
+    );
+    let out = writer
+        .invoke(serde_json::json!({"args": []}), cx())
+        .await
+        .unwrap();
+    assert_eq!(out.value["code"], 0, "{out:?}");
+    assert_eq!(out.value["stdout"], "inside-ok\n");
+    assert_eq!(std::fs::read_to_string(r.join("written.txt")).unwrap(), "inside-ok");
+
+    let read_code = "import sys\nprint(open(sys.argv[1]).read())\n";
+    let reader = SandboxedCommand::new(
+        CapabilityId::new(52),
+        SandboxPolicy {
+            program: python_bin().into(),
+            base_args: vec!["-c".into(), read_code.into(), "{arg}".into()],
+            allowed_root: r,
+            env_allow: vec![],
+            timeout: Duration::from_secs(10),
+            max_output_bytes: 8192,
+        },
+    )
+    .with_extra_ro_paths(vec![secret_path.clone()])
+    .with_idempotency_key_required(true);
+    assert!(matches!(
+        reader.descriptor().idempotency,
+        agent9_types::IdempotencySemantics::KeyRequired
+    ));
+
+    let out = reader
+        .invoke(
+            serde_json::json!({"args": [secret_path.to_string_lossy()], "idempotency_key": "k1"}),
+            cx(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.value["code"], 0, "{out:?}");
+    assert!(out.value["stdout"].as_str().unwrap().contains(canary));
+}
+
+#[tokio::test]
+async fn landlock_opt_out_allows_read_outside_root() {
+    let r = root();
+    let outside = root();
+    let secret_path = outside.join("open.txt");
+    std::fs::write(&secret_path, "opt-out-visible").unwrap();
+    let code = "import sys\nprint(open(sys.argv[1]).read())\n";
+    let cap = SandboxedCommand::new(
+        CapabilityId::new(53),
+        SandboxPolicy {
+            program: python_bin().into(),
+            base_args: vec!["-c".into(), code.into(), "{arg}".into()],
+            allowed_root: r,
+            env_allow: vec![],
+            timeout: Duration::from_secs(10),
+            max_output_bytes: 8192,
+        },
+    )
+    .with_landlock(false);
+    let out = cap
+        .invoke(
+            serde_json::json!({"args": [secret_path.to_string_lossy()]}),
+            cx(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.value["code"], 0, "{out:?}");
+    assert!(out.value["stdout"].as_str().unwrap().contains("opt-out-visible"));
 }

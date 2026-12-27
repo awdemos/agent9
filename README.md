@@ -70,16 +70,34 @@ audit store. Put the shared key in a 0600 file and point both sides at it:
 
 ```sh
 cargo build --release -p agent9-pilot --bins
-# Remote host (bind loopback on ports 18711-18713 and forward via SSH):
+# Remote host (bind loopback on ports 18711+ and forward via SSH):
 agent9-host --config host.json --key-file pilot.key
-# Local MCP client server (stdio JSON-RPC):
+# Shared local MCP daemon over loopback HTTP (recommended for multiple clients):
+agent9-mcp-bridge --config bridge.json --http 127.0.0.1:18720
+# Or per-client stdio JSON-RPC (spawns one bridge per client):
 agent9-mcp-bridge --config bridge.json
+```
+
+Point MCP clients at the shared daemon URL so all sessions share one broker and
+one durable budget per tool (loopback bind only is enforced):
+
+```json
+{"mcpServers": {"agent9": {"url": "http://127.0.0.1:18720/mcp"}}}
 ```
 
 Bridge grants are durable: reopening against the same SQLite store and state file
 rebinds providers and reuses capability tokens, so call budgets persist across
-client restarts. If another live bridge holds the SQLite writer lock, the new
-bridge logs a warning to stderr and falls back to an in-memory broker.
+client restarts. The bridge **fails closed** if the SQLite writer lock is held:
+it refuses to start rather than minting a fresh in-memory budget, unless
+`allow_ephemeral_fallback: true` is set explicitly.
+
+`HostTool` entries configure `program` (run directly, no shell), `base_args` with
+`{arg}` slots (caller `args` count must match the slot count), `env_allow`
+(default `["PATH"]`), `timeout_secs`, `max_output_bytes`, `landlock` (default
+`true`), `extra_ro_paths`, `extra_rw_paths`, and `require_idempotency_key`
+(default `false`; when `true` broker deduplicates retries by `idempotency_key`).
+The bridge forwards MCP `_meta.idempotencyKey` into broker idempotency. The
+bridge exposes an HTTP `/health` endpoint and a loopback-only `/mcp` endpoint.
 
 Note: `forge test` may reuse cached test results from the build store. Use plain
 `cargo test --workspace --all-features` to exercise sandbox syscall tests on the
@@ -112,6 +130,8 @@ MCP is the Model Context Protocol; the adapter speaks JSON-RPC 2.0 over stdio.
 
 ## Native sandbox
 
+- Landlock filesystem confinement is enabled by default on Linux and fails closed if the kernel lacks Landlock. Rules grant read/write on the policy root and `/dev/null`, read-only on system runtime paths (`/usr`, `/lib`, etc.) and `extra_ro_paths`, plus read/write on `extra_rw_paths`. Absolute script files in `base_args` are automatically allowed read-only by `agent9-host`. `with_landlock(false)` or `landlock: false` opts out explicitly.
+- Landlock restricts filesystem paths, not syscalls or network sockets; there is no seccomp filter or mount namespace. Use a container or VM for hostile binaries.
 - Argument templates consume exactly the supplied argument count. Surplus arguments are a validation error before spawn, and a cancellation present at entry prevents spawn entirely.
 - Stdout and stderr are read concurrently by bounded readers that retain at most the configured cap (plus a trimmed one-byte probe), so a runaway producer cannot make the broker buffer an unbounded amount.
 - On Unix each child becomes a session leader, and cancellation, timeout, and drop signal the whole process group by negative pid, so background descendants are reaped with the direct child.

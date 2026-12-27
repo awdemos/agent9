@@ -2,14 +2,20 @@
 //!
 //! Executes a fixed command template in a separate process with:
 //! - a scoped working directory (must exist, must be inside the allowed
-//!   root — no `..` escape),
+//!   root — no `..` escape), pinned by an `openat2` descriptor,
+//! - Landlock filesystem confinement by default on Linux (fail closed if the
+//!   kernel lacks Landlock; opt out with `with_landlock(false)`),
 //! - a scrubbed environment (only explicitly allowed variables pass),
 //! - hard timeout and output caps,
 //! - cancellation that kills the process group.
 //!
-//! This is process-level isolation, not a security boundary against a
-//! malicious binary; `EffectSpec` stays policy metadata (section 6). For
-//! untrusted code, wrap in a container or WASM.
+//! Landlock restricts filesystem paths, not syscalls or network sockets, and
+//! there is no seccomp filter or mount namespace; `EffectSpec` stays policy
+//! metadata (section 6). For hostile kernel exploits or network policy,
+//! combine with a container, VM, or WASM runtime.
+
+#[cfg(target_os = "linux")]
+mod landlock;
 
 use agent9_capability::{CallContext, CallError, Capability, Output};
 use agent9_types::{
@@ -162,6 +168,9 @@ pub struct SandboxedCommand {
     id: CapabilityId,
     policy: SandboxPolicy,
     descriptor: Arc<Descriptor>,
+    landlock: bool,
+    extra_ro_paths: Vec<PathBuf>,
+    extra_rw_paths: Vec<PathBuf>,
     #[cfg(feature = "test-util")]
     panic_capture: std::sync::atomic::AtomicBool,
 }
@@ -188,9 +197,47 @@ impl SandboxedCommand {
             id,
             policy,
             descriptor,
+            landlock: cfg!(target_os = "linux"),
+            extra_ro_paths: Vec::new(),
+            extra_rw_paths: Vec::new(),
             #[cfg(feature = "test-util")]
             panic_capture: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// Wraps the configured command as a trait-object provider.
+    pub fn into_dyn(self) -> Arc<dyn Capability> {
+        Arc::new(self)
+    }
+
+    /// Enables or disables Landlock filesystem confinement (Linux only).
+    pub fn with_landlock(mut self, enabled: bool) -> Self {
+        self.landlock = enabled;
+        self
+    }
+
+    /// Extra read-only paths allowed through Landlock.
+    pub fn with_extra_ro_paths(mut self, paths: Vec<PathBuf>) -> Self {
+        self.extra_ro_paths = paths;
+        self
+    }
+
+    /// Extra read-write paths allowed through Landlock (for example GPU device nodes).
+    pub fn with_extra_rw_paths(mut self, paths: Vec<PathBuf>) -> Self {
+        self.extra_rw_paths = paths;
+        self
+    }
+
+    /// Requires `idempotency_key` on invocations and enables broker replay deduplication.
+    pub fn with_idempotency_key_required(mut self, required: bool) -> Self {
+        let mut d = (*self.descriptor).clone();
+        d.idempotency = if required {
+            IdempotencySemantics::KeyRequired
+        } else {
+            IdempotencySemantics::None
+        };
+        self.descriptor = Arc::new(d);
+        self
     }
 
     /// Test seam: the next invocation's stdout capture task panics after
@@ -305,25 +352,55 @@ impl Capability for SandboxedCommand {
                 cmd.env(var, v);
             }
         }
+        #[cfg(target_os = "linux")]
+        let prepared_ruleset = if self.landlock {
+            let canon_root = self
+                .policy
+                .allowed_root
+                .canonicalize()
+                .map_err(|e| CallError::Denied(format!("sandbox root canonicalize: {e}")))?;
+            Some(
+                landlock::prepare_ruleset(
+                    &canon_root,
+                    &self.extra_ro_paths,
+                    &self.extra_rw_paths,
+                )
+                .map_err(|e| CallError::Denied(format!("landlock ruleset setup failed: {e}")))?,
+            )
+        } else {
+            None
+        };
+        #[cfg(target_os = "linux")]
+        let landlock_fd = prepared_ruleset.as_ref().map(|p| p.ruleset_fd);
+        #[cfg(not(target_os = "linux"))]
+        if self.landlock {
+            return Err(CallError::Denied("landlock requires Linux".into()));
+        }
+
         // Put the child in its own process group so cancellation can signal
         // the whole tree, not just the direct child.
         #[cfg(unix)]
         unsafe {
             let pinned_fd: RawFd = pinned;
+            #[cfg(target_os = "linux")]
+            let ll_fd = landlock_fd;
+            #[cfg(not(target_os = "linux"))]
+            let ll_fd: Option<RawFd> = None;
             cmd.pre_exec(move || {
-                // setsid makes the child a group leader; a failure here is
-                // fatal to isolation, so propagate it.
                 if libc::setsid() == -1 {
                     return Err(io::Error::last_os_error());
                 }
-                // Enter the pinned directory by fd, not path: the fd was
-                // resolved without symlinks before spawn, so this lands on
-                // the exact directory the parent validated even if the path
-                // was replaced between canonicalize and now.
                 if libc::fchdir(pinned_fd) == -1 {
                     return Err(io::Error::last_os_error());
                 }
-                // The fd is no longer needed in the child once we are inside.
+                if let Some(fd) = ll_fd {
+                    if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    if libc::syscall(libc::SYS_landlock_restrict_self, fd, 0u32) != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                }
                 libc::close(pinned_fd);
                 Ok(())
             });
@@ -331,14 +408,14 @@ impl Capability for SandboxedCommand {
         #[cfg(not(unix))]
         let _ = pinned;
 
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| CallError::Provider(format!("spawn: {e}")))?;
-        // The child has the fd it needs; the parent no longer holds it.
+        let spawn_result = cmd.spawn();
+        #[cfg(target_os = "linux")]
+        drop(prepared_ruleset);
         #[cfg(unix)]
         unsafe {
             libc::close(pinned as RawFd);
         }
+        let mut child = spawn_result.map_err(|e| CallError::Provider(format!("spawn: {e}")))?;
         // Past this point the command exists and may already have had side
         // effects, so every failure below is Unknown, never a definite
         // Provider error: a definite failure would release the cost estimate

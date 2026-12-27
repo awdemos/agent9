@@ -38,8 +38,13 @@ pub fn serve_stdio<R: BufRead, W: Write>(
     Ok(())
 }
 
-/// Handles a single decoded JSON-RPC value; returns `None` for notifications.
+/// Sync wrapper around `process_message_async` for the stdio loop thread.
 pub fn process_message(bridge: &Arc<Bridge>, req: &Value, handle: &Handle) -> Option<Value> {
+    handle.block_on(process_message_async(bridge, req))
+}
+
+/// Handles a single decoded JSON-RPC value; returns `None` for notifications.
+pub async fn process_message_async(bridge: &Arc<Bridge>, req: &Value) -> Option<Value> {
     let method = req.get("method").and_then(Value::as_str).unwrap_or("");
     let id = req.get("id").cloned();
     if method.starts_with("notifications/") || id.is_none() {
@@ -69,7 +74,13 @@ pub fn process_message(bridge: &Arc<Bridge>, req: &Value, handle: &Handle) -> Op
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            handle.block_on(bridge.call_tool(name, args))
+            let key = params
+                .get("_meta")
+                .and_then(|m| m.get("idempotencyKey"))
+                .and_then(Value::as_str)
+                .or_else(|| params.get("idempotency_key").and_then(Value::as_str))
+                .map(str::to_owned);
+            bridge.call_tool_with_key(name, args, key).await
         }
         _ => {
             return Some(json!({

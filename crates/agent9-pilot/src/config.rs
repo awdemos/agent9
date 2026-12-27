@@ -37,6 +37,18 @@ pub struct HostTool {
     /// Maximum combined captured stdout/stderr bytes per invocation.
     #[serde(default = "default_max_output_bytes")]
     pub max_output_bytes: usize,
+    /// Apply Landlock filesystem confinement (default true; fails closed if unsupported).
+    #[serde(default = "default_landlock")]
+    pub landlock: bool,
+    /// Extra filesystem paths readable inside the Landlock sandbox.
+    #[serde(default)]
+    pub extra_ro_paths: Vec<PathBuf>,
+    /// Extra filesystem paths readable and writable inside the Landlock sandbox.
+    #[serde(default)]
+    pub extra_rw_paths: Vec<PathBuf>,
+    /// Require caller `idempotency_key` and deduplicate broker invocations by key.
+    #[serde(default)]
+    pub require_idempotency_key: bool,
 }
 
 fn default_env_allow() -> Vec<String> {
@@ -49,6 +61,10 @@ fn default_timeout_secs() -> u64 {
 
 fn default_max_output_bytes() -> usize {
     65536
+}
+
+fn default_landlock() -> bool {
+    true
 }
 
 /// Configuration for `agent9-mcp-bridge`.
@@ -72,6 +88,10 @@ pub struct BridgeConfig {
     pub grant: BridgeGrantLimits,
     /// Remote agent9 servers to expose as MCP tools.
     pub remotes: Vec<RemoteToolEntry>,
+    /// Allow falling back to an ephemeral in-memory broker when SQLite is
+    /// unavailable (default false: fail closed so budgets cannot silently reset).
+    #[serde(default)]
+    pub allow_ephemeral_fallback: bool,
 }
 
 /// Grant budget and expiry for tools exposed by the bridge.

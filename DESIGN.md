@@ -612,6 +612,21 @@ Current provider implementations include:
    so a path swapped after canonicalization cannot redirect the child to a
    different directory.
 
+   On Linux, Landlock filesystem confinement is enabled by default
+   (`SandboxedCommand::with_landlock` or `HostTool.landlock` defaults to true).
+   `landlock::prepare_ruleset` queries the kernel ABI version, builds a ruleset
+   handling the ABI-appropriate filesystem access bits (up to `TRUNCATE`, ABI 3),
+   and grants read/write on the canonical policy root and `/dev/null`,
+   read-only on system runtime paths (`/usr`, `/bin`, `/sbin`, `/lib*`,
+   `/etc/alternatives`, `/etc/ld.so.cache`, `/dev/urandom`) plus
+   `extra_ro_paths`, and read/write on `extra_rw_paths`. Rule fds and the
+   ruleset fd are prepared in the parent and closed via RAII right after spawn;
+   inside `pre_exec` the child runs `setsid()`, `fchdir()` onto the pinned
+   workdir fd, `prctl(PR_SET_NO_NEW_PRIVS, 1)`, and `landlock_restrict_self`
+   before `exec`. Setup failures return `CallError::Denied` before any process
+   spawns. Directory rules include directory rights; non-directory rules carry
+   only file rights to avoid kernel `EINVAL`.
+
    A caller's `args` array length must equal the number of `{arg}` placeholders
    in the configured `base_args`: missing or surplus arguments fail validation
    before spawn so a caller cannot inject extra flags. Only variables in
@@ -622,11 +637,13 @@ Current provider implementations include:
    negative-pid group signalling, with `kill_on_drop(true)`). A cancellation
    token already cancelled on entry prevents spawn entirely.
 
-   This is **process-level isolation, not a security boundary against a
-   malicious binary**. It applies no Landlock or seccomp filter and no mount
-   namespace, so a spawned program can still read or write other paths allowed
-   to the host OS user account. `EffectSpec` remains policy metadata; wrap
-   untrusted code in a container or WASM runtime.
+   This is **process-level filesystem isolation, not a full kernel security
+   boundary against a hostile binary**. Landlock restricts filesystem paths
+   (and optionally TCP in ABI 4, which this policy does not enable); it applies
+   no seccomp syscall filter, no mount namespace, and no network socket rules.
+   A sandboxed program can still make outbound network connections and invoke
+   non-file syscalls as the host OS user. Use a container, VM, or WASM runtime
+   for untrusted hostile code. `EffectSpec` remains policy metadata.
 
 3. **Remote provider**
    The `agent9-remote` crate speaks an authenticated protocol v2: broker
@@ -670,38 +687,58 @@ Current provider implementations include:
      `tools`. Each `HostTool` fixes `program` (executed directly, never via a
      shell), `base_args` with optional `{arg}` slots, `env_allow` (default
      `["PATH"]`), `timeout_secs` (default 60), `max_output_bytes` (default
-     65,536), and `port`. Binding `bind_addr` to `127.0.0.1` and forwarding
-     ports over SSH keeps unencrypted protocol v2 frames off the LAN.
-   - `agent9-mcp-bridge` is a local stdio MCP server (`initialize`,
-     `tools/list`, `tools/call`) that connects to the configured `remotes`
-     (`name`, `description`, `addr`), registers or rebinds each
-     `RemoteCapability` in its local `Broker`, and issues a root grant per
-     remote entry with `Rights::READ | Rights::INVOKE` and `BridgeGrantLimits`
-     (`max_calls`, `max_cost_micros`, `expires_secs` default 86,400, and
-     `max_delegation_depth` default 0). The MCP tool `inputSchema` is the remote
-     provider's `input_schema` (for `agent9-sandbox` tools, an `args` string
-     array plus optional `workdir`), and MCP `arguments` pass verbatim to
-     `Broker::invoke`. Each `RemoteToolEntry` binds one MCP tool name to one
-     remote address and one grant.
+     65,536), and `port`. `landlock` defaults to true; `extra_ro_paths` and
+     `extra_rw_paths` extend Landlock access; absolute script file paths in
+     `base_args` are added automatically to `extra_ro_paths` so scripts outside
+     the workdir root remain readable without becoming writable. Setting
+     `require_idempotency_key: true` sets the provider's
+     `IdempotencySemantics` to `KeyRequired`, propagated through
+     `agent9-remote` to the bridge broker. Binding `bind_addr` to `127.0.0.1`
+     and forwarding ports over SSH keeps unencrypted protocol v2 frames off
+     the LAN.
+   - `agent9-mcp-bridge` runs either as a per-client stdio MCP server (default)
+     or as one shared loopback HTTP daemon with `--http 127.0.0.1:PORT`
+     (`validate_loopback_bind` refuses non-loopback binds and `serve_http`
+     drops non-loopback client IPs). Both speak `initialize`, `ping`,
+     `tools/list`, and `tools/call` (`process_message_async`). The stateless
+     HTTP server accepts `POST /mcp` (single JSON-RPC object or batch, returns
+     `200 application/json` or `202 Accepted` for notification-only payloads),
+     returns `405` for `GET /mcp` (no SSE stream), and serves `GET /health`.
+     It connects to the configured `remotes` (`name`, `description`, `addr`),
+     registers or rebinds each `RemoteCapability` in its local `Broker`, and
+     issues a root grant per remote entry with `Rights::READ | Rights::INVOKE`
+     and `BridgeGrantLimits` (`max_calls`, `max_cost_micros`, `expires_secs`
+     default 86,400, and `max_delegation_depth` default 0). The MCP tool
+     `inputSchema` is the remote provider's `input_schema` (for
+     `agent9-sandbox` tools, an `args` string array plus optional `workdir`),
+     and MCP `arguments` pass to `Broker::invoke`. `call_tool_with_key` also
+     maps MCP `params._meta.idempotencyKey` (or `params.idempotency_key`) into
+     `args.idempotency_key` without overwriting an explicit argument key.
 
    The bridge is a trusted broker-side client, not an isolated agent. Its state
    lives in an exclusive-writer SQLite database (`db_path`, parent directory
    `0700`) and an atomic tmp-and-rename `0600` JSON state file (`state_path`)
    mapping each tool name to its target ID, task ID, and capability token. On
    restart against the same store, `Bridge::open` runs `Broker::recover`,
-   rebinds providers whose descriptors match, and reuses unexpired, unrevoked
-   capability tokens, so call budgets and expiry survive client restarts.
-   Because each tool's grant is shared by the bridge, `max_calls` applies
-   across every MCP client that uses that bridge store.
+   rebinds providers whose descriptors match (`rebind_provider` requires exact
+   descriptor equality, so schema changes require matching descriptors or new
+   targets), and reuses unexpired, unrevoked capability tokens, so call budgets
+   and expiry survive client restarts. Each `max_calls` budget is shared across
+   every MCP client using that bridge.
 
    If the SQLite store cannot be opened or recovered (for example when another
-   live bridge holds the exclusive writer lock), `Bridge::open` logs to stderr,
-   falls back to an ephemeral in-memory broker (`is_persistent() == false`),
-   and skips writing the state file. Grant budgets and counters in that process
-   are then fresh and non-durable. Broker denials become MCP results with
-   `isError: true` and text `agent9 call denied/failed: <error>`; successful
-   calls return the serialized provider value in both `content` and
-   `structuredContent`.
+   live bridge holds the exclusive writer lock), the bridge **fails closed**:
+   `Bridge::open` returns `Err` rather than minting fresh budgets. Only an
+   explicit `allow_ephemeral_fallback: true` in `bridge.json` permits falling
+   back to a non-durable in-memory broker (`is_persistent() == false`) and
+   skipping the state file. For multiple local clients (for example several
+   Kimi Code sessions plus Hermes), run **one** shared HTTP bridge daemon under
+   systemd (for example `agent9-mcp-bridge.service` on `127.0.0.1:18720`) and
+   point each client's MCP config at `"url": "http://127.0.0.1:18720/mcp"`
+   instead of spawning stdio bridges that compete for `db_path`. Broker denials
+   become MCP results with `isError: true` and text
+   `agent9 call denied/failed: <error>`; successful calls return the
+   serialized provider value in both `content` and `structuredContent`.
 
 A future **WASM provider** can support portable, resource-limited tools with explicitly supplied host functions.
 

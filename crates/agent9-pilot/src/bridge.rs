@@ -52,12 +52,18 @@ impl Bridge {
             let opened = open_store_and_recover(&config.db_path);
             match opened {
                 Ok(b) => b,
-                Err(err) => {
+                Err(err) if config.allow_ephemeral_fallback => {
                     eprintln!(
-                        "agent9-mcp-bridge: durable store unavailable ({err}); using ephemeral broker"
+                        "agent9-mcp-bridge: durable store unavailable ({err}); using ephemeral broker (allow_ephemeral_fallback=true)"
                     );
                     persistent = false;
                     Arc::new(Broker::new(EventLog::new(), ArtifactStore::new()))
+                }
+                Err(err) => {
+                    return Err(format!(
+                        "durable store {} unavailable: {err}; refusing ephemeral fallback (set allow_ephemeral_fallback=true to override)",
+                        config.db_path.display()
+                    ));
                 }
             }
         };
@@ -184,12 +190,40 @@ impl Bridge {
     /// Invokes one bridged tool through the local broker, returning an MCP
     /// `CallToolResult` JSON value. Broker denials become `isError: true`.
     pub async fn call_tool(&self, name: &str, args: serde_json::Value) -> serde_json::Value {
+        self.call_tool_with_key(name, args, None).await
+    }
+
+    /// Same as `call_tool`, forwarding an optional MCP `_meta.idempotencyKey`
+    /// (or explicit key) into `args.idempotency_key` without overwriting an
+    /// existing argument-level key.
+    pub async fn call_tool_with_key(
+        &self,
+        name: &str,
+        mut args: serde_json::Value,
+        idempotency_key: Option<String>,
+    ) -> serde_json::Value {
         let Some((_, tool)) = self.tools.iter().find(|(n, _)| n == name) else {
             return serde_json::json!({
                 "content": [{"type": "text", "text": format!("unknown agent9 tool: {name}")}],
                 "isError": true,
             });
         };
+        if let Some(key) = idempotency_key {
+            if key.trim().is_empty() {
+                return serde_json::json!({
+                    "content": [{"type": "text", "text": "idempotency key must not be empty"}],
+                    "isError": true,
+                });
+            }
+            if !args.is_object() {
+                args = serde_json::json!({});
+            }
+            if let Some(map) = args.as_object_mut()
+                && !map.contains_key("idempotency_key")
+            {
+                map.insert("idempotency_key".into(), serde_json::Value::String(key));
+            }
+        }
         match self.broker.invoke(&tool.token, tool.task, args).await {
             Ok(out) => {
                 let pretty = serde_json::to_string_pretty(&out.value)

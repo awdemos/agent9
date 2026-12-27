@@ -1,6 +1,6 @@
 use crate::config::{HostConfig, load_json};
 use agent9_remote::{RemoteCredentials, RemoteServer};
-use agent9_sandbox::sandboxed;
+use agent9_sandbox::SandboxedCommand;
 use agent9_types::CapabilityId;
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
@@ -37,7 +37,22 @@ pub async fn start_servers(config: &HostConfig, key: &str) -> Result<Vec<SocketA
             timeout: Duration::from_secs(tool.timeout_secs),
             max_output_bytes: tool.max_output_bytes,
         };
-        let provider = sandboxed(CapabilityId::new(cap_id), policy);
+        let mut extra_ro = tool.extra_ro_paths.clone();
+        for arg in &tool.base_args {
+            let p = std::path::Path::new(arg);
+            if p.is_absolute() && p.is_file() {
+                let canon = p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+                if !extra_ro.contains(&canon) {
+                    extra_ro.push(canon);
+                }
+            }
+        }
+        let provider = SandboxedCommand::new(CapabilityId::new(cap_id), policy)
+            .with_landlock(tool.landlock)
+            .with_extra_ro_paths(extra_ro)
+            .with_extra_rw_paths(tool.extra_rw_paths.clone())
+            .with_idempotency_key_required(tool.require_idempotency_key)
+            .into_dyn();
         let creds = RemoteCredentials {
             identity,
             key: key_static,
