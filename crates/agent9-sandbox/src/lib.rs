@@ -27,17 +27,17 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
 
-/// `openat2` syscall number (x86_64/aarch64 Linux >= 5.6).
-#[cfg(target_arch = "x86_64")]
-const SYS_OPENAT2: libc::c_long = 437;
-#[cfg(target_arch = "aarch64")]
-const SYS_OPENAT2: libc::c_long = 428;
+/// `openat2` syscall number from the kernel ABI headers for this architecture
+/// (437 on both x86_64 and aarch64 asm-generic; 428 on aarch64 is open_tree).
+const SYS_OPENAT2: libc::c_long = libc::SYS_openat2 as libc::c_long;
 
 /// Kernel `struct open_how` for `openat2`: flags, mode, resolve.
+/// Kernel layout is three `__u64` words; `mode` must be full-width so no
+/// uninitialized padding lands in the upper half of `mode`.
 #[repr(C)]
 struct OpenHow {
     flags: libc::c_ulong,
-    mode: libc::c_uint,
+    mode: libc::c_ulong,
     resolve: libc::c_ulong,
 }
 
@@ -50,9 +50,8 @@ const RESOLVE_NO_SYMLINKS: libc::c_ulong = 0x04;
 /// child to a different directory.
 #[cfg(unix)]
 fn pin_workdir(path: &Path) -> io::Result<RawFd> {
-    // O_PATH is not in libc's openat flag set on all platforms; use the
-    // kernel constant.
-    const O_PATH: libc::c_ulong = 0o4000000;
+    // O_PATH is (1 << 21) = 0o10000000 on Linux asm-generic, not 0o4000000.
+    const O_PATH: libc::c_ulong = libc::O_PATH as libc::c_ulong;
     let c_path = std::ffi::CString::new(path.as_os_str().to_string_lossy().as_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "workdir contains NUL"))?;
     let how = OpenHow {
