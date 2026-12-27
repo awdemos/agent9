@@ -2,7 +2,7 @@
 
 **agent9 is a capability-based RPC broker for sandboxed AI tool calls.**
 
-Built in Rust, it gives agents explicit, revocable authority over local and remote tools rather than ambient access. Its Plan 9 influence is discipline about names and authority, not filesystem compatibility: **a namespace path is only a name; authority comes from a separate, unforgeable capability grant.** Grants carry budgets, expiry, and delegation limits, remote calls travel over an authenticated RPC protocol with cancellation and idempotent reconciliation, and sandboxed providers run with scrubbed environments. See [DESIGN.md](DESIGN.md) for the design; this repo is the implementation.
+Think of it as **RBAC for agents**. Built in Rust, it gives agents explicit, revocable authority over local and remote tools rather than ambient access: each principal receives grants bundling rights over tools, resource scopes, budgets, expiry, and approval rules, and each task sees only the tools mounted into its namespace. **A namespace path is only a name; authority comes from a separate, unforgeable capability grant.** Remote calls travel over an authenticated RPC protocol with cancellation and idempotent reconciliation, and sandboxed providers run with scrubbed environments. See [DESIGN.md](DESIGN.md) for the design; this repo is the implementation.
 
 Terminal demo generated from real runs of `agent9d` and the cross-host MCP pilot (Fedora to DGX Spark): capability grants, budget enforcement, cascading revocation, the hash-chained audit log, sandboxed remote tools on Spark, and environment scrubbing. Full 36-second 720p recording (under 1 MB): [MP4](https://github.com/awdemos/agent9/releases/download/v0.1.0/agent9_demo.mp4) · [WebM](https://github.com/awdemos/agent9/releases/download/v0.1.0/agent9_demo.webm). Click the preview below to play the MP4.
 
@@ -11,6 +11,24 @@ Terminal demo generated from real runs of `agent9d` and the cross-host MCP pilot
 </p>
 
 Rebuild the MP4, WebM, 15-second GIF loop, and poster from recorded real outputs with `python3 scripts/make_demo_video.py` (requires Python 3 with Pillow and NumPy, plus `ffmpeg`; output lands in `target/demo-web/`). Pass `--record` to re-run `agent9d` and refresh the capture, or `--record-mcp-config bridge.json` to record fresh MCP calls against a live `agent9-host`.
+
+## RBAC for agents: what it allows
+
+Classic RBAC answers "which role has which permission on which resource." agent9 enforces that on every tool call and adds the limits autonomous agents need. Policies are expressed as grants (`Rights` plus `GrantLimits`) and derived namespaces rather than a static table of named roles. A derived or delegated child can only narrow its parent's authority, never broaden it.
+
+| RBAC concept | agent9 mechanism | What a human user gets |
+|---|---|---|
+| Subject | `PrincipalId` and task `TaskId` | Identifies which principal is acting; capability tokens are bound to a specific task and checked on every invocation. |
+| Role / permission bundle | Grant with `Rights` (`READ`, `WRITE`, `INVOKE`, `DELEGATE`, `MOUNT`) | Bundles what an agent may do with a tool, including whether it may place it in namespaces or hand it to sub-agents. |
+| Role assignment per job | Derived namespaces (`NamespaceBuilder`, `ChildMount`) | Gives a child task only the tools you mount into its namespace. If `/task/tools/deploy` was not mounted, knowing that path gives the agent nothing. |
+| Resource scoping | `GrantLimits.scopes` (`ResourcePattern` globs such as `/repo/agent9/**`) | Restricts side-effecting calls to declared `resources` inside the granted paths. Child scopes must fit inside parent scopes. |
+| Attribute / argument conditions | `GrantLimits.argument_schema` (JSON Schema) | Narrows allowed call arguments per role, for example `{"properties": {"environment": {"const": "staging"}}}` to allow staging deploys but deny production. |
+| Rate, spend, and lifetime limits | `max_calls`, `max_cost` (exact dollar micro-units), `expires_at`, `max_delegation_depth` | Caps how many times a tool can be called, how much budget it can spend, when authority expires, and how deep sub-agents can delegate. |
+| Human-in-the-loop gates | `Descriptor.approval` (`ApprovalRequirement`: `Never`, `Always`, `WhenDestructive`, `WhenCostExceeds`) and `Broker::grant_approval` | Requires explicit human approval for sensitive or costly calls. Approvals bind to the principal, grant chain, capability version, argument digest, and expiry. |
+| Offboarding / revocation | `ControlPlane::revoke` | Revoking a parent grant cascades to its entire descendant grant tree and cancels its in-flight invocations. |
+| Auditability | Hash-chained `EventLog` with durable `SqliteStore` persistence | Records `CapabilityRequested`, `InvocationAuthorized`, `InvocationDenied`, and revocation events, and verifies the log chain on recovery. |
+
+Only the trusted in-process `ControlPlane` issues, delegates, and revokes grants; agents themselves receive only namespaces and opaque tokens (see [Trust boundary](#trust-boundary)).
 
 ## Getting started
 
@@ -139,7 +157,7 @@ Property tests in `agent9-grant` check accepted schema narrowing against generat
 
 The `agent9d` demo derives a child namespace with only the editor capability. It shows one successful child call, `Denied("call budget exhausted")` on the second call, an absent deploy mount, and `Denied("grant is revoked")` after parent revocation. It also checks the resolved child grant's revocation and cancellation state, prints full-tree revocation events, and verifies and prints the validity of the event hash chain.
 
-The recording at the top of this README plays that run end to end; the full-resolution version is in the v0.1.0 release assets.
+The recording at the top of this README shows those `agent9d` results alongside real cross-host MCP calls to DGX Spark; the full-resolution 36-second MP4 and WebM are in the v0.1.0 release assets.
 
 ## License
 
