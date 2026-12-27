@@ -1,0 +1,268 @@
+use crate::config::{BridgeConfig, RemoteToolEntry, load_json};
+use crate::read_key_file;
+use agent9_broker::{Broker, ControlPlane};
+use agent9_event::{ArtifactStore, EventLog};
+use agent9_grant::in_seconds;
+use agent9_remote::{RemoteCapability, RemoteCredentials};
+use agent9_store::{SqliteStore, Store};
+use agent9_types::{GrantLimits, Money, PrincipalId, Rights, TargetId, TaskId};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Arc;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct SavedBinding {
+    target: TargetId,
+    task: TaskId,
+    token: [u8; 32],
+}
+
+struct BoundTool {
+    description: String,
+    schema: serde_json::Value,
+    token: [u8; 32],
+    task: TaskId,
+}
+
+/// Local capability broker exposing configured remote tools to MCP clients.
+pub struct Bridge {
+    config: BridgeConfig,
+    broker: Arc<Broker>,
+    tools: Vec<(String, BoundTool)>,
+    persistent: bool,
+}
+
+impl Bridge {
+    /// Connects all configured remotes, registers/rebinds them, and restores
+    /// saved capability tokens so grant budgets survive bridge restarts.
+    pub async fn open(config: BridgeConfig) -> Result<Arc<Self>, String> {
+        let key = read_key_file(&config.key_file)?;
+        let identity: &'static str = Box::leak(config.identity.clone().into_boxed_str());
+        let key_static: &'static str = Box::leak(key.into_boxed_str());
+        let creds = RemoteCredentials {
+            identity,
+            key: key_static,
+        };
+
+        let mut persistent = true;
+        let mut saved: HashMap<String, SavedBinding> = HashMap::new();
+
+        let broker: Arc<Broker> = {
+            let opened = open_store_and_recover(&config.db_path);
+            match opened {
+                Ok(b) => b,
+                Err(err) => {
+                    eprintln!(
+                        "agent9-mcp-bridge: durable store unavailable ({err}); using ephemeral broker"
+                    );
+                    persistent = false;
+                    Arc::new(Broker::new(EventLog::new(), ArtifactStore::new()))
+                }
+            }
+        };
+
+        if persistent
+            && let Ok(text) = std::fs::read_to_string(&config.state_path)
+            && let Ok(map) = serde_json::from_str::<HashMap<String, SavedBinding>>(&text)
+        {
+            saved = map;
+        }
+
+        let cp = ControlPlane::new(&broker);
+        let mut tools = Vec::with_capacity(config.remotes.len());
+        for remote in &config.remotes {
+            let cap = RemoteCapability::connect(remote.addr, &creds)
+                .await
+                .map_err(|e| format!("connect remote {} ({}): {e}", remote.name, remote.addr))?;
+            let desc = cap.descriptor();
+
+            let mut target: Option<TargetId> = None;
+            let mut reused: Option<([u8; 32], TaskId)> = None;
+            if persistent
+                && let Some(prev) = saved.get(&remote.name)
+                && broker.rebind_provider(prev.target, cap.clone()).is_ok()
+            {
+                target = Some(prev.target);
+                if let Some(live) = broker.capability(&prev.token) {
+                    let g = live.grant();
+                    if !g.is_expired() && !g.is_revoked() {
+                        reused = Some((prev.token, prev.task));
+                    }
+                }
+            }
+            let target = match target {
+                Some(t) => t,
+                None => broker
+                    .register(cap.clone())
+                    .map_err(|e| format!("register {}: {e}", remote.name))?,
+            };
+
+            let (token, task) = match reused {
+                Some(pair) => pair,
+                None => {
+                    let limits = GrantLimits {
+                        expires_at: in_seconds(config.grant.expires_secs),
+                        max_calls: config.grant.max_calls,
+                        max_cost: config.grant.max_cost_micros.map(|micros| Money { micros }),
+                        max_delegation_depth: config.grant.max_delegation_depth,
+                        argument_schema: None,
+                        scopes: vec![],
+                    };
+                    let grant = cp
+                        .issue_grant(
+                            PrincipalId::new(config.principal_id),
+                            Rights::READ | Rights::INVOKE,
+                            limits,
+                        )
+                        .map_err(|e| format!("issue grant for {}: {e}", remote.name))?;
+                    let cap_handle = cp
+                        .issue_cap(target, grant, TaskId::new(config.task_id))
+                        .map_err(|e| format!("issue cap for {}: {e}", remote.name))?;
+                    (*cap_handle.token_bytes(), cap_handle.task())
+                }
+            };
+
+            if persistent {
+                saved.insert(
+                    remote.name.clone(),
+                    SavedBinding {
+                        target,
+                        task,
+                        token,
+                    },
+                );
+            }
+
+            let schema = serde_json::to_value(&desc.input_schema)
+                .map_err(|e| format!("serialize schema for {}: {e}", remote.name))?;
+            let description = tool_description(remote, &desc.idempotency);
+            tools.push((
+                remote.name.clone(),
+                BoundTool {
+                    description,
+                    schema,
+                    token,
+                    task,
+                },
+            ));
+        }
+
+        if persistent {
+            write_state(&config, &saved)?;
+        }
+
+        Ok(Arc::new(Self {
+            config,
+            broker,
+            tools,
+            persistent,
+        }))
+    }
+
+    /// Whether this bridge owns a durable SQLite store (false means fallback).
+    pub fn is_persistent(&self) -> bool {
+        self.persistent
+    }
+
+    /// Builds the MCP `tools/list` payload.
+    pub fn list_tools(&self) -> serde_json::Value {
+        let arr: Vec<serde_json::Value> = self
+            .tools
+            .iter()
+            .map(|(name, t)| {
+                serde_json::json!({
+                    "name": name,
+                    "description": t.description,
+                    "inputSchema": t.schema,
+                })
+            })
+            .collect();
+        serde_json::json!({ "tools": arr })
+    }
+
+    /// Invokes one bridged tool through the local broker, returning an MCP
+    /// `CallToolResult` JSON value. Broker denials become `isError: true`.
+    pub async fn call_tool(&self, name: &str, args: serde_json::Value) -> serde_json::Value {
+        let Some((_, tool)) = self.tools.iter().find(|(n, _)| n == name) else {
+            return serde_json::json!({
+                "content": [{"type": "text", "text": format!("unknown agent9 tool: {name}")}],
+                "isError": true,
+            });
+        };
+        match self.broker.invoke(&tool.token, tool.task, args).await {
+            Ok(out) => {
+                let pretty = serde_json::to_string_pretty(&out.value)
+                    .unwrap_or_else(|_| out.value.to_string());
+                serde_json::json!({
+                    "content": [{"type": "text", "text": pretty}],
+                    "structuredContent": out.value,
+                    "isError": false,
+                })
+            }
+            Err(err) => serde_json::json!({
+                "content": [{"type": "text", "text": format!("agent9 call denied/failed: {err}")}],
+                "isError": true,
+            }),
+        }
+    }
+
+    /// Path to the durable DB if persistent.
+    pub fn db_path(&self) -> &Path {
+        &self.config.db_path
+    }
+}
+
+fn tool_description(
+    remote: &RemoteToolEntry,
+    _idem: &agent9_types::IdempotencySemantics,
+) -> String {
+    format!(
+        "{} (remote agent9 capability at {}; pass JSON args matching inputSchema)",
+        remote.description, remote.addr
+    )
+}
+
+fn open_store_and_recover(path: &Path) -> Result<Arc<Broker>, String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("create db dir {}: {e}", parent.display()))?;
+    }
+    if let Ok(mut perms) = std::fs::metadata(parent_or_dot(path)).map(|m| m.permissions()) {
+        use std::os::unix::fs::PermissionsExt;
+        perms.set_mode(0o700);
+        let _ = std::fs::set_permissions(parent_or_dot(path), perms);
+    }
+    let store = SqliteStore::open(path).map_err(|e| e.to_string())?;
+    let store_dyn: Arc<dyn Store> = store;
+    let broker = Broker::recover(store_dyn).map_err(|e| e.to_string())?;
+    Ok(Arc::new(broker))
+}
+
+fn parent_or_dot(path: &Path) -> &Path {
+    match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    }
+}
+
+fn write_state(config: &BridgeConfig, saved: &HashMap<String, SavedBinding>) -> Result<(), String> {
+    if let Some(parent) = config.state_path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("create state dir {}: {e}", parent.display()))?;
+    }
+    let tmp = config.state_path.with_extension("json.tmp");
+    let data = serde_json::to_vec_pretty(saved).map_err(|e| e.to_string())?;
+    std::fs::write(&tmp, data).map_err(|e| format!("write state tmp: {e}"))?;
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+    std::fs::rename(&tmp, &config.state_path).map_err(|e| format!("rename state file: {e}"))?;
+    Ok(())
+}
+
+/// Loads `BridgeConfig` from JSON.
+pub fn load_bridge_config(path: &Path) -> Result<BridgeConfig, String> {
+    load_json(path)
+}

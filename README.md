@@ -38,6 +38,30 @@ forge run -p agent9d
 | `agent9-sandbox` | native sandboxed provider with scoped child processes and scrubbed environments |
 | `agent9-mcp` | MCP (Model Context Protocol) stdio adapter presenting server tools as capabilities |
 | `agent9d` | in-process control-plane and broker demo binary |
+| `agent9-pilot` | cross-host pilot: `agent9-host` remote sandbox server and `agent9-mcp-bridge` stdio MCP bridge |
+
+## Cross-host MCP pilot (`agent9-pilot`)
+
+Runs sandboxed tool servers on a remote host (for example DGX Spark) and exposes
+them to MCP clients through a local broker holding grants, budgets, and a SQLite
+audit store. Put the shared key in a 0600 file and point both sides at it:
+
+```sh
+cargo build --release -p agent9-pilot --bins
+# Remote host (bind loopback on ports 18711-18713 and forward via SSH):
+agent9-host --config host.json --key-file pilot.key
+# Local MCP client server (stdio JSON-RPC):
+agent9-mcp-bridge --config bridge.json
+```
+
+Bridge grants are durable: reopening against the same SQLite store and state file
+rebinds providers and reuses capability tokens, so call budgets persist across
+client restarts. If another live bridge holds the SQLite writer lock, the new
+bridge logs a warning to stderr and falls back to an in-memory broker.
+
+Note: `forge test` may reuse cached test results from the build store. Use plain
+`cargo test --workspace --all-features` to exercise sandbox syscall tests on the
+current bare-metal kernel.
 
 ## What the runtime does today
 
