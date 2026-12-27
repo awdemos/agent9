@@ -1,4 +1,6 @@
-# `agent9`: a Plan 9-style agent runtime in Rust
+# `agent9`: a capability-based RPC broker for sandboxed AI tool calls
+
+`agent9` can also be understood as **RBAC for agents**, backed by unforgeable capability tokens rather than ambient role checks. Each principal receives grants that bundle rights over tools, resource scopes, budgets, expiry, and approval rules, and each task sees only a namespace of tools explicitly mounted for it. Section 1.1 maps classic RBAC concepts onto this model.
 
 The central design rule:
 
@@ -80,13 +82,38 @@ The important separation is:
 
 For subagents, delegation means **deriving a smaller namespace from the parent's namespace**, not selecting services from a global registry.
 
+### 1.1 RBAC for agents: access-control model
+
+Human operators can model `agent9` as **role-based access control (RBAC) for agents**. The mapping is:
+
+| RBAC concept | `agent9` mechanism | Where it is enforced |
+|---|---|---|
+| Subject (user or agent) | `PrincipalId` on a `Grant` plus task `TaskId` on capabilities | `agent9-grant` and `agent9-broker`; tokens are task-bound and the task is checked at mount and invocation time |
+| Role / permission bundle | `Rights` bitflags (`READ`, `WRITE`, `INVOKE`, `DELEGATE`, `MOUNT`) plus `GrantLimits` | `agent9-broker` authorization stage of the invocation pipeline |
+| Role assignment per task | `NamespaceBuilder::mount_capability` and `ControlPlane::derive_namespace` with `ChildMount` | `agent9-namespace` and `agent9-broker`; a child namespace contains only selected parent mounts, so unmounted tools are not discoverable |
+| Resource scoping | `GrantLimits.scopes: Vec<ResourcePattern>` | Broker scope checks on side-effecting calls and scope containment in `agent9-grant` during delegation |
+| Attribute or argument conditions | `GrantLimits.argument_schema: Option<schemars::Schema>` | Broker compiles and validates the schema before budget reservation; delegation requires conservative schema narrowing |
+| Session, rate, and spend limits | `GrantLimits.max_calls`, `max_cost`, `expires_at`, `max_delegation_depth` | `agent9-grant` atomic budget reservation across the full ancestor grant chain |
+| Separation of duties / human approval | `Descriptor.approval: ApprovalRequirement` and `Broker::grant_approval` | `agent9-broker` approval gate bound to principal, grant chain, capability ID and version, request digest, and expiry |
+| Offboarding / revocation | `ControlPlane::revoke` and `Broker::cancel_in_flight` | `agent9-grant` and `agent9-broker` revoke the live descendant grant tree under shared tree and budget locks and signal grant cancellation tokens |
+| Audit and accountability | BLAKE3 hash-chained `EventLog` and content-addressed `ArtifactStore` | `agent9-event` and `agent9-store`, verified during `Broker::recover` |
+
+Differences from a classic RBAC server to keep in mind:
+
+- **Grants, not a named-role table.** Roles are not stored as named rows mapped to users. A "role" is a policy bundle expressed as a grant (`Rights` plus `GrantLimits`) and the set of namespace mounts it is attached to. Two principals can hold independently budgeted grants derived from the same policy template.
+- **Capability tokens are the runtime credential.** A role check by name alone would be ambient authority. Every call presents an unforgeable random 256-bit token resolved through the broker's private registry, bound to both a grant and a task.
+- **Attenuation is built into delegation.** Classic RBAC requires an admin to assign a less-privileged role to a sub-agent. In `agent9`, a parent with `DELEGATE` rights can issue or derive a strictly narrower grant itself and can never broaden rights, scopes, budgets, or lifetime in doing so.
+- **Scope checks bind to declared resources.** When a grant in the ancestor chain declares `scopes`, any provider whose descriptor sets `mutates_state`, `external_side_effects`, or `potentially_irreversible` must receive an `args.resources` array of concrete, wildcard-free paths. Each path must match at least one scope pattern in every scoped grant in the chain. A missing or empty `resources` array is denied for those calls.
+
+Only the trusted in-process `ControlPlane`, `Broker::register`, `Broker::rebind_provider`, and `Broker::grant_approval` can mint or alter authority. Agents receive namespaces and tokens, never broker or control-plane handles.
+
 ## 2. Core Rust model
 
-This is an illustrative API rather than a complete implementation:
+The core types below are simplified for readability; `agent9-types` and `agent9-capability` define the exact field visibility and methods:
 
 ```rust
 use async_trait::async_trait;
-use schemars::schema::RootSchema;
+use schemars::Schema;
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
@@ -113,9 +140,9 @@ pub struct GrantLimits {
     pub max_cost: Option<Money>,
     pub max_delegation_depth: u8,
 
-    // Can narrow otherwise-valid arguments:
-    // production_deploy => {"environment": {"const": "staging"}}
-    pub argument_schema: Option<RootSchema>,
+    // Can narrow otherwise-valid arguments, for example:
+    // {"properties": {"environment": {"const": "staging"}}}
+    pub argument_schema: Option<Schema>,
 
     // Repository paths, network destinations, confidentiality labels, etc.
     pub scopes: Vec<ResourcePattern>,
@@ -180,8 +207,8 @@ pub struct EffectSpec {
 pub struct Descriptor {
     pub id: CapabilityId,
     pub version: String,
-    pub input_schema: RootSchema,
-    pub output_schema: RootSchema,
+    pub input_schema: Schema,
+    pub output_schema: Schema,
     pub effects: EffectSpec,
     pub approval: ApprovalRequirement,
     pub idempotency: IdempotencySemantics,
@@ -223,7 +250,7 @@ The broker privately maps `TargetId` to `Arc<dyn Capability>`. Consequently, rec
 
 ### Typed capabilities at the provider boundary
 
-Providers should not have to manipulate untyped JSON everywhere. Add an adapter around typed implementations:
+Providers do not have to manipulate untyped JSON everywhere. `TypedAdapter` in `agent9-capability` erases a typed implementation into the dynamic `Capability` trait:
 
 ```rust
 #[async_trait]
@@ -236,7 +263,7 @@ pub trait TypedCapability: Send + Sync + 'static {
     async fn call(
         &self,
         input: Self::Input,
-        cx: CallContext,
+        cx: &CallContext,
     ) -> Result<Self::Output, CallError>;
 }
 ```
@@ -372,6 +399,7 @@ resolve registered token and provider
   → check grant authority and capability task
   → evaluate policy and approval
   → compile and enforce grant argument constraints
+  → enforce resource scope containment on declared resources
   → construct the invocation deadline
   → replay or reserve the idempotency key
   → commit Reserved, exact ancestor-chain estimates, ApprovalGranted when
@@ -509,9 +537,12 @@ Revocation can reliably prevent new invocations and request cancellation of runn
 
 ## 7. Provenance and observability
 
-Use an append-only event stream containing events such as:
+The append-only event log (`agent9_event::Event`) records these 19 event kinds:
 
 ```text
+ProviderRegistered
+CapabilityIssued
+ApprovalIssued
 NamespaceConstructed
 NamespaceDerived
 NamespaceDerivationFailed
@@ -571,18 +602,31 @@ Current provider implementations include:
    The `agent9-provider` crate contains test and demo providers.
 
 2. **Native provider with sandboxing**
-   The `agent9-sandbox` crate executes scoped child processes with scrubbed
-   environments and working-directory containment. Argument templates consume
-   exactly the supplied argument count, surplus arguments are rejected before
-   spawn, and a cancellation present at entry prevents spawn. Stdout and stderr
-   are read concurrently by bounded readers capped at the configured limit, so a
-   runaway producer cannot make the broker buffer unbounded data. On Unix each
-   child becomes a session leader and cancellation, timeout, and drop signal the
-   whole process group, so background descendants are reaped with the direct
-   child. The validated working directory is canonicalized once and never
-   re-resolved; a concurrent swap of the canonical directory remains a
-   residual risk bounded by the root's write permissions (open-descriptor
-   pin is future hardening).
+   The `agent9-sandbox` crate executes a fixed command template in a child
+   process with working-directory containment and a scrubbed environment.
+   A workdir must exist and canonicalize inside the policy root. On Unix the
+   provider opens it with `openat2` (`O_PATH`, `RESOLVE_NO_SYMLINKS`) using
+   `libc::SYS_openat2` and a full-width kernel `open_how` layout, verifies with
+   `fstat` that the descriptor is a directory, and pins it. The child calls
+   `setsid()` and `fchdir()` onto that descriptor in `pre_exec` before `exec`,
+   so a path swapped after canonicalization cannot redirect the child to a
+   different directory.
+
+   A caller's `args` array length must equal the number of `{arg}` placeholders
+   in the configured `base_args`: missing or surplus arguments fail validation
+   before spawn so a caller cannot inject extra flags. Only variables in
+   `env_allow` (default `["PATH"]`) pass through `env_clear()`. Stdin is null,
+   stdout and stderr are read concurrently by bounded readers capped at the
+   configured limit (default 65,536 bytes), timeouts default to 60 seconds, and
+   cancellation, timeout, or drop kills the process group (`setsid` plus
+   negative-pid group signalling, with `kill_on_drop(true)`). A cancellation
+   token already cancelled on entry prevents spawn entirely.
+
+   This is **process-level isolation, not a security boundary against a
+   malicious binary**. It applies no Landlock or seccomp filter and no mount
+   namespace, so a spawned program can still read or write other paths allowed
+   to the host OS user account. `EffectSpec` remains policy metadata; wrap
+   untrusted code in a container or WASM runtime.
 
 3. **Remote provider**
    The `agent9-remote` crate speaks an authenticated protocol v2: broker
@@ -595,6 +639,16 @@ Current provider implementations include:
    closure cancels outstanding calls, and provider completion finalizes
    independently of progress forwarding.
 
+   On the wire, protocol v2 uses 4-byte big-endian length-prefixed JSON frames
+   capped by `MAX_FRAME_BYTES` with an explicit protocol version in `Hello`.
+   `Invoke` carries an invocation ID, optional idempotency key, and request
+   digest; `Cancel` cancels an in-flight invocation by ID; `Reconcile` queries
+   the committed outcome of an idempotency key without re-running the provider.
+   The handshake proves possession of the shared key via mutual BLAKE3
+   challenge-response but **does not encrypt traffic**. Deployments on
+   untrusted networks must wrap the transport in loopback, SSH port forwarding,
+   or a TLS tunnel.
+
 4. **MCP provider**
    The `agent9-mcp` crate presents MCP server tools as capabilities while the
    broker owns grants, approval, budgets, provenance, and revocation. MCP
@@ -606,6 +660,49 @@ Current provider implementations include:
    dispatch is `CallError::Unknown`. Presenting MCP resources as namespace
    resources remains future work.
 
+5. **Cross-host pilot (`agent9-pilot`)**
+   Two binaries package remote sandboxed providers and a local broker into a
+   cross-host MCP bridge:
+
+   - `agent9-host` serves one `RemoteServer` per configured tool on its own TCP
+     port, authenticated by a shared-key broker identity. `host.json`
+     (`HostConfig`) sets `bind_addr`, `identity`, the workdir policy `root`, and
+     `tools`. Each `HostTool` fixes `program` (executed directly, never via a
+     shell), `base_args` with optional `{arg}` slots, `env_allow` (default
+     `["PATH"]`), `timeout_secs` (default 60), `max_output_bytes` (default
+     65,536), and `port`. Binding `bind_addr` to `127.0.0.1` and forwarding
+     ports over SSH keeps unencrypted protocol v2 frames off the LAN.
+   - `agent9-mcp-bridge` is a local stdio MCP server (`initialize`,
+     `tools/list`, `tools/call`) that connects to the configured `remotes`
+     (`name`, `description`, `addr`), registers or rebinds each
+     `RemoteCapability` in its local `Broker`, and issues a root grant per
+     remote entry with `Rights::READ | Rights::INVOKE` and `BridgeGrantLimits`
+     (`max_calls`, `max_cost_micros`, `expires_secs` default 86,400, and
+     `max_delegation_depth` default 0). The MCP tool `inputSchema` is the remote
+     provider's `input_schema` (for `agent9-sandbox` tools, an `args` string
+     array plus optional `workdir`), and MCP `arguments` pass verbatim to
+     `Broker::invoke`. Each `RemoteToolEntry` binds one MCP tool name to one
+     remote address and one grant.
+
+   The bridge is a trusted broker-side client, not an isolated agent. Its state
+   lives in an exclusive-writer SQLite database (`db_path`, parent directory
+   `0700`) and an atomic tmp-and-rename `0600` JSON state file (`state_path`)
+   mapping each tool name to its target ID, task ID, and capability token. On
+   restart against the same store, `Bridge::open` runs `Broker::recover`,
+   rebinds providers whose descriptors match, and reuses unexpired, unrevoked
+   capability tokens, so call budgets and expiry survive client restarts.
+   Because each tool's grant is shared by the bridge, `max_calls` applies
+   across every MCP client that uses that bridge store.
+
+   If the SQLite store cannot be opened or recovered (for example when another
+   live bridge holds the exclusive writer lock), `Bridge::open` logs to stderr,
+   falls back to an ephemeral in-memory broker (`is_persistent() == false`),
+   and skips writing the state file. Grant budgets and counters in that process
+   are then fresh and non-durable. Broker denials become MCP results with
+   `isError: true` and text `agent9 call denied/failed: <error>`; successful
+   calls return the serialized provider value in both `content` and
+   `structuredContent`.
+
 A future **WASM provider** can support portable, resource-limited tools with explicitly supplied host functions.
 
 The security tests insert approvals through `Broker::grant_approval`, a
@@ -614,7 +711,9 @@ implement the same provider
 interface, but their responses must be authenticated machine-readable
 decisions, not merely text saying "approved."
 
-## 9. Suggested crate boundaries
+## 9. Crate boundaries
+
+These crates exist in the workspace today:
 
 ```text
 agent9-types        Fallible IDs, paths, descriptors, protocol messages
@@ -628,6 +727,7 @@ agent9-provider     In-process test and demo providers
 agent9-remote       Remote transport, streaming, cancellation, and reconciliation
 agent9-sandbox      Native scoped child-process providers
 agent9-mcp          MCP tool adapter
+agent9-pilot        Cross-host pilot: agent9-host server and agent9-mcp-bridge stdio bridge
 agent9d             In-process control-plane and broker demo
 ```
 
@@ -645,6 +745,7 @@ The implementation followed this vertical-slice order:
 6. Remote providers, streaming, cancellation, and reconciliation.
 7. Sandboxing and MCP interoperability.
 8. Shared durable storage, stable identity recovery, and invocation reconciliation.
+9. Cross-host deployment pilot (`agent9-host` and `agent9-mcp-bridge`) with durable bridge grants and fd-pinned sandbox working directories.
 
 Security tests verify that unmounted capabilities are unreachable, child grants
 cannot escalate, revoking a parent revokes descendants, approvals cannot be

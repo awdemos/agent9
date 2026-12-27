@@ -1,6 +1,5 @@
-//! In-process providers for the first vertical slice (DESIGN.md section 8,
-//! item 1: native sandboxed providers come later; these stand in for
-//! compilers, tests, and reviewers in tests and the demo daemon).
+//! In-process test and demo providers (DESIGN.md section 8, item 1). They stand
+//! in for compilers, tests, and reviewers in tests and the demo daemon.
 
 use agent9_capability::{
     CallContext, CallError, CapabilityMetadata, TypedAdapter, TypedCapability,

@@ -1,4 +1,4 @@
-//! Native sandboxed provider (DESIGN.md section 8, item 1).
+//! Native sandboxed provider (DESIGN.md section 8, item 2).
 //!
 //! Executes a fixed command template in a separate process with:
 //! - a scoped working directory (must exist, must be inside the allowed

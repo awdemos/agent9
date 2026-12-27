@@ -1,4 +1,4 @@
-//! MCP interoperability (DESIGN.md section 8, item 3).
+//! MCP interoperability (DESIGN.md section 8, item 4).
 //!
 //! An adapter that speaks MCP over stdio (newline-delimited JSON-RPC 2.0)
 //! and presents each server tool as an ordinary `Capability`. The broker

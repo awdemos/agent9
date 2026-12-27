@@ -28,7 +28,7 @@ Classic RBAC answers "which role has which permission on which resource." agent9
 | Offboarding / revocation | `ControlPlane::revoke` | Revoking a parent grant cascades to its entire descendant grant tree, revoking descendant grants and signalling their cancellation tokens. |
 | Auditability | Hash-chained `EventLog` with durable `SqliteStore` persistence | Records `CapabilityRequested`, `InvocationAuthorized`, `InvocationDenied`, and revocation events, and verifies the log chain on recovery. |
 
-Only the trusted in-process `ControlPlane` issues, delegates, and revokes grants; agents themselves receive only namespaces and opaque tokens (see [Trust boundary](#trust-boundary)).
+Only the trusted in-process `ControlPlane` issues, delegates, and revokes grants; agents themselves receive only namespaces and opaque tokens (see [Trust boundary](#trust-boundary)). Enforcement points and cross-host pilot details are in [DESIGN.md section 1.1](DESIGN.md#11-rbac-for-agents-access-control-model).
 
 ## Getting started
 
