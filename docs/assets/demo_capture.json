@@ -1,0 +1,201 @@
+{
+  "description": "Real outputs: `cargo run -q -p agent9d` and MCP stdio calls through agent9-mcp-bridge to agent9-host on DGX Spark (temporary grant max_calls=1).",
+  "agent9d_stdout": "child first invoke: {\"echoed\":\"hello child\"}\nchild second invoke: Denied(\"call budget exhausted\")\nchild deploy mount: absent\nchild after parent revoke: Denied(\"grant is revoked\")\n\n--- event log (19 entries) ---\n  0 ProviderRegistered { target: TargetId(1), capability: CapabilityId(0), version: \"0.1.0\" }\n  1 ProviderRegistered { target: TargetId(3), capability: CapabilityId(2), version: \"0.1.0\" }\n  2 GrantIssued { grant: GrantId(4), principal: PrincipalId(1), parent: None }\n  3 CapabilityIssued { target: TargetId(1), grant: GrantId(4), task: TaskId(1) }\n  4 CapabilityIssued { target: TargetId(3), grant: GrantId(4), task: TaskId(1) }\n  5 GrantDelegated { grant: GrantId(5), parent: GrantId(4) }\n  6 CapabilityIssued { target: TargetId(1), grant: GrantId(5), task: TaskId(2) }\n  7 NamespaceConstructed { task: TaskId(2), generation: 1 }\n  8 NamespaceDerived { task: TaskId(2), generation: 1, parent_task: TaskId(1), parent_generation: 1, grants: [GrantId(5)] }\n  9 CapabilityRequested { invocation: InvocationId(6), task: TaskId(2), capability: CapabilityId(0), version: \"0.1.0\", principal: PrincipalId(2), grant: GrantId(5), request_digest: \"9ba8004e2469706ba1951577ca0b2566d02587ed9438298b90b7dbeb6226f9d7\" }\n 10 InvocationAuthorized { invocation: InvocationId(6) }\n 11 InvocationStarted { invocation: InvocationId(6) }\n 12 InvocationSucceeded { invocation: InvocationId(6), terminal: Succeeded }\n 13 CapabilityRequested { invocation: InvocationId(7), task: TaskId(2), capability: CapabilityId(0), version: \"0.1.0\", principal: PrincipalId(2), grant: GrantId(5), request_digest: \"67ec409c83232a04fa5cf23b72bfb67bc5816a9b8552b84c48be4b531dac4d9a\" }\n 14 InvocationDenied { invocation: InvocationId(7), reason: \"call budget exhausted\" }\n 15 GrantRevoked { grant: GrantId(4) }\n 16 GrantRevoked { grant: GrantId(5) }\n 17 CapabilityRequested { invocation: InvocationId(8), task: TaskId(2), capability: CapabilityId(0), version: \"0.1.0\", principal: PrincipalId(2), grant: GrantId(5), request_digest: \"5ab56f4fcc7346d31727135bb79bea9d0540fdd1357073998b10e69b7d546325\" }\n 18 InvocationDenied { invocation: InvocationId(8), reason: \"grant is revoked\" }\nevent chain: valid\n",
+  "mcp_grant_max_calls": 1,
+  "mcp_pairs": [
+    {
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+          "protocolVersion": "2024-11-05",
+          "capabilities": {},
+          "clientInfo": {
+            "name": "demo",
+            "version": "1"
+          }
+        }
+      },
+      "response": {
+        "id": 1,
+        "jsonrpc": "2.0",
+        "result": {
+          "capabilities": {
+            "tools": {
+              "listChanged": false
+            }
+          },
+          "protocolVersion": "2024-11-05",
+          "serverInfo": {
+            "name": "agent9-mcp-bridge",
+            "version": "0.1.0"
+          }
+        }
+      }
+    },
+    {
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/list"
+      },
+      "response": {
+        "id": 2,
+        "jsonrpc": "2.0",
+        "result": {
+          "tools": [
+            {
+              "description": "Spark system summary (remote agent9 capability at 127.0.0.1:18711; pass JSON args matching inputSchema)",
+              "inputSchema": {
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "properties": {
+                  "args": {
+                    "description": "Substituted into `{arg}` placeholders, in order.",
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "workdir": {
+                    "default": null,
+                    "description": "Working directory, relative to the policy root or absolute inside it.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "args"
+                ],
+                "title": "RunIn",
+                "type": "object"
+              },
+              "name": "spark_info"
+            },
+            {
+              "description": "Sandbox env (remote agent9 capability at 127.0.0.1:18713; pass JSON args matching inputSchema)",
+              "inputSchema": {
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "properties": {
+                  "args": {
+                    "description": "Substituted into `{arg}` placeholders, in order.",
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "workdir": {
+                    "default": null,
+                    "description": "Working directory, relative to the policy root or absolute inside it.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "args"
+                ],
+                "title": "RunIn",
+                "type": "object"
+              },
+              "name": "spark_sandbox_env"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {
+          "name": "spark_info",
+          "arguments": {
+            "args": []
+          }
+        }
+      },
+      "response": {
+        "id": 3,
+        "jsonrpc": "2.0",
+        "result": {
+          "content": [
+            {
+              "text": "{\n  \"code\": 0,\n  \"stderr\": \"\",\n  \"stdout\": \"{\\n  \\\"host\\\": \\\"spark-bd2c\\\",\\n  \\\"arch\\\": \\\"aarch64\\\",\\n  \\\"kernel\\\": \\\"7.0.0-1027-nvidia\\\",\\n  \\\"cpus\\\": 20,\\n  \\\"loadavg_1m\\\": 0.25,\\n  \\\"mem_total_mib\\\": 126141,\\n  \\\"mem_available_mib\\\": 18223,\\n  \\\"uid\\\": 1000\\n}\\n\",\n  \"truncated\": false\n}",
+              "type": "text"
+            }
+          ],
+          "isError": false,
+          "structuredContent": {
+            "code": 0,
+            "stderr": "",
+            "stdout": "{\n  \"host\": \"spark-bd2c\",\n  \"arch\": \"aarch64\",\n  \"kernel\": \"7.0.0-1027-nvidia\",\n  \"cpus\": 20,\n  \"loadavg_1m\": 0.25,\n  \"mem_total_mib\": 126141,\n  \"mem_available_mib\": 18223,\n  \"uid\": 1000\n}\n",
+            "truncated": false
+          }
+        }
+      }
+    },
+    {
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "tools/call",
+        "params": {
+          "name": "spark_info",
+          "arguments": {
+            "args": []
+          }
+        }
+      },
+      "response": {
+        "id": 4,
+        "jsonrpc": "2.0",
+        "result": {
+          "content": [
+            {
+              "text": "agent9 call denied/failed: denied: call budget exhausted",
+              "type": "text"
+            }
+          ],
+          "isError": true
+        }
+      }
+    },
+    {
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 5,
+        "method": "tools/call",
+        "params": {
+          "name": "spark_sandbox_env",
+          "arguments": {
+            "args": []
+          }
+        }
+      },
+      "response": {
+        "id": 5,
+        "jsonrpc": "2.0",
+        "result": {
+          "content": [
+            {
+              "text": "{\n  \"code\": 0,\n  \"stderr\": \"\",\n  \"stdout\": \"{\\n  \\\"LC_CTYPE\\\": \\\"C.UTF-8\\\",\\n  \\\"PATH\\\": \\\"/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/usr/local/games:/snap/bin\\\"\\n}\\n\",\n  \"truncated\": false\n}",
+              "type": "text"
+            }
+          ],
+          "isError": false,
+          "structuredContent": {
+            "code": 0,
+            "stderr": "",
+            "stdout": "{\n  \"LC_CTYPE\": \"C.UTF-8\",\n  \"PATH\": \"/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/usr/local/games:/snap/bin\"\n}\n",
+            "truncated": false
+          }
+        }
+      }
+    }
+  ]
+}

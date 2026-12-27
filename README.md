@@ -4,11 +4,13 @@
 
 Built in Rust, it gives agents explicit, revocable authority over local and remote tools rather than ambient access. Its Plan 9 influence is discipline about names and authority, not filesystem compatibility: **a namespace path is only a name; authority comes from a separate, unforgeable capability grant.** Grants carry budgets, expiry, and delegation limits, remote calls travel over an authenticated RPC protocol with cancellation and idempotent reconciliation, and sandboxed providers run with scrubbed environments. See [DESIGN.md](DESIGN.md) for the design; this repo is the implementation.
 
-A terminal recording of the `agent9d` demo run (amber phosphor CRT style, generated from the real demo output). Full 62-second version: [release v0.1.0](https://github.com/awdemos/agent9/releases/tag/v0.1.0).
+Terminal demo generated from real runs of `agent9d` and the cross-host MCP pilot (Fedora to DGX Spark): capability grants, budget enforcement, cascading revocation, the hash-chained audit log, sandboxed remote tools on Spark, and environment scrubbing. Full 36-second 720p recording (under 1 MB): [MP4](https://github.com/awdemos/agent9/releases/download/v0.1.0/agent9_demo.mp4) · [WebM](https://github.com/awdemos/agent9/releases/download/v0.1.0/agent9_demo.webm). Click the preview below to play the MP4.
 
 <p align="center">
-  <img src="docs/assets/agent9_demo_preview.gif" alt="agent9 demo" width="640">
+  <a href="https://github.com/awdemos/agent9/releases/download/v0.1.0/agent9_demo.mp4"><img src="docs/assets/agent9_demo_preview.gif" alt="agent9 demo: capability grants, budgets, cascading revocation, and sandboxed remote tools on Spark" width="800"></a>
 </p>
+
+Rebuild the MP4, WebM, 15-second GIF loop, and poster from recorded real outputs with `python3 scripts/make_demo_video.py` (requires Python 3 with Pillow and NumPy, plus `ffmpeg`; output lands in `target/demo-web/`). Pass `--record` to re-run `agent9d` and refresh the capture, or `--record-mcp-config bridge.json` to record fresh MCP calls against a live `agent9-host`.
 
 ## Getting started
 
