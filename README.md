@@ -44,6 +44,21 @@ forge run -p agent9d
 
 `--all-features` is required for the standard test run: it enables the `test-util` crash-recovery suite and the gated fault-injection seams used by the regression witnesses. Production builds do not enable it.
 
+### CI and releases (Dagger only)
+
+CI and release builds use **Dagger only** (no GitHub Actions workflows). Pipelines live in `ci/dagger/` and run against a pinned Rust container (`rust:1.93.1`) using the local Podman/Docker socket (`DOCKER_HOST`) and the repo `.venv` (`dagger-io`):
+
+```sh
+# CI gate: workspace tests plus clippy -D warnings in Dagger
+PYTHONPATH= .venv/bin/python ci/dagger/ci.py
+
+# Release build: agent9d, agent9-host, agent9-mcp-bridge for x86_64 and aarch64 + SHA256SUMS
+PYTHONPATH= .venv/bin/python ci/dagger/release.py --tag v0.2.0
+
+# Create/update the GitHub Release and upload Dagger-built artifacts via gh
+PYTHONPATH= .venv/bin/python ci/dagger/release.py --tag v0.2.0 --create-release --upload
+```
+
 ## Crates
 
 | crate | role |
