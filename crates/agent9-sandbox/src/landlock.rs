@@ -3,8 +3,13 @@ use std::io;
 use std::os::fd::RawFd;
 use std::path::{Path, PathBuf};
 
+use crate::NetworkPolicy;
+
 const LANDLOCK_CREATE_RULESET_VERSION: u32 = 1;
 const LANDLOCK_RULE_PATH_BENEATH: u32 = 1;
+const LANDLOCK_RULE_NET_PORT: u32 = 2;
+const LANDLOCK_ACCESS_NET_BIND_TCP: u64 = 1 << 0;
+const LANDLOCK_ACCESS_NET_CONNECT_TCP: u64 = 1 << 1;
 
 const ACCESS_FS_EXECUTE: u64 = 1 << 0;
 const ACCESS_FS_WRITE_FILE: u64 = 1 << 1;
@@ -32,6 +37,12 @@ struct RulesetAttr {
 struct PathBeneathAttr {
     allowed_access: u64,
     parent_fd: libc::c_int,
+}
+
+#[repr(C)]
+struct NetPortAttr {
+    allowed_access: u64,
+    port: u64,
 }
 
 /// Owns the parent-side Landlock fds until the child has been spawned.
@@ -114,6 +125,7 @@ pub fn prepare_ruleset(
     allowed_root: &Path,
     extra_ro: &[PathBuf],
     extra_rw: &[PathBuf],
+    network: &NetworkPolicy,
 ) -> io::Result<PreparedRuleset> {
     let abi = unsafe {
         libc::syscall(
@@ -126,10 +138,30 @@ pub fn prepare_ruleset(
     if abi <= 0 {
         return Err(io::Error::last_os_error());
     }
-    let handled_mask = handled_fs_mask(abi as u64);
+    let abi_num = abi as u64;
+    let handled_mask = handled_fs_mask(abi_num);
+    let handled_net = match network {
+        NetworkPolicy::Full => 0,
+        NetworkPolicy::None => {
+            if abi_num >= 4 {
+                LANDLOCK_ACCESS_NET_BIND_TCP | LANDLOCK_ACCESS_NET_CONNECT_TCP
+            } else {
+                0
+            }
+        }
+        NetworkPolicy::TcpPorts(_) => {
+            if abi_num < 4 {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "tcp_ports policy requires Landlock ABI >= 4",
+                ));
+            }
+            LANDLOCK_ACCESS_NET_BIND_TCP | LANDLOCK_ACCESS_NET_CONNECT_TCP
+        }
+    };
     let attr = RulesetAttr {
         handled_access_fs: handled_mask,
-        handled_access_net: 0,
+        handled_access_net: handled_net,
     };
     let ruleset_fd = unsafe {
         libc::syscall(
@@ -193,6 +225,26 @@ pub fn prepare_ruleset(
     for p in extra_rw {
         let c = p.canonicalize()?;
         add_rule(out.ruleset_fd, &mut out.path_fds, &c, true, handled_mask)?;
+    }
+    if let NetworkPolicy::TcpPorts(ports) = network {
+        for port in ports {
+            let rule = NetPortAttr {
+                allowed_access: LANDLOCK_ACCESS_NET_CONNECT_TCP,
+                port: u64::from(*port),
+            };
+            let rc = unsafe {
+                libc::syscall(
+                    libc::SYS_landlock_add_rule,
+                    out.ruleset_fd,
+                    LANDLOCK_RULE_NET_PORT,
+                    &rule as *const NetPortAttr,
+                    0u32,
+                )
+            };
+            if rc != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
     }
     Ok(out)
 }

@@ -46,10 +46,13 @@ namespaces and opaque tokens.
 The `agent9-store` crate supplies the shared `Store` transaction boundary used
 by the broker, event log, and artifact store. `SqliteStore::open(path)` creates
 or opens schema v1 and returns `Result<Arc<SqliteStore>, StoreError>`. It uses
-WAL journaling with `synchronous=NORMAL`, exclusive locking, and no busy wait.
-This targets process crashes, not host power-loss durability. A second live
-writer is rejected, while process termination releases the lock for a later
-process. Newer schemas are rejected and no online migration is performed.
+WAL journaling with `synchronous=NORMAL`, exclusive locking, and no busy wait
+(`SqliteStore::open_with_sync(path, true)` selects `synchronous=FULL`, and the
+bridge exposes `db_synchronous_full: true`, flushing WAL commits for host
+power-loss durability). The default targets process crashes; `FULL` adds
+power-loss durability at higher commit latency. A second live writer is rejected,
+while process termination releases the lock for a later process. Newer schemas
+are rejected and no online migration is performed.
 
 A typical persistent setup is fallible at every storage and authority step:
 
@@ -637,13 +640,35 @@ Current provider implementations include:
    negative-pid group signalling, with `kill_on_drop(true)`). A cancellation
    token already cancelled on entry prevents spawn entirely.
 
-   This is **process-level filesystem isolation, not a full kernel security
-   boundary against a hostile binary**. Landlock restricts filesystem paths
-   (and optionally TCP in ABI 4, which this policy does not enable); it applies
-   no seccomp syscall filter, no mount namespace, and no network socket rules.
-   A sandboxed program can still make outbound network connections and invoke
-   non-file syscalls as the host OS user. Use a container, VM, or WASM runtime
-   for untrusted hostile code. `EffectSpec` remains policy metadata.
+   On Linux the child also installs a classic BPF seccomp filter via
+   `prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER)` after `PR_SET_NO_NEW_PRIVS=1` and
+   before `exec`. The BPF program is built in the parent and stored in a buffer
+   owned by the `pre_exec` closure (no allocation after fork).
+   `NetworkPolicy` defaults to `None`: seccomp returns `EPERM` for `socket()`
+   with `AF_INET`/`AF_INET6` and for `io_uring_setup` (blocking `io_uring` socket
+   creation bypass), and Landlock sets `handled_access_net` to TCP bind/connect
+   with no port rules (ABI >= 4) so both network and Landlock layers deny IP
+   traffic. `NetworkPolicy::TcpPorts(ports)` uses the seccomp filter to block
+   non-`SOCK_STREAM` (UDP/raw) INET sockets and `io_uring_setup`, while Landlock
+   `LANDLOCK_RULE_NET_PORT` rules allow only outbound `CONNECT_TCP` to the listed
+   ports (`BIND_TCP` remains denied). `TcpPorts` requires Landlock to be enabled
+   (fails closed otherwise). `NetworkPolicy::Full` is the explicit opt-out that
+   skips both seccomp and Landlock network restrictions.
+
+   Children also receive resource limits via `setrlimit` in `pre_exec`:
+   `RLIMIT_AS` (`max_memory_bytes`, default 2 GiB; set `None` for GPU processes
+   needing large virtual mappings), `RLIMIT_FSIZE` (`max_file_bytes`, default
+   64 MiB), and `RLIMIT_CPU` (`max_cpu_secs`, default wall timeout plus 5s soft
+   limit with +5s hard kill so it acts as a backstop rather than racing the
+   broker's wall timeout). `PR_SET_DUMPABLE=0` prevents same-uid non-parent
+   processes from ptracing or reading `/proc/<pid>/mem` of the sandboxed child.
+
+   These controls bound filesystem paths, IP network sockets, and basic resource
+   consumption. They are **not a VM boundary against a hostile binary**: there
+   is no mount namespace, seccomp does not filter all syscalls, and kernel
+   exploits or allowed-port network abuse remain possible. Use a container, VM,
+   or WASM runtime for untrusted hostile code. `EffectSpec` remains policy
+   metadata.
 
 3. **Remote provider**
    The `agent9-remote` crate speaks an authenticated protocol v2: broker
@@ -703,7 +728,27 @@ Current provider implementations include:
      `tools/list`, and `tools/call` (`process_message_async`). The stateless
      HTTP server accepts `POST /mcp` (single JSON-RPC object or batch, returns
      `200 application/json` or `202 Accepted` for notification-only payloads),
-     returns `405` for `GET /mcp` (no SSE stream), and serves `GET /health`.
+     returns `405` for `GET /mcp` (no SSE stream), and serves `GET /health`
+     (unauthenticated liveness and `persistent` status only). When
+     `BridgeConfig.http_auth_token_file` is set, the token file must be mode
+     0600 or stricter and hold at least 16 characters; `POST /mcp` then
+     requires a matching `Authorization: Bearer <token>` header compared in
+     constant time and returns `401` with `WWW-Authenticate: Bearer` otherwise.
+     `BridgeConfig.db_synchronous_full` (default false) opens the store via
+     `SqliteStore::open_with_sync(path, true)` for `PRAGMA synchronous=FULL`
+     power-loss durability. If a persisted binding's `rebind_provider` fails on
+     descriptor mismatch and `register` also fails (for example duplicate
+     capability identity on schema change without a version bump), `Bridge::open`
+     returns an error naming the rebind cause and remediation (bump remote
+     `version` or `capability_id`, or use a fresh `db_path`/`state_path`).
+     Independently of bridge clients, `HostConfig.extra_identities` (list of
+     `{identity, key_file}` entries loaded with `read_key_file`) is combined with
+     the primary identity into a `HashMap<String, String>` passed to
+     `RemoteServer::with_credentials_map`, letting distinct remote clients
+     authenticate as distinct identities with separate keys and identity-scoped
+     idempotency outcome tables. Renderable production templates for these
+     configs and systemd user units live in `deploy/` with
+     `deploy/render_examples.py`.
      It connects to the configured `remotes` (`name`, `description`, `addr`),
      registers or rebinds each `RemoteCapability` in its local `Broker`, and
      issues a root grant per remote entry with `Rights::READ | Rights::INVOKE`

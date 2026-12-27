@@ -31,6 +31,7 @@ pub struct Bridge {
     broker: Arc<Broker>,
     tools: Vec<(String, BoundTool)>,
     persistent: bool,
+    http_auth_token: Option<String>,
 }
 
 impl Bridge {
@@ -48,8 +49,13 @@ impl Bridge {
         let mut persistent = true;
         let mut saved: HashMap<String, SavedBinding> = HashMap::new();
 
+        let http_auth_token = match &config.http_auth_token_file {
+            Some(path) => Some(load_http_token(path)?),
+            None => None,
+        };
+
         let broker: Arc<Broker> = {
-            let opened = open_store_and_recover(&config.db_path);
+            let opened = open_store_and_recover(&config.db_path, config.db_synchronous_full);
             match opened {
                 Ok(b) => b,
                 Err(err) if config.allow_ephemeral_fallback => {
@@ -85,23 +91,32 @@ impl Bridge {
 
             let mut target: Option<TargetId> = None;
             let mut reused: Option<([u8; 32], TaskId)> = None;
+            let mut rebind_err: Option<String> = None;
             if persistent
                 && let Some(prev) = saved.get(&remote.name)
-                && broker.rebind_provider(prev.target, cap.clone()).is_ok()
             {
-                target = Some(prev.target);
-                if let Some(live) = broker.capability(&prev.token) {
-                    let g = live.grant();
-                    if !g.is_expired() && !g.is_revoked() {
-                        reused = Some((prev.token, prev.task));
+                match broker.rebind_provider(prev.target, cap.clone()) {
+                    Ok(()) => {
+                        target = Some(prev.target);
+                        if let Some(live) = broker.capability(&prev.token) {
+                            let g = live.grant();
+                            if !g.is_expired() && !g.is_revoked() {
+                                reused = Some((prev.token, prev.task));
+                            }
+                        }
                     }
+                    Err(e) => rebind_err = Some(e.to_string()),
                 }
             }
             let target = match target {
                 Some(t) => t,
-                None => broker
-                    .register(cap.clone())
-                    .map_err(|e| format!("register {}: {e}", remote.name))?,
+                None => broker.register(cap.clone()).map_err(|e| match &rebind_err {
+                    Some(re) => format!(
+                        "remote {} target could not be rebound ({re}) and fresh registration failed ({e}); bump remote version or capability_id for schema changes, or use a fresh bridge db_path/state_path to issue new grants",
+                        remote.name
+                    ),
+                    None => format!("register {}: {e}", remote.name),
+                })?,
             };
 
             let (token, task) = match reused {
@@ -163,7 +178,13 @@ impl Bridge {
             broker,
             tools,
             persistent,
+            http_auth_token,
         }))
+    }
+
+    /// Expected HTTP bearer token for `/mcp`, if `http_auth_token_file` is set.
+    pub fn http_auth_token(&self) -> Option<&str> {
+        self.http_auth_token.as_deref()
     }
 
     /// Whether this bridge owns a durable SQLite store (false means fallback).
@@ -257,7 +278,26 @@ fn tool_description(
     )
 }
 
-fn open_store_and_recover(path: &Path) -> Result<Arc<Broker>, String> {
+fn load_http_token(path: &Path) -> Result<String, String> {
+    use std::os::unix::fs::PermissionsExt;
+    let meta = std::fs::metadata(path)
+        .map_err(|e| format!("stat http_auth_token_file {}: {e}", path.display()))?;
+    if meta.permissions().mode() & 0o077 != 0 {
+        return Err(format!(
+            "http_auth_token_file {} must have mode 0600 or stricter (no group/other access)",
+            path.display()
+        ));
+    }
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| format!("read http_auth_token_file {}: {e}", path.display()))?;
+    let token = raw.trim();
+    if token.len() < 16 {
+        return Err("http_auth_token_file token must be at least 16 characters".into());
+    }
+    Ok(token.to_string())
+}
+
+fn open_store_and_recover(path: &Path, synchronous_full: bool) -> Result<Arc<Broker>, String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("create db dir {}: {e}", parent.display()))?;
@@ -267,7 +307,7 @@ fn open_store_and_recover(path: &Path) -> Result<Arc<Broker>, String> {
         perms.set_mode(0o700);
         let _ = std::fs::set_permissions(parent_or_dot(path), perms);
     }
-    let store = SqliteStore::open(path).map_err(|e| e.to_string())?;
+    let store = SqliteStore::open_with_sync(path, synchronous_full).map_err(|e| e.to_string())?;
     let store_dyn: Arc<dyn Store> = store;
     let broker = Broker::recover(store_dyn).map_err(|e| e.to_string())?;
     Ok(Arc::new(broker))

@@ -12,6 +12,10 @@ pub struct HostConfig {
     pub root: PathBuf,
     /// Tools to serve; each gets its own authenticated `RemoteServer`.
     pub tools: Vec<HostTool>,
+    /// Extra independent broker identities and key files accepted by every server
+    /// (outcomes and idempotency records are namespaced per identity on the host).
+    #[serde(default)]
+    pub extra_identities: Vec<HostIdentity>,
 }
 
 /// One sandboxed remote tool served on its own TCP port.
@@ -49,6 +53,26 @@ pub struct HostTool {
     /// Require caller `idempotency_key` and deduplicate broker invocations by key.
     #[serde(default)]
     pub require_idempotency_key: bool,
+    /// Network policy: `none` (default, all IP sockets blocked), `tcp_ports`
+    /// (outbound TCP to `allowed_tcp_ports` only, UDP blocked), or `full` (opt-out).
+    #[serde(default = "default_network_policy")]
+    pub network_policy: String,
+    /// Outbound TCP ports allowed when `network_policy` is `tcp_ports`.
+    #[serde(default)]
+    pub allowed_tcp_ports: Vec<u16>,
+    /// Child address-space memory cap in bytes (default 2 GiB; null disables, for GPU tools).
+    #[serde(default = "default_max_memory_bytes")]
+    pub max_memory_bytes: Option<u64>,
+    /// Child per-file write cap in bytes (default 64 MiB; null disables).
+    #[serde(default = "default_max_file_bytes")]
+    pub max_file_bytes: Option<u64>,
+}
+
+/// Additional named identity and its pre-shared key file accepted by `agent9-host`.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct HostIdentity {
+    pub identity: String,
+    pub key_file: PathBuf,
 }
 
 fn default_env_allow() -> Vec<String> {
@@ -65,6 +89,18 @@ fn default_max_output_bytes() -> usize {
 
 fn default_landlock() -> bool {
     true
+}
+
+fn default_network_policy() -> String {
+    "none".into()
+}
+
+fn default_max_memory_bytes() -> Option<u64> {
+    Some(2 * 1024 * 1024 * 1024)
+}
+
+fn default_max_file_bytes() -> Option<u64> {
+    Some(64 * 1024 * 1024)
 }
 
 /// Configuration for `agent9-mcp-bridge`.
@@ -92,6 +128,12 @@ pub struct BridgeConfig {
     /// unavailable (default false: fail closed so budgets cannot silently reset).
     #[serde(default)]
     pub allow_ephemeral_fallback: bool,
+    /// Optional 0600 file holding a bearer token required on HTTP `/mcp` requests.
+    #[serde(default)]
+    pub http_auth_token_file: Option<PathBuf>,
+    /// Use SQLite `synchronous=FULL` (power-loss durability) for bridge DB instead of `NORMAL`.
+    #[serde(default)]
+    pub db_synchronous_full: bool,
 }
 
 /// Grant budget and expiry for tools exposed by the bridge.

@@ -42,7 +42,7 @@ forge run -p agent9d
 
 `agent9d` is a demo binary that runs the control plane and broker in process. Persistence is a single SQLite file managed by `agent9-store`. Read [DESIGN.md](DESIGN.md) before the code; the design history is in [docs/superpowers/specs](docs/superpowers/specs).
 
-`--all-features` is required for the standard test run: it enables the `test-util` crash-recovery suite and the gated fault-injection seams used by the regression witnesses. Production builds do not enable it.
+`--all-features` is required for the standard test run: it enables the `test-util` crash-recovery suite and the gated fault-injection seams used by the regression witnesses. Production builds do not enable it. `.cargo/config.toml` is gitignored so local machine target-dir overrides stay local; fresh clones build into `./target` by default (plain `cargo test --workspace --all-features` and `cargo clippy --workspace --all-targets --all-features -- -D warnings` are supported alongside `forge`).
 
 ### CI and releases (Dagger only)
 
@@ -93,26 +93,53 @@ agent9-mcp-bridge --config bridge.json --http 127.0.0.1:18720
 agent9-mcp-bridge --config bridge.json
 ```
 
+Versioned templates for this layout live in `deploy/`:
+`agent9-host.example.json`, `agent9-bridge.example.json`, and `deploy/systemd/*.service`.
+Render them with real local paths using:
+
+```sh
+python3 deploy/render_examples.py --agent9-dir /home/you/agent9 --home-dir /home/you --ssh-host spark --out /tmp/agent9-deploy
+```
+
 Point MCP clients at the shared daemon URL so all sessions share one broker and
-one durable budget per tool (loopback bind only is enforced):
+one durable budget per tool (loopback bind only is enforced). When
+`http_auth_token_file` is configured in `bridge.json` (0600 file, >= 16 chars),
+`/mcp` requires a bearer token; clients pass it in `headers`:
 
 ```json
-{"mcpServers": {"agent9": {"url": "http://127.0.0.1:18720/mcp"}}}
+{"mcpServers": {"agent9": {"url": "http://127.0.0.1:18720/mcp", "headers": {"Authorization": "Bearer <token>"}}}}
 ```
+
+Requests without the header get `401 Unauthorized` (constant-time comparison).
+`GET /health` stays unauthenticated and returns only liveness and persistence status.
 
 Bridge grants are durable: reopening against the same SQLite store and state file
 rebinds providers and reuses capability tokens, so call budgets persist across
 client restarts. The bridge **fails closed** if the SQLite writer lock is held:
 it refuses to start rather than minting a fresh in-memory budget, unless
-`allow_ephemeral_fallback: true` is set explicitly.
+`allow_ephemeral_fallback: true` is set explicitly. Setting `db_synchronous_full: true`
+opens the bridge store with `SqliteStore::open_with_sync(..., true)` (`PRAGMA synchronous=FULL`)
+for host power-loss durability. If a remote tool's descriptor changes without a
+`version` or `capability_id` bump, `Bridge::open` fails with an actionable error
+naming the rebind failure; bump the remote `version` or `capability_id`, or use a
+fresh `db_path`/`state_path` to issue new grants.
 
 `HostTool` entries configure `program` (run directly, no shell), `base_args` with
 `{arg}` slots (caller `args` count must match the slot count), `env_allow`
 (default `["PATH"]`), `timeout_secs`, `max_output_bytes`, `landlock` (default
 `true`), `extra_ro_paths`, `extra_rw_paths`, and `require_idempotency_key`
 (default `false`; when `true` broker deduplicates retries by `idempotency_key`).
-The bridge forwards MCP `_meta.idempotencyKey` into broker idempotency. The
-bridge exposes an HTTP `/health` endpoint and a loopback-only `/mcp` endpoint.
+Sandbox defaults also apply `network_policy: "none"` (all IP sockets blocked),
+`max_memory_bytes` (default 2 GiB, `null` disables for GPU tools), and
+`max_file_bytes` (default 64 MiB). Set `network_policy: "tcp_ports"` with
+`allowed_tcp_ports` to permit outbound TCP to specific ports only, or
+`network_policy: "full"` as an explicit opt-out.
+
+For independent remote clients, `HostConfig.extra_identities` lists additional
+`{"identity", "key_file"}` pairs; `agent9-host` accepts any configured identity/key
+pair via `RemoteServer::with_credentials_map`, and idempotency outcomes are
+namespaced by authenticated identity. The bridge forwards MCP
+`_meta.idempotencyKey` into broker idempotency.
 
 Note: `forge test` may reuse cached test results from the build store. Use plain
 `cargo test --workspace --all-features` to exercise sandbox syscall tests on the
@@ -145,12 +172,14 @@ MCP is the Model Context Protocol; the adapter speaks JSON-RPC 2.0 over stdio.
 
 ## Native sandbox
 
-- Landlock filesystem confinement is enabled by default on Linux and fails closed if the kernel lacks Landlock. Rules grant read/write on the policy root and `/dev/null`, read-only on system runtime paths (`/usr`, `/lib`, etc.) and `extra_ro_paths`, plus read/write on `extra_rw_paths`. Absolute script files in `base_args` are automatically allowed read-only by `agent9-host`. `with_landlock(false)` or `landlock: false` opts out explicitly.
-- Landlock restricts filesystem paths, not syscalls or network sockets; there is no seccomp filter or mount namespace. Use a container or VM for hostile binaries.
+- Landlock filesystem confinement is enabled by default on Linux and fails closed if the kernel lacks Landlock. Rules grant read/write on the policy root and `/dev/null`, read-only on system runtime paths (`/usr`, `/lib`, etc.) and `extra_ro_paths`, plus read/write on `extra_rw_paths`. Absolute script files in `base_args` are automatically allowed read-only by `agent9-host`. `with_landlock(false)` or `landlock: false` opts out explicitly (forbidding `TcpPorts` policy).
+- Network policy defaults to `NetworkPolicy::None`: a seccomp BPF filter blocks IPv4/IPv6 `socket()` creation (TCP and UDP) and `io_uring_setup`, and Landlock network rules (ABI >= 4) deny all TCP bind/connect. `NetworkPolicy::TcpPorts` blocks non-stream IP sockets via seccomp and uses Landlock `NET_PORT` rules to allow outbound TCP `connect` only to the listed ports (bind denied). `NetworkPolicy::Full` is an explicit opt-out that disables both filters.
+- Resource caps are set with `setrlimit` in the child before exec: `RLIMIT_AS` (`max_memory_bytes`, default 2 GiB), `RLIMIT_FSIZE` (`max_file_bytes`, default 64 MiB), and `RLIMIT_CPU` backstop (`max_cpu_secs` or `timeout_secs + 5`). Children also run with `PR_SET_NO_NEW_PRIVS=1` and `PR_SET_DUMPABLE=0`.
 - Argument templates consume exactly the supplied argument count. Surplus arguments are a validation error before spawn, and a cancellation present at entry prevents spawn entirely.
 - Stdout and stderr are read concurrently by bounded readers that retain at most the configured cap (plus a trimmed one-byte probe), so a runaway producer cannot make the broker buffer an unbounded amount.
 - On Unix each child becomes a session leader, and cancellation, timeout, and drop signal the whole process group by negative pid, so background descendants are reaped with the direct child.
-- The validated working directory is canonicalized once and never re-resolved. A caller swapping the resolved directory before spawn is a residual risk bounded by the sandbox root's own permissions, not by path re-resolution.
+- The working directory is opened with `openat2` (`O_PATH`, `RESOLVE_NO_SYMLINKS`) and pinned to an fd; the child `fchdir`s onto that fd before `exec`, so swapping the path after canonicalization cannot redirect the child.
+- These controls bound filesystem, network, and resource abuse but are not a VM boundary against kernel exploits or mount namespace isolation. Use a container or VM for hostile binaries.
 
 ## Capability and grant invariants
 
@@ -166,7 +195,7 @@ MCP is the Model Context Protocol; the adapter speaks JSON-RPC 2.0 over stdio.
 
 ## Persistence and crash recovery
 
-`agent9-store` provides a `Store` trait, transactional `WriteBatch` values, and `SqliteStore`. `SqliteStore::open(path)` returns `Result<Arc<SqliteStore>, StoreError>`, creates or opens schema v1, and rejects a newer schema. One SQLite database is shared by broker state, events, and artifacts so a batch commits their records atomically. The connection uses an exclusive lock with no busy wait: a second live writer fails with `StoreError::WriterLocked`, and process exit releases the lock for a later recovery process. WAL (write-ahead log) with `synchronous=NORMAL` targets process crashes. It does not claim host power-loss durability.
+`agent9-store` provides a `Store` trait, transactional `WriteBatch` values, and `SqliteStore`. `SqliteStore::open(path)` returns `Result<Arc<SqliteStore>, StoreError>`, creates or opens schema v1, and rejects a newer schema. One SQLite database is shared by broker state, events, and artifacts so a batch commits their records atomically. The connection uses an exclusive lock with no busy wait: a second live writer fails with `StoreError::WriterLocked`, and process exit releases the lock for a later recovery process. WAL (write-ahead log) with `synchronous=NORMAL` targets process crashes; `SqliteStore::open_with_sync(path, true)` selects `synchronous=FULL` to flush WAL commits for host power-loss durability (and the pilot bridge exposes `db_synchronous_full: true`).
 
 `Broker::recover(store)` validates persisted records and the event hash chain, restores grants, stable capability tokens, approvals, idempotency outcomes, events, artifacts, and the persistent ID high-water mark, then reconciles interrupted invocations. Recovery is fallible and does not execute providers. Provider trait objects are not serialized. `Broker::rebind_provider` installs an implementation only when its complete descriptor equals the persisted descriptor, including ID, version, schemas, effects, approval, idempotency, and declared cost. Existing tokens remain unavailable until their target is rebound. Capability issuance checks both the live registry and persistent records for token uniqueness.
 
@@ -176,11 +205,11 @@ Grant reservation and settlement plan exact snapshots for the full ancestor chai
 
 Persistent invocations have `Requested`, `Reserved`, `Started`, and `Completed` stages. On restart, every non-completed record becomes `Unknown` with one terminal event, without provider re-execution. A requested-only interruption has no reserved budget. Reserved or started interruptions retain exactly the declared estimate and consumed call attempt; recovery never infers actual provider cost. A matching idempotency key is completed with structured `CallError::Unknown`, so replay returns that error instead of executing the provider, even when the reserved estimate exhausted the budget. Recovery does not overwrite a newer outcome owned by another invocation for the same key. Completed invocations are left unchanged, and repeated recovery is idempotent.
 
-In-memory constructors remain available for tests and the demo. Multiple live writers, online migration, replication, host power-loss durability, and authenticated control-plane identities are outside the current scope.
+In-memory constructors remain available for tests and the demo. Multiple live writers, online migration, replication, and authenticated in-process control-plane identities are outside the current scope (`synchronous=FULL` power-loss durability is available via `open_with_sync` / `db_synchronous_full`).
 
 ## Trust boundary
 
-`ControlPlane`, provider registration through `Broker::register`, provider rebinding, and approval insertion through `Broker::grant_approval` are trusted in-process APIs. Agents receive only namespaces and opaque tokens.
+`ControlPlane`, provider registration through `Broker::register`, provider rebinding, and approval insertion through `Broker::grant_approval` are trusted in-process APIs. Agents receive only namespaces and opaque tokens. Because in-process Rust callers already share the broker process, separating untrusted tenants should cross a process or network boundary (for example separate `agent9-host` deployments with distinct `extra_identities` keys and per-identity grants on the bridge) rather than passing a `Broker` handle into untrusted plugins.
 
 ## Recovery and invariant tests
 

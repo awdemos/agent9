@@ -40,6 +40,7 @@ fn host_config(dir: &std::path::Path, key_note: &str) -> HostConfig {
         bind_addr: "127.0.0.1".into(),
         identity: "fedora-broker".into(),
         root: dir.to_path_buf(),
+        extra_identities: vec![],
         tools: vec![
             HostTool {
                 name: "info".into(),
@@ -54,6 +55,10 @@ fn host_config(dir: &std::path::Path, key_note: &str) -> HostConfig {
                 extra_ro_paths: vec![],
                 extra_rw_paths: vec![],
                 require_idempotency_key: false,
+                network_policy: "none".into(),
+                allowed_tcp_ports: vec![],
+                max_memory_bytes: Some(2 * 1024 * 1024 * 1024),
+                max_file_bytes: Some(64 * 1024 * 1024),
             },
             HostTool {
                 name: "work".into(),
@@ -68,6 +73,10 @@ fn host_config(dir: &std::path::Path, key_note: &str) -> HostConfig {
                 extra_ro_paths: vec![],
                 extra_rw_paths: vec![],
                 require_idempotency_key: false,
+                network_policy: "none".into(),
+                allowed_tcp_ports: vec![],
+                max_memory_bytes: Some(2 * 1024 * 1024 * 1024),
+                max_file_bytes: Some(64 * 1024 * 1024),
             },
             HostTool {
                 name: "env".into(),
@@ -82,6 +91,10 @@ fn host_config(dir: &std::path::Path, key_note: &str) -> HostConfig {
                 extra_ro_paths: vec![],
                 extra_rw_paths: vec![],
                 require_idempotency_key: false,
+                network_policy: "none".into(),
+                allowed_tcp_ports: vec![],
+                max_memory_bytes: Some(2 * 1024 * 1024 * 1024),
+                max_file_bytes: Some(64 * 1024 * 1024),
             },
         ],
     }
@@ -112,6 +125,8 @@ async fn setup_bridge(
             max_delegation_depth: 0,
         },
         allow_ephemeral_fallback: false,
+        http_auth_token_file: None,
+        db_synchronous_full: false,
         remotes: vec![
             RemoteToolEntry {
                 name: "spark_info".into(),
@@ -291,6 +306,7 @@ fn real_binaries_end_to_end_over_stdio_and_tcp() {
         bind_addr: "127.0.0.1".into(),
         identity: "fedora-broker".into(),
         root: dir.clone(),
+        extra_identities: vec![],
         tools: host_config(&dir, "e2e").tools,
     };
     let hc_path = dir.join("host.json");
@@ -327,6 +343,8 @@ fn real_binaries_end_to_end_over_stdio_and_tcp() {
             max_delegation_depth: 0,
         },
         allow_ephemeral_fallback: false,
+        http_auth_token_file: None,
+        db_synchronous_full: false,
         remotes: addrs
             .iter()
             .enumerate()
@@ -548,6 +566,7 @@ async fn idempotent_key_forwarding_dedupes_provider_execution_and_budget() {
         bind_addr: "127.0.0.1".into(),
         identity: "fedora-broker".into(),
         root: dir.clone(),
+        extra_identities: vec![],
         tools: vec![HostTool {
             name: "counter".into(),
             capability_id: Some(900),
@@ -561,6 +580,10 @@ async fn idempotent_key_forwarding_dedupes_provider_execution_and_budget() {
             extra_ro_paths: vec![],
             extra_rw_paths: vec![],
             require_idempotency_key: true,
+            network_policy: "none".into(),
+            allowed_tcp_ports: vec![],
+            max_memory_bytes: Some(2 * 1024 * 1024 * 1024),
+            max_file_bytes: Some(64 * 1024 * 1024),
         }],
     };
     let addrs = host::start_servers(&hc, "0123456789abcdef0123456789abcdef-test-key")
@@ -585,6 +608,8 @@ async fn idempotent_key_forwarding_dedupes_provider_execution_and_budget() {
             addr: addrs[0],
         }],
         allow_ephemeral_fallback: false,
+        http_auth_token_file: None,
+        db_synchronous_full: false,
     };
     let bridge = Bridge::open(cfg).await.unwrap();
 
@@ -617,6 +642,196 @@ async fn idempotent_key_forwarding_dedupes_provider_execution_and_budget() {
     let r3 = mcp::process_message_async(&bridge, &call(5, None, Some("k3"))).await.unwrap();
     assert_eq!(r3["result"]["isError"], true, "third distinct key must exhaust max_calls=2: {r3}");
     assert_eq!(std::fs::read_to_string(dir.join("count.txt")).unwrap(), "2");
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+fn post_raw_with_auth(body: &Value, token: Option<&str>) -> String {
+    let s = serde_json::to_string(body).unwrap();
+    let auth = token.map(|t| format!("Authorization: Bearer {t}\r\n")).unwrap_or_default();
+    format!(
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n{auth}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+        s.len(),
+        s
+    )
+}
+
+#[tokio::test]
+async fn http_bridge_bearer_auth_enforced_and_token_file_mode_checked() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = scratch_dir("http-bearer");
+    let token_path = dir.join("http.token");
+    let token = "0123456789abcdef-test-http-bearer-token";
+    std::fs::write(&token_path, format!("{token}\n")).unwrap();
+
+    let (_first, cfg) = setup_bridge(&dir, Some(5)).await;
+    drop(_first);
+
+    let dir2 = scratch_dir("http-bearer-auth-on");
+    std::fs::create_dir_all(&dir2).unwrap();
+    let mut hc2_cfg = cfg.clone();
+    hc2_cfg.db_path = dir2.join("bridge.sqlite3");
+    hc2_cfg.state_path = dir2.join("state.json");
+    hc2_cfg.http_auth_token_file = Some(token_path.clone());
+    hc2_cfg.db_synchronous_full = true;
+
+    std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let err = match Bridge::open(hc2_cfg.clone()).await {
+        Ok(_) => panic!("world-readable token file must be rejected"),
+        Err(e) => e,
+    };
+    assert!(err.contains("0600"), "{err}");
+
+    std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let bridge = Bridge::open(hc2_cfg).await.unwrap();
+    assert!(bridge.is_persistent());
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        agent9_pilot::http::serve_http(bridge, listener).await.ok();
+    });
+
+    let call = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"spark_info","arguments":{"args":[]}}});
+    let (s1, _b1) = http_exchange(addr, &post_raw_with_auth(&call, None)).await;
+    let (s2, _b2) = http_exchange(addr, &post_raw_with_auth(&call, Some("wrong-token-0123456789"))).await;
+    let (s3, b3) = http_exchange(addr, &post_raw_with_auth(&call, Some(token))).await;
+    assert_eq!(s1, 401, "{s1}");
+    assert_eq!(s2, 401, "{s2}");
+    assert_eq!(s3, 200, "{b3}");
+    let v: Value = serde_json::from_str(&b3).unwrap();
+    assert_eq!(v["result"]["isError"], false, "{b3}");
+
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::remove_dir_all(&dir2).ok();
+}
+
+#[tokio::test]
+async fn host_supports_independent_identity_keys() {
+    use agent9_remote::{RemoteCapability, RemoteCredentials};
+    const MAIN_KEY: &str = "0123456789abcdef0123456789abcdef-main-key";
+    const BOB_KEY: &str = "fedcba9876543210fedcba9876543210-bob-key";
+    let dir = scratch_dir("multi-id");
+    let bob_key_path = dir.join("bob.key");
+    std::fs::write(&bob_key_path, BOB_KEY).unwrap();
+
+    let mut hc = host_config(&dir, "multi");
+    hc.extra_identities = vec![agent9_pilot::config::HostIdentity {
+        identity: "bob-agent".into(),
+        key_file: bob_key_path,
+    }];
+    let addrs = host::start_servers(&hc, MAIN_KEY).await.unwrap();
+
+    let main_creds = RemoteCredentials { identity: "fedora-broker", key: MAIN_KEY };
+    let bob_creds = RemoteCredentials { identity: "bob-agent", key: BOB_KEY };
+    let bad_bob_creds = RemoteCredentials { identity: "bob-agent", key: MAIN_KEY };
+
+    let cap_main = RemoteCapability::connect(addrs[0], &main_creds).await.unwrap();
+    assert!(cap_main.invoke(serde_json::json!({"args": []}), pilot_call_cx()).await.is_ok());
+    let cap_bob = RemoteCapability::connect(addrs[0], &bob_creds).await.unwrap();
+    assert!(cap_bob.invoke(serde_json::json!({"args": []}), pilot_call_cx()).await.is_ok());
+    assert!(RemoteCapability::connect(addrs[0], &bad_bob_creds).await.is_err());
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+fn pilot_call_cx() -> agent9_capability::CallContext {
+    agent9_capability::CallContext {
+        task_id: agent9_types::TaskId::new(1),
+        invocation_id: agent9_types::InvocationId::new(1),
+        deadline: tokio::time::Instant::now() + Duration::from_secs(10),
+        cancellation: tokio_util::sync::CancellationToken::new(),
+        artifacts: agent9_capability::ScopedArtifactWriter::new(
+            agent9_event::ArtifactStore::new(),
+            agent9_types::InvocationId::new(1),
+        ),
+        progress: tokio::sync::mpsc::unbounded_channel().0,
+    }
+}
+
+struct SchemaCap {
+    desc: Arc<agent9_types::Descriptor>,
+}
+
+#[async_trait::async_trait]
+impl agent9_capability::Capability for SchemaCap {
+    fn descriptor(&self) -> Arc<agent9_types::Descriptor> {
+        self.desc.clone()
+    }
+
+    async fn invoke(
+        &self,
+        _args: Value,
+        _cx: agent9_capability::CallContext,
+    ) -> Result<agent9_capability::Output, agent9_capability::CallError> {
+        Ok(agent9_capability::Output {
+            value: json!({"ok": true}),
+            artifacts: vec![],
+            cost: agent9_types::Money::ZERO,
+        })
+    }
+}
+
+fn cap_schema(desc_ty: &str) -> Arc<agent9_types::Descriptor> {
+    Arc::new(agent9_types::Descriptor {
+        id: agent9_types::CapabilityId::new(777),
+        version: "0.1.0".into(),
+        input_schema: serde_json::from_value(json!({"type":"object","properties":{"v":{"type":desc_ty}}})).unwrap(),
+        output_schema: serde_json::from_value(json!({"type":"object"})).unwrap(),
+        effects: agent9_types::EffectSpec::default(),
+        approval: agent9_types::ApprovalRequirement::Never,
+        idempotency: agent9_types::IdempotencySemantics::None,
+        declared_cost: agent9_types::Money::ZERO,
+    })
+}
+
+#[tokio::test]
+async fn bridge_descriptor_change_gives_actionable_error() {
+    use agent9_remote::{RemoteCredentials, RemoteServer};
+    const KEY: &str = "0123456789abcdef0123456789abcdef-mismatch-key";
+    let dir = scratch_dir("rebind-mismatch");
+    let key_path = dir.join("k.key");
+    std::fs::write(&key_path, KEY).unwrap();
+
+    let s1 = RemoteServer::new(Arc::new(SchemaCap { desc: cap_schema("integer") }), RemoteCredentials { identity: "fedora-broker", key: KEY });
+    let h1 = s1.serve("127.0.0.1:0".parse().unwrap()).await.unwrap();
+
+    let cfg = BridgeConfig {
+        db_path: dir.join("bridge.sqlite3"),
+        state_path: dir.join("state.json"),
+        identity: "fedora-broker".into(),
+        key_file: key_path,
+        principal_id: 1,
+        task_id: 1,
+        grant: BridgeGrantLimits {
+            expires_secs: 3600,
+            max_calls: Some(5),
+            max_cost_micros: None,
+            max_delegation_depth: 0,
+        },
+        remotes: vec![RemoteToolEntry {
+            name: "schema_tool".into(),
+            description: "schema test".into(),
+            addr: h1.addr(),
+        }],
+        allow_ephemeral_fallback: false,
+        http_auth_token_file: None,
+        db_synchronous_full: false,
+    };
+    let b1 = Bridge::open(cfg.clone()).await.unwrap();
+    drop(b1);
+
+    let s2 = RemoteServer::new(Arc::new(SchemaCap { desc: cap_schema("string") }), RemoteCredentials { identity: "fedora-broker", key: KEY });
+    let h2 = s2.serve("127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let mut cfg2 = cfg;
+    cfg2.remotes[0].addr = h2.addr();
+
+    let err = match Bridge::open(cfg2).await {
+        Ok(_) => panic!("changed schema without version/capability_id bump must fail"),
+        Err(e) => e,
+    };
+    assert!(err.contains("could not be rebound"), "{err}");
+    assert!(err.contains("bump remote version or capability_id"), "{err}");
 
     std::fs::remove_dir_all(&dir).ok();
 }

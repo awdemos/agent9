@@ -629,3 +629,108 @@ async fn landlock_opt_out_allows_read_outside_root() {
     assert_eq!(out.value["code"], 0, "{out:?}");
     assert!(out.value["stdout"].as_str().unwrap().contains("opt-out-visible"));
 }
+
+#[tokio::test]
+async fn network_default_blocks_tcp_and_udp_sockets() {
+    let script = concat!(
+        "import socket\n",
+        "errs = []\n",
+        "try:\n    socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n    errs.append('tcp-allowed')\nexcept OSError:\n    pass\n",
+        "try:\n    socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n    errs.append('udp-allowed')\nexcept OSError:\n    pass\n",
+        "if errs:\n    print(errs)\n    raise SystemExit(1)\nprint('blocked-ok')\n"
+    );
+    let cap = sandboxed(
+        CapabilityId::new(60),
+        SandboxPolicy {
+            program: python_bin().into(),
+            base_args: vec!["-c".into(), script.into()],
+            allowed_root: root(),
+            env_allow: vec![],
+            timeout: Duration::from_secs(10),
+            max_output_bytes: 8192,
+        },
+    );
+    let out = cap.invoke(serde_json::json!({"args": []}), cx()).await.unwrap();
+    assert_eq!(out.value["code"], 0, "{out:?}");
+    assert_eq!(out.value["stdout"], "blocked-ok\n");
+}
+
+#[tokio::test]
+async fn network_tcp_ports_allows_listed_tcp_and_blocks_other_tcp_and_udp() {
+    let l1 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let l2 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let p1 = l1.local_addr().unwrap().port();
+    let p2 = l2.local_addr().unwrap().port();
+
+    let script = concat!(
+        "import socket, sys\n",
+        "p1, p2 = int(sys.argv[1]), int(sys.argv[2])\n",
+        "s = socket.create_connection(('127.0.0.1', p1), timeout=3); s.close()\n",
+        "try:\n    socket.create_connection(('127.0.0.1', p2), timeout=2)\n    print('other-tcp-allowed', file=sys.stderr)\n    sys.exit(2)\nexcept OSError:\n    pass\n",
+        "try:\n    u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n    u.sendto(b'x', ('127.0.0.1', p2))\n    print('udp-allowed', file=sys.stderr)\n    sys.exit(3)\nexcept OSError:\n    pass\nprint('tcp-policy-ok')\n"
+    );
+    let r = root();
+    let cap = SandboxedCommand::new(
+        CapabilityId::new(61),
+        SandboxPolicy {
+            program: python_bin().into(),
+            base_args: vec!["-c".into(), script.into(), "{arg}".into(), "{arg}".into()],
+            allowed_root: r.clone(),
+            env_allow: vec![],
+            timeout: Duration::from_secs(15),
+            max_output_bytes: 8192,
+        },
+    )
+    .with_network_policy(agent9_sandbox::NetworkPolicy::TcpPorts(vec![p1]));
+    let out = cap
+        .invoke(serde_json::json!({"args": [p1.to_string(), p2.to_string()]}), cx())
+        .await
+        .unwrap();
+    assert_eq!(out.value["code"], 0, "{out:?}");
+    assert_eq!(out.value["stdout"], "tcp-policy-ok\n");
+
+    let full_cap = SandboxedCommand::new(
+        CapabilityId::new(62),
+        SandboxPolicy {
+            program: python_bin().into(),
+            base_args: vec!["-c".into(), "import socket,sys\nsocket.create_connection(('127.0.0.1', int(sys.argv[1])), timeout=3).close()\nprint('full-ok')".into(), "{arg}".into()],
+            allowed_root: r,
+            env_allow: vec![],
+            timeout: Duration::from_secs(10),
+            max_output_bytes: 8192,
+        },
+    )
+    .with_network_policy(agent9_sandbox::NetworkPolicy::Full);
+    let out = full_cap
+        .invoke(serde_json::json!({"args": [p2.to_string()]}), cx())
+        .await
+        .unwrap();
+    assert_eq!(out.value["code"], 0, "{out:?}");
+}
+
+#[tokio::test]
+async fn resource_limits_block_large_file_and_memory_allocation() {
+    let script = concat!(
+        "import sys\n",
+        "ok = []\n",
+        "try:\n    f = open('big.bin', 'wb')\n    f.write(b'x' * 8192)\n    f.flush()\n    f.close()\n    sys.exit(2)\nexcept OSError:\n    ok.append('fs')\n",
+        "try:\n    b = bytearray(512 * 1024 * 1024)\n    sys.exit(3)\nexcept MemoryError:\n    ok.append('mem')\n",
+        "print(''.join(ok))\n"
+    );
+    let cap = SandboxedCommand::new(
+        CapabilityId::new(63),
+        SandboxPolicy {
+            program: python_bin().into(),
+            base_args: vec!["-c".into(), script.into()],
+            allowed_root: root(),
+            env_allow: vec![],
+            timeout: Duration::from_secs(10),
+            max_output_bytes: 8192,
+        },
+    )
+    .with_max_file_bytes(Some(2048))
+    .with_max_memory_bytes(Some(256 * 1024 * 1024));
+    let out = cap.invoke(serde_json::json!({"args": []}), cx()).await.unwrap();
+    assert_eq!(out.value["code"], 0, "{out:?}");
+    assert_eq!(out.value["stdout"], "fsmem\n", "{out:?}");
+}

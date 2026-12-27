@@ -49,7 +49,7 @@ async fn handle_connection(bridge: Arc<Bridge>, stream: TcpStream) -> std::io::R
         let Some(raw_headers) = header_block else {
             return Ok(());
         };
-        let (method, path, keep_alive, content_length) = match parse_request_head(&raw_headers) {
+        let (method, path, keep_alive, content_length, auth_header) = match parse_request_head(&raw_headers) {
             Ok(parsed) => parsed,
             Err(msg) => {
                 write_response(&mut write_half, 400, "Bad Request", None, msg.as_bytes(), false)
@@ -97,6 +97,16 @@ async fn handle_connection(bridge: Arc<Bridge>, stream: TcpStream) -> std::io::R
             .await?;
         } else if method != "POST" || (path != "/mcp" && path != "/" && path != "/health") {
             write_response(&mut write_half, 404, "Not Found", None, b"not found", keep_alive).await?;
+        } else if !bearer_authorized(&bridge, auth_header.as_deref()) {
+            write_response(
+                &mut write_half,
+                401,
+                "Unauthorized",
+                Some("application/json"),
+                br#"{"error":"unauthorized: bearer token required"}"#,
+                keep_alive,
+            )
+            .await?;
         } else {
             match handle_json_rpc(&bridge, &body).await {
                 Ok(Some(payload)) => {
@@ -180,7 +190,23 @@ async fn handle_json_rpc(bridge: &Arc<Bridge>, body: &[u8]) -> Result<Option<Str
     }
 }
 
-fn parse_request_head(raw: &str) -> Result<(String, String, bool, usize), String> {
+fn bearer_authorized(bridge: &Bridge, auth_header: Option<&str>) -> bool {
+    let Some(token) = bridge.http_auth_token() else {
+        return true;
+    };
+    let expected = format!("Bearer {token}");
+    let given = auth_header.unwrap_or("");
+    if expected.len() != given.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (a, b) in expected.as_bytes().iter().zip(given.as_bytes()) {
+        diff |= a ^ b;
+    }
+    diff == 0
+}
+
+fn parse_request_head(raw: &str) -> Result<(String, String, bool, usize, Option<String>), String> {
     let mut lines = raw.split('\n').map(|l| l.trim_end_matches('\r'));
     let request_line = lines.next().ok_or_else(|| "empty request".to_string())?;
     let mut parts = request_line.split_whitespace();
@@ -189,6 +215,7 @@ fn parse_request_head(raw: &str) -> Result<(String, String, bool, usize), String
     let http_version = parts.next().unwrap_or("HTTP/1.1");
     let mut keep_alive = http_version == "HTTP/1.1";
     let mut content_length = 0usize;
+    let mut auth_header: Option<String> = None;
     for line in lines {
         if line.is_empty() {
             break;
@@ -196,7 +223,9 @@ fn parse_request_head(raw: &str) -> Result<(String, String, bool, usize), String
         if let Some((name, val)) = line.split_once(':') {
             let name_lc = name.trim().to_ascii_lowercase();
             let val = val.trim();
-            if name_lc == "content-length" {
+            if name_lc == "authorization" {
+                auth_header = Some(val.to_string());
+            } else if name_lc == "content-length" {
                 content_length = val.parse().map_err(|_| "invalid Content-Length".to_string())?;
             } else if name_lc == "connection" {
                 for tok in val.split(',').map(|t| t.trim().to_ascii_lowercase()) {
@@ -209,7 +238,7 @@ fn parse_request_head(raw: &str) -> Result<(String, String, bool, usize), String
             }
         }
     }
-    Ok((method, path, keep_alive, content_length))
+    Ok((method, path, keep_alive, content_length, auth_header))
 }
 
 async fn write_response<W: tokio::io::AsyncWrite + Unpin>(
@@ -222,8 +251,9 @@ async fn write_response<W: tokio::io::AsyncWrite + Unpin>(
 ) -> std::io::Result<()> {
     let ct = content_type.unwrap_or("text/plain");
     let conn = if keep_alive { "keep-alive" } else { "close" };
+    let auth_hdr = if code == 401 { "WWW-Authenticate: Bearer\r\n" } else { "" };
     let head = format!(
-        "HTTP/1.1 {code} {reason}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: {conn}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: POST, GET, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, Mcp-Session-Id, Mcp-Protocol-Version\r\n\r\n",
+        "HTTP/1.1 {code} {reason}\r\nContent-Type: {ct}\r\nContent-Length: {}{auth_hdr}\r\nConnection: {conn}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: POST, GET, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, Mcp-Session-Id, Mcp-Protocol-Version\r\n\r\n",
         body.len()
     );
     w.write_all(head.as_bytes()).await?;

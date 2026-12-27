@@ -13,7 +13,7 @@ import sys
 import dagger
 
 RUST_IMAGE = "docker.io/library/rust:1.93.1"
-EXCLUDES = ["target", ".git", ".venv", ".env", "ci/dist"]
+EXCLUDES = ["target", ".git", ".venv", ".env", "ci/dist", ".cargo/config.toml"]
 
 
 async def run_check(dag: dagger.Client, name: str, cmd: str) -> bool:

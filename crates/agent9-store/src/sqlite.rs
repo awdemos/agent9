@@ -26,6 +26,16 @@ impl SqliteStore {
     /// Returns I/O, SQLite, invalid-metadata, or unsupported-schema errors.
     /// Unsupported schema versions are rejected without migration.
     pub fn open(path: impl AsRef<Path>) -> Result<Arc<Self>, StoreError> {
+        Self::open_with_sync(path, false)
+    }
+
+    /// Opens schema v1 with explicit SQLite `synchronous` mode: `false` selects
+    /// `NORMAL` (process-crash durability), `true` selects `FULL` (flushes fsync
+    /// WAL frames for OS/power-loss durability at higher commit latency).
+    pub fn open_with_sync(
+        path: impl AsRef<Path>,
+        synchronous_full: bool,
+    ) -> Result<Arc<Self>, StoreError> {
         let path = path.as_ref();
         if path.as_os_str().is_empty() || path == Path::new(":memory:") {
             return Err(StoreError::InvalidRecord(
@@ -44,13 +54,14 @@ impl SqliteStore {
         )
         .map_err(map_open_error)?;
         connection.busy_timeout(Duration::ZERO)?;
+        let sync_pragma = if synchronous_full { "FULL" } else { "NORMAL" };
         connection
-            .execute_batch(
+            .execute_batch(&format!(
                 "PRAGMA journal_mode = WAL;
-                 PRAGMA synchronous = NORMAL;
+                 PRAGMA synchronous = {sync_pragma};
                  PRAGMA foreign_keys = ON;
-                 PRAGMA locking_mode = EXCLUSIVE;",
-            )
+                 PRAGMA locking_mode = EXCLUSIVE;"
+            ))
             .map_err(map_open_error)?;
         let transaction = connection
             .transaction_with_behavior(TransactionBehavior::Exclusive)
@@ -71,6 +82,13 @@ impl SqliteStore {
         Ok(Arc::new(Self {
             connection: Mutex::new(connection),
         }))
+    }
+
+    /// Reads live SQLite `PRAGMA synchronous` value (1 = NORMAL, 2 = FULL).
+    pub fn synchronous_mode(&self) -> Result<i64, StoreError> {
+        let conn = self.connection.lock().expect("sqlite connection poisoned");
+        conn.query_row("PRAGMA synchronous", [], |row| row.get::<_, i64>(0))
+            .map_err(StoreError::from)
     }
 }
 

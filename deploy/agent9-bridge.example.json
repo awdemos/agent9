@@ -1,0 +1,53 @@
+{
+  "db_path": "__HOME__/.local/share/agent9/bridge.sqlite3",
+  "state_path": "__HOME__/.local/share/agent9/bridge-state.json",
+  "identity": "fedora-broker",
+  "key_file": "__HOME__/.config/agent9/pilot.key",
+  "principal_id": 1,
+  "task_id": 1,
+  "grant": {
+    "expires_secs": 86400,
+    "max_calls": 500,
+    "max_delegation_depth": 0
+  },
+  "remotes": [
+    {
+      "name": "spark_info",
+      "description": "Read-only system summary (hostname, arch, CPUs, load, memory) from DGX Spark through the agent9 capability broker. Arguments: {\"args\": []}.",
+      "addr": "127.0.0.1:18711"
+    },
+    {
+      "name": "spark_cpu_work",
+      "description": "Run bounded SHA-256 CPU work on DGX Spark (non-GPU). Arguments: {\"args\": [\"<seconds>\"]} with seconds between 0.1 and 120 (30s sandbox timeout).",
+      "addr": "127.0.0.1:18712"
+    },
+    {
+      "name": "spark_sandbox_env",
+      "description": "List environment variables visible inside Spark's agent9 sandbox (proves credential/env scrubbing). Arguments: {\"args\": []}.",
+      "addr": "127.0.0.1:18713"
+    },
+    {
+      "name": "spark_vllm_status",
+      "description": "Read-only DGX Spark vLLM health, model, queue metrics, and GPU summary (never mutates vLLM or SFT).",
+      "addr": "127.0.0.1:18714"
+    },
+    {
+      "name": "spark_gpu_probe",
+      "description": "Check GPU device and driver access via nvidia-smi inside the Landlock sandbox on DGX Spark.",
+      "addr": "127.0.0.1:18715"
+    },
+    {
+      "name": "spark_write_job",
+      "description": "Write a Python script into the sandbox workdir on DGX Spark. args: ['<name.py>', '<base64 source>'] (max 64 KiB).",
+      "addr": "127.0.0.1:18716"
+    },
+    {
+      "name": "spark_run_job",
+      "description": "Run a Python script from the sandbox workdir on DGX Spark inside Landlock + network-deny sandbox. args: ['<name.py>', '<JSON object string for PARAMS>'].",
+      "addr": "127.0.0.1:18717"
+    }
+  ],
+  "allow_ephemeral_fallback": false,
+  "http_auth_token_file": "__HOME__/.config/agent9/http.token",
+  "db_synchronous_full": true
+}

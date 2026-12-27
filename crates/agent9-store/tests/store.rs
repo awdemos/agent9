@@ -411,3 +411,15 @@ fn newer_schema_is_rejected() {
         "unexpected error: {error:?}"
     );
 }
+
+#[test]
+fn open_with_sync_selects_normal_or_full_pragma() {
+    let db_n = TestDatabase::new("sync-normal-check");
+    let db_f = TestDatabase::new("sync-full-check");
+    let s1 = SqliteStore::open(db_n.path()).unwrap();
+    assert_eq!(s1.synchronous_mode().unwrap(), 1);
+    drop(s1);
+    let s2 = SqliteStore::open_with_sync(db_f.path(), true).unwrap();
+    assert_eq!(s2.synchronous_mode().unwrap(), 2);
+    drop(s2);
+}

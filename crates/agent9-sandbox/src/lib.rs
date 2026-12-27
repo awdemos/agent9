@@ -16,6 +16,19 @@
 
 #[cfg(target_os = "linux")]
 mod landlock;
+#[cfg(target_os = "linux")]
+mod seccomp;
+
+/// Network policy for sandboxed children (default `NetworkPolicy::None`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NetworkPolicy {
+    /// Deny IPv4/IPv6 socket creation via seccomp and all Landlock TCP ports.
+    None,
+    /// Allow outbound TCP connect only to listed ports (Landlock ABI >= 4); UDP/raw sockets blocked by seccomp.
+    TcpPorts(Vec<u16>),
+    /// Explicit opt-out with no network restrictions.
+    Full,
+}
 
 use agent9_capability::{CallContext, CallError, Capability, Output};
 use agent9_types::{
@@ -171,6 +184,10 @@ pub struct SandboxedCommand {
     landlock: bool,
     extra_ro_paths: Vec<PathBuf>,
     extra_rw_paths: Vec<PathBuf>,
+    network_policy: NetworkPolicy,
+    max_memory_bytes: Option<u64>,
+    max_file_bytes: Option<u64>,
+    max_cpu_secs: Option<u64>,
     #[cfg(feature = "test-util")]
     panic_capture: std::sync::atomic::AtomicBool,
 }
@@ -200,6 +217,10 @@ impl SandboxedCommand {
             landlock: cfg!(target_os = "linux"),
             extra_ro_paths: Vec::new(),
             extra_rw_paths: Vec::new(),
+            network_policy: NetworkPolicy::None,
+            max_memory_bytes: Some(2 * 1024 * 1024 * 1024),
+            max_file_bytes: Some(64 * 1024 * 1024),
+            max_cpu_secs: None,
             #[cfg(feature = "test-util")]
             panic_capture: std::sync::atomic::AtomicBool::new(false),
         }
@@ -225,6 +246,30 @@ impl SandboxedCommand {
     /// Extra read-write paths allowed through Landlock (for example GPU device nodes).
     pub fn with_extra_rw_paths(mut self, paths: Vec<PathBuf>) -> Self {
         self.extra_rw_paths = paths;
+        self
+    }
+
+    /// Sets network policy (default `NetworkPolicy::None`; `TcpPorts` requires Landlock).
+    pub fn with_network_policy(mut self, policy: NetworkPolicy) -> Self {
+        self.network_policy = policy;
+        self
+    }
+
+    /// Sets RLIMIT_AS address-space cap in bytes (`None` disables; default 2 GiB).
+    pub fn with_max_memory_bytes(mut self, bytes: Option<u64>) -> Self {
+        self.max_memory_bytes = bytes;
+        self
+    }
+
+    /// Sets RLIMIT_FSIZE per-file write cap in bytes (`None` disables; default 64 MiB).
+    pub fn with_max_file_bytes(mut self, bytes: Option<u64>) -> Self {
+        self.max_file_bytes = bytes;
+        self
+    }
+
+    /// Sets RLIMIT_CPU soft limit in seconds (default `timeout_secs + 5` backstop).
+    pub fn with_max_cpu_secs(mut self, secs: Option<u64>) -> Self {
+        self.max_cpu_secs = secs;
         self
     }
 
@@ -352,6 +397,14 @@ impl Capability for SandboxedCommand {
                 cmd.env(var, v);
             }
         }
+        if matches!(self.network_policy, NetworkPolicy::TcpPorts(_)) && !self.landlock {
+            return Err(CallError::Denied(
+                "tcp_ports network policy requires Landlock enabled".into(),
+            ));
+        }
+        #[cfg(target_os = "linux")]
+        let mut prepared_seccomp = seccomp::PreparedSeccomp::for_policy(&self.network_policy)
+            .map_err(|e| CallError::Denied(format!("seccomp setup failed: {e}")))?;
         #[cfg(target_os = "linux")]
         let prepared_ruleset = if self.landlock {
             let canon_root = self
@@ -364,6 +417,7 @@ impl Capability for SandboxedCommand {
                     &canon_root,
                     &self.extra_ro_paths,
                     &self.extra_rw_paths,
+                    &self.network_policy,
                 )
                 .map_err(|e| CallError::Denied(format!("landlock ruleset setup failed: {e}")))?,
             )
@@ -373,9 +427,15 @@ impl Capability for SandboxedCommand {
         #[cfg(target_os = "linux")]
         let landlock_fd = prepared_ruleset.as_ref().map(|p| p.ruleset_fd);
         #[cfg(not(target_os = "linux"))]
-        if self.landlock {
-            return Err(CallError::Denied("landlock requires Linux".into()));
+        if self.landlock || !matches!(self.network_policy, NetworkPolicy::Full) {
+            return Err(CallError::Denied("landlock/seccomp require Linux".into()));
         }
+        let max_mem = self.max_memory_bytes;
+        let max_file = self.max_file_bytes;
+        let cpu_secs = self
+            .max_cpu_secs
+            .unwrap_or_else(|| self.policy.timeout.as_secs().saturating_add(5));
+        let enforce_seccomp = self.network_policy != NetworkPolicy::Full;
 
         // Put the child in its own process group so cancellation can signal
         // the whole tree, not just the direct child.
@@ -393,15 +453,39 @@ impl Capability for SandboxedCommand {
                 if libc::fchdir(pinned_fd) == -1 {
                     return Err(io::Error::last_os_error());
                 }
-                if let Some(fd) = ll_fd {
-                    if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
-                        return Err(io::Error::last_os_error());
-                    }
-                    if libc::syscall(libc::SYS_landlock_restrict_self, fd, 0u32) != 0 {
-                        return Err(io::Error::last_os_error());
+                libc::close(pinned_fd);
+                if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                for (res, limit) in [
+                    (libc::RLIMIT_AS, max_mem),
+                    (libc::RLIMIT_FSIZE, max_file),
+                    (libc::RLIMIT_CPU, Some(cpu_secs)),
+                ] {
+                    if let Some(v) = limit {
+                        let lim = libc::rlimit {
+                            rlim_cur: v as _,
+                            rlim_max: if res == libc::RLIMIT_CPU { (v + 5) as _ } else { v as _ },
+                        };
+                        if libc::setrlimit(res, &lim) != 0 {
+                            return Err(io::Error::last_os_error());
+                        }
                     }
                 }
-                libc::close(pinned_fd);
+                #[cfg(target_os = "linux")]
+                if enforce_seccomp
+                    && let Some(ref mut sp) = prepared_seccomp
+                {
+                    sp.apply()?;
+                }
+                if let Some(fd) = ll_fd
+                    && libc::syscall(libc::SYS_landlock_restrict_self, fd, 0u32) != 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
                 Ok(())
             });
         }

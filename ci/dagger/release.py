@@ -24,7 +24,7 @@ import sys
 import dagger
 
 RUST_IMAGE = "docker.io/library/rust:1.93.1"
-EXCLUDES = ["target", ".git", ".venv", ".env", "ci/dist"]
+EXCLUDES = ["target", ".git", ".venv", ".env", "ci/dist", ".cargo/config.toml"]
 BINS = ("agent9d", "agent9-host", "agent9-mcp-bridge")
 TARGETS = ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu")
 REPO = "awdemos/agent9"

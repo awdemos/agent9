@@ -1,0 +1,103 @@
+{
+  "bind_addr": "127.0.0.1",
+  "identity": "fedora-broker",
+  "root": "__AGENT9_DIR__/work",
+  "tools": [
+    {
+      "name": "spark_info",
+      "capability_id": 18711,
+      "port": 18711,
+      "program": "/usr/bin/python3",
+      "base_args": ["__AGENT9_DIR__/tools/spark_tool.py", "info"],
+      "env_allow": ["PATH"],
+      "timeout_secs": 15,
+      "max_output_bytes": 32768,
+      "network_policy": "none",
+      "extra_ro_paths": ["/proc/meminfo"]
+    },
+    {
+      "name": "spark_work",
+      "capability_id": 18712,
+      "port": 18712,
+      "program": "/usr/bin/python3",
+      "base_args": ["__AGENT9_DIR__/tools/spark_tool.py", "work", "{arg}"],
+      "env_allow": ["PATH"],
+      "timeout_secs": 30,
+      "max_output_bytes": 32768,
+      "network_policy": "none"
+    },
+    {
+      "name": "spark_env",
+      "capability_id": 18713,
+      "port": 18713,
+      "program": "/usr/bin/python3",
+      "base_args": ["__AGENT9_DIR__/tools/spark_tool.py", "env"],
+      "env_allow": ["PATH"],
+      "timeout_secs": 15,
+      "max_output_bytes": 32768,
+      "network_policy": "none"
+    },
+    {
+      "name": "spark_vllm_status",
+      "capability_id": 18714,
+      "port": 18714,
+      "program": "/usr/bin/python3",
+      "base_args": ["__AGENT9_DIR__/tools/spark_ops.py", "vllm_status"],
+      "env_allow": ["PATH", "LD_LIBRARY_PATH"],
+      "timeout_secs": 15,
+      "max_output_bytes": 32768,
+      "network_policy": "tcp_ports",
+      "allowed_tcp_ports": [8320],
+      "extra_ro_paths": ["/proc"],
+      "extra_rw_paths": [
+        "/dev/nvidia0",
+        "/dev/nvidiactl",
+        "/dev/nvidia-modeset",
+        "/dev/nvidia-uvm",
+        "/dev/nvidia-uvm-tools"
+      ]
+    },
+    {
+      "name": "spark_gpu_probe",
+      "capability_id": 18715,
+      "port": 18715,
+      "program": "/usr/bin/python3",
+      "base_args": ["__AGENT9_DIR__/tools/spark_ops.py", "gpu_probe"],
+      "env_allow": ["PATH", "LD_LIBRARY_PATH"],
+      "timeout_secs": 45,
+      "max_output_bytes": 32768,
+      "network_policy": "none",
+      "extra_ro_paths": ["/proc"],
+      "extra_rw_paths": [
+        "/dev/nvidia0",
+        "/dev/nvidiactl",
+        "/dev/nvidia-modeset",
+        "/dev/nvidia-uvm",
+        "/dev/nvidia-uvm-tools",
+        "/dev/shm"
+      ]
+    },
+    {
+      "name": "spark_write_job",
+      "capability_id": 18716,
+      "port": 18716,
+      "program": "/usr/bin/python3",
+      "base_args": ["__AGENT9_DIR__/tools/job_runner.py", "write", "{arg}", "{arg}"],
+      "env_allow": ["PATH"],
+      "timeout_secs": 15,
+      "max_output_bytes": 16384,
+      "network_policy": "none"
+    },
+    {
+      "name": "spark_run_job",
+      "capability_id": 18717,
+      "port": 18717,
+      "program": "/usr/bin/python3",
+      "base_args": ["__AGENT9_DIR__/tools/job_runner.py", "run", "{arg}", "{arg}"],
+      "env_allow": ["PATH"],
+      "timeout_secs": 120,
+      "max_output_bytes": 65536,
+      "network_policy": "none"
+    }
+  ]
+}

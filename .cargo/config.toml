@@ -1,3 +1,0 @@
-# managed-by: awdemos-cargo-target-provision
-[build]
-target-dir = "/var/home/a/.cargo-targets/targets/agent9/main/target"

@@ -1,0 +1,11 @@
+[Unit]
+Description=agent9 remote sandboxed tool host
+After=network-online.target
+
+[Service]
+ExecStart=__AGENT9_DIR__/bin/agent9-host --config __AGENT9_DIR__/host.json --key-file __HOME__/.config/agent9/pilot.key
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target
