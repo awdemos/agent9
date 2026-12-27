@@ -4,10 +4,10 @@
 
 Think of it as **RBAC for agents**. Built in Rust, it gives agents explicit, revocable authority over local and remote tools rather than ambient access: each principal receives grants bundling rights over tools, resource scopes, budgets, expiry, and approval rules, and each task sees only the tools mounted into its namespace. **A namespace path is only a name; authority comes from a separate, unforgeable capability grant.** Remote calls travel over an authenticated RPC protocol with cancellation and idempotent reconciliation, and sandboxed providers run with scrubbed environments. See [DESIGN.md](DESIGN.md) for the design; this repo is the implementation.
 
-Terminal demo generated from real runs of `agent9d` and the cross-host MCP pilot (Fedora to DGX Spark): capability grants, budget enforcement, cascading revocation, the hash-chained audit log, sandboxed remote tools on Spark, and environment scrubbing. Full 36-second 720p recording (under 1 MB): [MP4](https://github.com/awdemos/agent9/releases/download/v0.1.0/agent9_demo.mp4) · [WebM](https://github.com/awdemos/agent9/releases/download/v0.1.0/agent9_demo.webm). Click the preview below to play the MP4.
+Terminal demo generated from real runs of `agent9d` and the cross-host MCP pilot (Fedora to DGX Spark): capability grants, budget enforcement, cascading revocation, the hash-chained audit log, sandboxed remote tools on Spark, environment scrubbing, and Landlock filesystem confinement. Full 36-second 720p recording (under 1 MB): [MP4](https://github.com/awdemos/agent9/releases/download/v0.2.0/agent9_demo.mp4) · [WebM](https://github.com/awdemos/agent9/releases/download/v0.2.0/agent9_demo.webm). Click the preview below to play the MP4.
 
 <p align="center">
-  <a href="https://github.com/awdemos/agent9/releases/download/v0.1.0/agent9_demo.mp4"><img src="docs/assets/agent9_demo_preview.gif" alt="agent9 demo: capability grants, budgets, cascading revocation, and sandboxed remote tools on Spark" width="800"></a>
+  <a href="https://github.com/awdemos/agent9/releases/download/v0.2.0/agent9_demo.mp4"><img src="docs/assets/agent9_demo_preview.gif" alt="agent9 demo: capability grants, budgets, cascading revocation, and sandboxed remote tools on Spark" width="800"></a>
 </p>
 
 Rebuild the MP4, WebM, 15-second GIF loop, and poster from recorded real outputs with `python3 scripts/make_demo_video.py` (requires Python 3 with Pillow and NumPy, plus `ffmpeg`; output lands in `target/demo-web/`). Pass `--record` to re-run `agent9d` and refresh the capture, or `--record-mcp-config bridge.json` to record fresh MCP calls against a live `agent9-host`.
@@ -192,7 +192,7 @@ Property tests in `agent9-grant` check accepted schema narrowing against generat
 
 The `agent9d` demo derives a child namespace with only the editor capability. It shows one successful child call, `Denied("call budget exhausted")` on the second call, an absent deploy mount, and `Denied("grant is revoked")` after parent revocation. It also checks the resolved child grant's revocation and cancellation state, prints full-tree revocation events, and verifies and prints the validity of the event hash chain.
 
-The recording at the top of this README shows those `agent9d` results alongside real cross-host MCP calls to DGX Spark; the full-resolution 36-second MP4 and WebM are in the v0.1.0 release assets.
+The recording at the top of this README shows those `agent9d` results alongside real cross-host MCP calls to DGX Spark; the full-resolution 36-second MP4 and WebM are in the v0.2.0 release assets.
 
 ## License
 
