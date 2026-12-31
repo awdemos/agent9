@@ -1,5 +1,7 @@
 # agent9
 
+[![Sponsor on GitHub](https://img.shields.io/badge/Sponsor-GitHub%20Sponsors-ea4aaa?logo=githubsponsors&logoColor=white)](https://github.com/sponsors/awdemos)
+
 **agent9 is a capability-based RPC broker for sandboxed AI tool calls.**
 
 Think of it as **RBAC for agents**. Built in Rust, it gives agents explicit, revocable authority over local and remote tools rather than ambient access: each principal receives grants bundling rights over tools, resource scopes, budgets, expiry, and approval rules, and each task sees only the tools mounted into its namespace. **A namespace path is only a name; authority comes from a separate, unforgeable capability grant.** Remote calls travel over an authenticated RPC protocol with cancellation and idempotent reconciliation, and sandboxed providers run with scrubbed environments. See [DESIGN.md](DESIGN.md) for the design; this repo is the implementation.
